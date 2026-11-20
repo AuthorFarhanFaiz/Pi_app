@@ -1,0 +1,362 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import http from 'node:http';
+import crypto from 'node:crypto';
+import { openConfiguredDatabase } from '../../packages/payment-core/src/db.ts';
+import { createApiApp } from '../../apps/api/src/app.ts';
+import { signHmacPayload, verifyHmacSignature } from '../../packages/security/src/crypto.ts';
+
+describe('Pi Testnet 3-Phase Payment & WooCommerce Integration', () => {
+  let server: http.Server;
+  let baseUrl = '';
+  const db = openConfiguredDatabase(':memory:');
+
+  beforeAll(async () => {
+    const { app } = createApiApp({ db });
+    await new Promise<void>((resolve) => {
+      server = app.listen(0, '127.0.0.1', () => {
+        const addr = server.address() as { port: number };
+        baseUrl = `http://127.0.0.1:${addr.port}`;
+        resolve();
+      });
+    });
+  });
+
+  afterAll(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    db.close();
+  });
+
+  it('completes external WooCommerce order -> create -> approve -> complete idempotently', async () => {
+    // Register merchant & get API key
+    const regRes = await fetch(`${baseUrl}/api/v1/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'woo-merchant@example.com',
+        password: 'StrongPassword123!',
+        fullName: 'Woo Merchant',
+        accountType: 'MERCHANT',
+        businessName: 'Woo Test Store',
+        country: 'US',
+      }),
+    });
+    expect(regRes.status).toBe(201);
+    const cookie = regRes.headers.get('set-cookie')!;
+    const regData = (await regRes.json()) as { csrfToken: string };
+
+    const keyRes = await fetch(`${baseUrl}/api/v1/merchants/api-keys`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookie,
+        'X-CSRF-Token': regData.csrfToken,
+      },
+      body: JSON.stringify({ label: 'WC Gateway Key', environment: 'TESTNET' }),
+    });
+    expect(keyRes.status).toBe(201);
+    const { apiKey } = (await keyRes.json()) as { apiKey: string };
+
+    // External WooCommerce cart order via API key
+    const orderRes = await fetch(`${baseUrl}/api/v1/commerce/orders`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        listingType: 'EXTERNAL_CART',
+        externalOrderId: 'WC-9001',
+        externalAmountPi: '25.5',
+        externalTitle: 'WooCommerce Order #9001',
+        buyerEmail: 'shopper@example.com',
+        sourcePlatform: 'WOOCOMMERCE',
+      }),
+    });
+    expect(orderRes.status).toBe(201);
+    const { order } = (await orderRes.json()) as { order: { id: string; totalPi: string } };
+    expect(order.totalPi).toBe('25.5');
+
+    const piPaymentId = `pi_wc_${crypto.randomBytes(6).toString('hex')}`;
+    const createPayRes = await fetch(`${baseUrl}/api/v1/payments/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'idem_wc_9001' },
+      body: JSON.stringify({ orderId: order.id, piPaymentId }),
+    });
+    expect(createPayRes.status).toBe(201);
+
+    // Duplicate idempotency call returns identical 201 cleanly
+    const dupRes = await fetch(`${baseUrl}/api/v1/payments/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'idem_wc_9001' },
+      body: JSON.stringify({ orderId: order.id, piPaymentId }),
+    });
+    expect(dupRes.status).toBe(201);
+
+    const approveRes = await fetch(`${baseUrl}/api/v1/payments/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ piPaymentId }),
+    });
+    expect(approveRes.status).toBe(200);
+
+    const txid = `tx_testnet_${crypto.randomBytes(12).toString('hex')}`;
+    const completeRes = await fetch(`${baseUrl}/api/v1/payments/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ piPaymentId, txid }),
+    });
+    expect(completeRes.status).toBe(200);
+    const compData = (await completeRes.json()) as { completed: boolean; orderStatus: string };
+    expect(compData.completed).toBe(true);
+    expect(compData.orderStatus).toBe('PAID');
+
+    // Verify HMAC webhook signature utility matches WooCommerce verification contract
+    const rawWebhook = JSON.stringify({ event: 'payment.completed', data: { externalOrderId: 'WC-9001', txid } });
+    const ts = Math.floor(Date.now() / 1000);
+    const sig = signHmacPayload('wh_test_secret', ts, rawWebhook);
+    expect(verifyHmacSignature('wh_test_secret', String(ts), `sha256=${sig}`, rawWebhook).valid).toBe(true);
+    expect(verifyHmacSignature('wh_test_secret', String(ts - 600), `sha256=${sig}`, rawWebhook).valid).toBe(false);
+
+    // Register buyer matching shopper@example.com & verify private transaction notes CRUD + ownership isolation
+    const buyerReg = await fetch(`${baseUrl}/api/v1/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'shopper@example.com',
+        password: 'StrongPassword123!',
+        fullName: 'Shopper One',
+        accountType: 'BUYER',
+      }),
+    });
+    expect(buyerReg.status).toBe(201);
+    const buyerCookie = buyerReg.headers.get('set-cookie')!;
+    const buyerData = (await buyerReg.json()) as { csrfToken: string };
+
+    const historyRes = await fetch(`${baseUrl}/api/v1/payments/history/me`, {
+      headers: { Cookie: buyerCookie },
+    });
+    expect(historyRes.status).toBe(200);
+    const historyBody = (await historyRes.json()) as { payments: Array<{ id: string; private_label: string; private_note: string }> };
+    expect(historyBody.payments.length).toBe(1);
+    const paymentId = historyBody.payments[0].id;
+
+    const noteRes = await fetch(`${baseUrl}/api/v1/payments/${paymentId}/note`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: buyerCookie,
+        'X-CSRF-Token': buyerData.csrfToken,
+      },
+      body: JSON.stringify({ label: 'Inventory', note: 'Restock batch #402 verified' }),
+    });
+    expect(noteRes.status).toBe(200);
+
+    const historyAfter = await fetch(`${baseUrl}/api/v1/payments/history/me`, {
+      headers: { Cookie: buyerCookie },
+    });
+    const historyAfterBody = (await historyAfter.json()) as { payments: Array<{ private_label: string; private_note: string }> };
+    expect(historyAfterBody.payments[0].private_label).toBe('Inventory');
+    expect(historyAfterBody.payments[0].private_note).toBe('Restock batch #402 verified');
+
+    // Another buyer cannot modify this buyer's transaction note
+    const otherReg = await fetch(`${baseUrl}/api/v1/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'other-buyer@example.com',
+        password: 'StrongPassword123!',
+        fullName: 'Other Buyer',
+        accountType: 'BUYER',
+      }),
+    });
+    const otherCookie = otherReg.headers.get('set-cookie')!;
+    const otherData = (await otherReg.json()) as { csrfToken: string };
+    const idorRes = await fetch(`${baseUrl}/api/v1/payments/${paymentId}/note`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: otherCookie,
+        'X-CSRF-Token': otherData.csrfToken,
+      },
+      body: JSON.stringify({ label: 'Hacked', note: 'Should fail' }),
+    });
+    expect(idorRes.status).toBe(404);
+
+    // Buyer toggles Save to Favorites for merchant wallet / support address
+    const favRes = await fetch(`${baseUrl}/api/v1/payments/favorites/toggle`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: buyerCookie,
+        'X-CSRF-Token': buyerData.csrfToken,
+      },
+      body: JSON.stringify({
+        walletAddress: 'G_TEST_FAVORITE_WALLET_001',
+        label: 'Woo Test Store',
+        businessName: 'Woo Test Store',
+      }),
+    });
+    expect(favRes.status).toBe(201);
+    const favBody = (await favRes.json()) as { favorited: boolean };
+    expect(favBody.favorited).toBe(true);
+
+    const listFavRes = await fetch(`${baseUrl}/api/v1/payments/favorites`, {
+      headers: { Cookie: buyerCookie },
+    });
+    expect(listFavRes.status).toBe(200);
+    const listFavBody = (await listFavRes.json()) as { favorites: Array<{ wallet_address: string }> };
+    expect(listFavBody.favorites.some((f) => f.wallet_address === 'G_TEST_FAVORITE_WALLET_001')).toBe(true);
+
+    // Buyer files dispute with evidence -> updates status to DISPUTED & notifies merchant
+    const disputeRes = await fetch(`${baseUrl}/api/v1/payments/disputes`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: buyerCookie,
+        'X-CSRF-Token': buyerData.csrfToken,
+      },
+      body: JSON.stringify({
+        orderId: order.id,
+        reasonCategory: 'NON_DELIVERY',
+        description: 'Order #9001 never shipped after payment completion.',
+        evidence: 'Tracking number unavailable after 14 days; support email unanswered.',
+        evidenceUrls: ['INV-WC-9001-PROOF'],
+      }),
+    });
+    expect(disputeRes.status).toBe(201);
+    const disputeBody = (await disputeRes.json()) as { disputeId: string; paymentStatus: string; merchantNotified: boolean; evidenceCount: number };
+    expect(disputeBody.paymentStatus).toBe('DISPUTED');
+    expect(disputeBody.merchantNotified).toBe(true);
+    expect(disputeBody.evidenceCount).toBe(2);
+
+    const buyerHistoryDisputed = await fetch(`${baseUrl}/api/v1/payments/history/me`, {
+      headers: { Cookie: buyerCookie },
+    });
+    const disputedHistoryJson = (await buyerHistoryDisputed.json()) as {
+      payments: Array<{ status: string; dispute_status: string; dispute_evidence_json: string }>;
+    };
+    expect(disputedHistoryJson.payments[0].status).toBe('DISPUTED');
+    expect(disputedHistoryJson.payments[0].dispute_status).toBe('OPEN');
+    expect(disputedHistoryJson.payments[0].dispute_evidence_json).toContain('Tracking number unavailable');
+
+    // Merchant dashboard sees dispute & notification, and responds
+    const merchDashRes = await fetch(`${baseUrl}/api/v1/merchants/dashboard`, {
+      headers: { Cookie: cookie },
+    });
+    expect(merchDashRes.status).toBe(200);
+    const merchDash = (await merchDashRes.json()) as {
+      notifications: Array<{ category: string; is_read: number }>;
+      disputes: Array<{ id: string; status: string }>;
+    };
+    expect(merchDash.notifications.some((n) => n.category === 'DISPUTE' && n.is_read === 0)).toBe(true);
+    expect(merchDash.disputes.some((d) => d.id === disputeBody.disputeId && d.status === 'OPEN')).toBe(true);
+
+    const respondRes = await fetch(`${baseUrl}/api/v1/merchants/disputes/${disputeBody.disputeId}/respond`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookie,
+        'X-CSRF-Token': regData.csrfToken,
+      },
+      body: JSON.stringify({ response: 'Replacement shipment dispatched via carrier #8821.' }),
+    });
+    expect(respondRes.status).toBe(200);
+
+    // Merchant creates recurring payment plan, enrolls customer, and issues next invoice
+    const planRes = await fetch(`${baseUrl}/api/v1/merchants/recurring-plans`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookie,
+        'X-CSRF-Token': regData.csrfToken,
+      },
+      body: JSON.stringify({
+        planName: 'Pro SaaS Pi Plan',
+        description: 'Monthly recurring Pi subscription',
+        interval: 'MONTHLY',
+        amountPi: '12.5',
+      }),
+    });
+    expect(planRes.status).toBe(201);
+    const planJson = (await planRes.json()) as { plan: { id: string; amountPi: string } };
+    expect(planJson.plan.amountPi).toBe('12.5');
+
+    const enrollRes = await fetch(`${baseUrl}/api/v1/merchants/recurring-subscriptions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookie,
+        'X-CSRF-Token': regData.csrfToken,
+      },
+      body: JSON.stringify({
+        planId: planJson.plan.id,
+        customerEmail: 'shopper@example.com',
+        customerWalletAddress: 'G_BUYER_PI_WALLET_01',
+        issueInitialInvoice: true,
+      }),
+    });
+    expect(enrollRes.status).toBe(201);
+    const enrollJson = (await enrollRes.json()) as {
+      subscription: { id: string; cycles_billed: number };
+      invoiceOrder: { id: string; orderReference: string; totalPi: string };
+    };
+    expect(enrollJson.subscription.cycles_billed).toBe(1);
+    expect(enrollJson.invoiceOrder.totalPi).toBe('12.5');
+
+    const nextInvRes = await fetch(`${baseUrl}/api/v1/merchants/recurring-subscriptions/${enrollJson.subscription.id}/invoice`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookie,
+        'X-CSRF-Token': regData.csrfToken,
+      },
+    });
+    expect(nextInvRes.status).toBe(201);
+    const nextInvJson = (await nextInvRes.json()) as { cyclesBilled: number };
+    expect(nextInvJson.cyclesBilled).toBe(2);
+
+    // Buyer sees the open recurring subscription invoices ready for Pi checkout
+    const buyerInvoicesRes = await fetch(`${baseUrl}/api/v1/commerce/invoices/me`, {
+      headers: { Cookie: buyerCookie },
+    });
+    expect(buyerInvoicesRes.status).toBe(200);
+    const buyerInvoicesJson = (await buyerInvoicesRes.json()) as { invoices: Array<{ totalPi: string }> };
+    expect(buyerInvoicesJson.invoices.length).toBe(2);
+
+    // Merchant saves a favorite wallet & uses Quick Send
+    const merchFavRes = await fetch(`${baseUrl}/api/v1/payments/favorites`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookie,
+        'X-CSRF-Token': regData.csrfToken,
+      },
+      body: JSON.stringify({
+        walletAddress: 'G_SUPPLIER_PI_999',
+        label: 'Primary Supplier',
+      }),
+    });
+    expect(merchFavRes.status).toBe(201);
+
+    const qsRes = await fetch(`${baseUrl}/api/v1/merchants/quick-send`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookie,
+        'X-CSRF-Token': regData.csrfToken,
+      },
+      body: JSON.stringify({
+        recipientAddress: 'G_SUPPLIER_PI_999',
+        recipientLabel: 'Primary Supplier',
+        amountPi: '8.75',
+        memo: 'Quick Send Hardware Restock',
+      }),
+    });
+    expect(qsRes.status).toBe(201);
+    const qsJson = (await qsRes.json()) as {
+      quickSend: { orderReference: string; amountPi: string; mode: string };
+    };
+    expect(qsJson.quickSend.amountPi).toBe('8.75');
+    expect(qsJson.quickSend.mode).toBe('PAYMENT_REQUEST');
+  });
+});

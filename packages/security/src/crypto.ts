@@ -1,0 +1,298 @@
+import crypto from 'node:crypto';
+
+const SCRYPT_KEYLEN = 64;
+const SCRYPT_PARAMS = { N: 16384, r: 8, p: 1 };
+
+/**
+ * Memory-hard scrypt password hashing with random 16-byte salt.
+ */
+export function hashPassword(password: string): string {
+  if (!password || password.length < 8) {
+    throw new Error('Password must be at least 8 characters long');
+  }
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, SCRYPT_KEYLEN, SCRYPT_PARAMS).toString('hex');
+  return `scrypt$16384$8$1$${salt}$${derived}`;
+}
+
+export function verifyPassword(password: string, storedHash: string): boolean {
+  const parts = storedHash.split('$');
+  if (parts.length !== 6 || parts[0] !== 'scrypt') {
+    return false;
+  }
+  const N = Number(parts[1]);
+  const r = Number(parts[2]);
+  const p = Number(parts[3]);
+  const salt = parts[4];
+  const expectedHex = parts[5];
+
+  const derived = crypto.scryptSync(password, salt, SCRYPT_KEYLEN, { N, r, p });
+  const expectedBuf = Buffer.from(expectedHex, 'hex');
+  if (derived.length !== expectedBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(derived, expectedBuf);
+}
+
+export function generateOpaqueToken(bytes = 32): string {
+  return crypto.randomBytes(bytes).toString('hex');
+}
+
+export function sha256Hex(input: string): string {
+  return crypto.createHash('sha256').update(input, 'utf8').digest('hex');
+}
+
+export function generateApiKeyPair(mode: 'test' | 'live'): {
+  plaintextKey: string;
+  keyPrefix: string;
+  keyHash: string;
+} {
+  const randomPart = crypto.randomBytes(24).toString('hex');
+  const prefix = mode === 'live' ? 'ptc_live_' : 'ptc_test_';
+  const plaintextKey = `${prefix}${randomPart}`;
+  return {
+    plaintextKey,
+    keyPrefix: plaintextKey.slice(0, 16),
+    keyHash: sha256Hex(plaintextKey),
+  };
+}
+
+export function signHmacPayload(
+  secret: string,
+  timestampSec: number,
+  rawBody: string
+): string {
+  const signedContent = `${timestampSec}.${rawBody}`;
+  return crypto.createHmac('sha256', secret).update(signedContent, 'utf8').digest('hex');
+}
+
+export function verifyHmacSignature(
+  secret: string,
+  timestampHeader: string | undefined,
+  signatureHeader: string | undefined,
+  rawBody: string,
+  maxSkewSeconds = 300
+): { valid: boolean; reason?: string } {
+  if (!timestampHeader || !signatureHeader) {
+    return { valid: false, reason: 'Missing timestamp or signature header' };
+  }
+
+  const ts = Number(timestampHeader);
+  if (!Number.isFinite(ts)) {
+    return { valid: false, reason: 'Invalid timestamp header' };
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (Math.abs(nowSec - ts) > maxSkewSeconds) {
+    return { valid: false, reason: 'Signature timestamp outside allowed replay window' };
+  }
+
+  const expected = signHmacPayload(secret, ts, rawBody);
+  const actual = signatureHeader.replace(/^sha256=/, '').trim();
+  const expectedBuf = Buffer.from(expected, 'hex');
+  const actualBuf = Buffer.from(actual, 'hex');
+
+  if (expectedBuf.length !== actualBuf.length) {
+    return { valid: false, reason: 'Signature length mismatch' };
+  }
+
+  if (!crypto.timingSafeEqual(expectedBuf, actualBuf)) {
+    return { valid: false, reason: 'Invalid HMAC signature' };
+  }
+
+  return { valid: true };
+}
+
+// RFC 6238 TOTP helper for privileged account MFA
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+export function generateTotpSecret(bytes = 20): string {
+  const buf = crypto.randomBytes(bytes);
+  let output = '';
+  let bits = 0;
+  let value = 0;
+  for (const byte of buf) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      output += BASE32_ALPHABET[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) {
+    output += BASE32_ALPHABET[(value << (5 - bits)) & 31];
+  }
+  return output;
+}
+
+function decodeBase32(secret: string): Buffer {
+  const cleaned = secret.toUpperCase().replace(/=+$/, '').replace(/\s+/g, '');
+  let bits = 0;
+  let value = 0;
+  const out: number[] = [];
+  for (const ch of cleaned) {
+    const idx = BASE32_ALPHABET.indexOf(ch);
+    if (idx === -1) throw new Error('Invalid base32 character in MFA secret');
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      out.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(out);
+}
+
+export function generateTotpCode(secret: string, timeStepOffset = 0): string {
+  const key = decodeBase32(secret);
+  const counter = Math.floor(Date.now() / 1000 / 30) + timeStepOffset;
+  const counterBuf = Buffer.alloc(8);
+  counterBuf.writeBigUInt64BE(BigInt(counter));
+  const hmac = crypto.createHmac('sha1', key).update(counterBuf).digest();
+  const offset = hmac[hmac.length - 1] & 0x0f;
+  const binary =
+    ((hmac[offset] & 0x7f) << 24) |
+    ((hmac[offset + 1] & 0xff) << 16) |
+    ((hmac[offset + 2] & 0xff) << 8) |
+    (hmac[offset + 3] & 0xff);
+  return String(binary % 1_000_000).padStart(6, '0');
+}
+
+export function verifyTotpCode(secret: string, code: string): boolean {
+  if (!/^\d{6}$/.test(code)) return false;
+  for (const offset of [-1, 0, 1]) {
+    const expected = generateTotpCode(secret, offset);
+    if (crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(code))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function redactSecrets<T extends Record<string, unknown>>(obj: T): Record<string, unknown> {
+  const sensitiveKeys = [
+    'password',
+    'password_hash',
+    'api_key',
+    'apiKey',
+    'secret',
+    'webhook_secret',
+    'passphrase',
+    'token',
+    'authorization',
+    'mfa_secret',
+  ];
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (sensitiveKeys.some((s) => k.toLowerCase().includes(s.toLowerCase()))) {
+      out[k] = '[REDACTED]';
+    } else if (v && typeof v === 'object' && !Array.isArray(v)) {
+      out[k] = redactSecrets(v as Record<string, unknown>);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+export function timingSafeStringEqual(a: string, b: string): boolean {
+  const hashA = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const hashB = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+const COMMON_WEAK_PASSWORDS = new Set([
+  'password',
+  'password1',
+  'password123',
+  '12345678',
+  '123456789',
+  'qwerty123',
+  'admin123',
+  'letmein123',
+  'welcome123',
+]);
+
+export function validatePasswordStrength(password: string): { valid: boolean; reason?: string } {
+  if (!password || password.length < 8) {
+    return { valid: false, reason: 'Password must be at least 8 characters long.' };
+  }
+  if (password.length > 128) {
+    return { valid: false, reason: 'Password must not exceed 128 characters.' };
+  }
+  if (COMMON_WEAK_PASSWORDS.has(password.toLowerCase())) {
+    return { valid: false, reason: 'Choose a stronger password that is not commonly guessed.' };
+  }
+  if (!/[a-z]/.test(password) || !/[A-Z]/.test(password) || !/\d/.test(password)) {
+    return {
+      valid: false,
+      reason: 'Password must contain at least one uppercase letter, one lowercase letter, and one number.',
+    };
+  }
+  return { valid: true };
+}
+
+function isPrivateOrReservedIpv4(ip: string): boolean {
+  const parts = ip.split('.').map((p) => Number(p));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return false;
+  }
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  if (a >= 224) return true; // Multicast & reserved
+  return false;
+}
+
+export function isSafeWebhookUrl(rawUrl: string, allowLocalhost = false): { valid: boolean; reason?: string } {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return { valid: false, reason: 'Invalid webhook URL syntax.' };
+  }
+
+  if (parsed.username || parsed.password) {
+    return { valid: false, reason: 'Webhook URLs must not contain embedded credentials.' };
+  }
+
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const isLocalHost = hostname === 'localhost' || hostname === '127.0.0.1';
+
+  if (parsed.protocol !== 'https:') {
+    if (!(allowLocalhost && isLocalHost && parsed.protocol === 'http:')) {
+      return { valid: false, reason: 'Only HTTPS webhook URLs are allowed.' };
+    }
+  }
+
+  if (isLocalHost) {
+    return allowLocalhost
+      ? { valid: true }
+      : { valid: false, reason: 'Loopback webhook destinations are disabled in production.' };
+  }
+
+  if (
+    hostname === '::1' ||
+    hostname === '0.0.0.0' ||
+    hostname.endsWith('.local') ||
+    hostname.endsWith('.internal') ||
+    hostname.endsWith('.localhost') ||
+    hostname === 'metadata.google.internal' ||
+    hostname === 'metadata' ||
+    hostname.startsWith('fc') ||
+    hostname.startsWith('fd') ||
+    hostname.startsWith('fe80:')
+  ) {
+    return { valid: false, reason: 'Internal, metadata, and link-local webhook hosts are blocked.' };
+  }
+
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(hostname) && isPrivateOrReservedIpv4(hostname)) {
+    return { valid: false, reason: 'Private or reserved IPv4 webhook destinations are blocked.' };
+  }
+
+  return { valid: true };
+}
+

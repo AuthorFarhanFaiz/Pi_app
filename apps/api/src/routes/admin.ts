@@ -1,0 +1,327 @@
+import { Router } from 'express';
+import crypto from 'node:crypto';
+import type Database from 'better-sqlite3';
+import { z } from 'zod';
+import { stroopsToPi } from '../../../../packages/payment-core/src/decimal-money.ts';
+import { UserRole } from '../../../../packages/shared/src/types.ts';
+import {
+  requireAuth,
+  requireRole,
+  verifyAuditLogChain,
+  writeAuditLog,
+} from '../middleware/security.ts';
+
+export function createAdminRouter(db: Database.Database): Router {
+  const router = Router();
+
+  router.use(requireAuth, requireRole(UserRole.ADMIN, UserRole.SUPER_ADMIN));
+
+  router.get('/overview', (_req, res) => {
+    const merchantStats = db
+      .prepare(
+        `SELECT COUNT(*) as total,
+                SUM(CASE WHEN verification_status = 'VERIFIED' THEN 1 ELSE 0 END) as verified,
+                SUM(CASE WHEN verification_status = 'PENDING_REVIEW' THEN 1 ELSE 0 END) as pending_kyb
+         FROM merchants`
+      )
+      .get() as Record<string, number>;
+
+    const storeStats = db
+      .prepare("SELECT COUNT(*) as active_stores FROM merchant_stores WHERE integration_status = 'CONNECTED'")
+      .get() as { active_stores: number };
+
+    const paymentStats = db
+      .prepare(
+        `SELECT
+           SUM(CASE WHEN status = 'COMPLETED' THEN 1 ELSE 0 END) as completed,
+           SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END) as failed,
+           COALESCE(SUM(CASE WHEN status = 'COMPLETED' THEN amount_stroops ELSE 0 END), 0) as volume_stroops
+         FROM payments`
+      )
+      .get() as { completed: number; failed: number; volume_stroops: number };
+
+    const commissionStats = db
+      .prepare('SELECT COALESCE(SUM(fee_stroops), 0) as total_fees FROM commissions')
+      .get() as { total_fees: number };
+
+    const subscriptionRevenue = db
+      .prepare("SELECT COALESCE(SUM(monthly_fee_usd_cents), 0) as mrr_cents FROM subscriptions WHERE status = 'ACTIVE'")
+      .get() as { mrr_cents: number };
+
+    const merchants = db
+      .prepare(
+        `SELECT m.*, u.email, u.full_name,
+                (SELECT document_reference FROM merchant_verifications mv WHERE mv.merchant_id = m.id ORDER BY submitted_at DESC LIMIT 1) as latest_kyb_doc
+         FROM merchants m
+         JOIN users u ON u.id = m.user_id
+         ORDER BY m.created_at DESC
+         LIMIT 50`
+      )
+      .all();
+
+    const riskAlerts = db
+      .prepare('SELECT * FROM risk_events ORDER BY created_at DESC LIMIT 30')
+      .all();
+
+    const disputes = db
+      .prepare(
+        `SELECT d.*, m.business_name, o.order_reference
+         FROM disputes d
+         JOIN merchants m ON m.id = d.merchant_id
+         JOIN orders o ON o.id = d.order_id
+         ORDER BY d.created_at DESC LIMIT 30`
+      )
+      .all();
+
+    const auditLogs = db
+      .prepare('SELECT * FROM audit_logs ORDER BY rowid DESC LIMIT 50')
+      .all();
+
+    const chainVerification = verifyAuditLogChain(db);
+
+    const adminActions = db
+      .prepare('SELECT * FROM admin_actions ORDER BY created_at DESC LIMIT 30')
+      .all();
+
+    const systemSettings = db.prepare('SELECT * FROM system_settings ORDER BY key ASC').all();
+
+    return res.json({
+      overview: {
+        totalMerchants: merchantStats.total || 0,
+        verifiedMerchants: merchantStats.verified || 0,
+        pendingKyb: merchantStats.pending_kyb || 0,
+        activeStores: storeStats.active_stores || 0,
+        completedTransactions: paymentStats.completed || 0,
+        failedPayments: paymentStats.failed || 0,
+        transactionVolumePi: stroopsToPi(paymentStats.volume_stroops || 0),
+        commissionRevenuePi: stroopsToPi(commissionStats.total_fees || 0),
+        subscriptionMrrUsd: ((subscriptionRevenue.mrr_cents || 0) / 100).toFixed(2),
+      },
+      merchants,
+      riskAlerts,
+      disputes,
+      auditLogs,
+      chainVerification,
+      adminActions,
+      systemSettings,
+    });
+  });
+
+  router.get('/audit-logs', (req, res) => {
+    const action = typeof req.query.action === 'string' ? req.query.action.trim() : '';
+    const actorRole = typeof req.query.actorRole === 'string' ? req.query.actorRole.trim() : '';
+    const entityType = typeof req.query.entityType === 'string' ? req.query.entityType.trim() : '';
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+    const limit = Math.min(500, Math.max(10, Number(req.query.limit) || 150));
+
+    let logs = db
+      .prepare('SELECT * FROM audit_logs ORDER BY rowid DESC LIMIT ?')
+      .all(limit) as Array<Record<string, unknown>>;
+
+    if (action) logs = logs.filter((l) => String(l.action) === action);
+    if (actorRole) logs = logs.filter((l) => String(l.actor_role || '') === actorRole);
+    if (entityType) logs = logs.filter((l) => String(l.entity_type || '') === entityType);
+    if (q) {
+      logs = logs.filter((l) =>
+        `${l.action} ${l.actor_user_id} ${l.actor_role} ${l.entity_type} ${l.entity_id} ${l.nature_of_change} ${l.ip_address}`
+          .toLowerCase()
+          .includes(q)
+      );
+    }
+
+    return res.json({
+      logs,
+      chainVerification: verifyAuditLogChain(db),
+    });
+  });
+
+  router.post('/merchants/:id/review', (req, res) => {
+    const schema = z.object({
+      decision: z.enum(['VERIFIED', 'REJECTED', 'SUSPENDED']),
+      notes: z.string().min(3).max(500),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'VALIDATION_ERROR' });
+
+    const merchant = db.prepare('SELECT * FROM merchants WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+    if (!merchant) return res.status(404).json({ error: 'MERCHANT_NOT_FOUND' });
+
+    const actionId = `adm_${crypto.randomUUID().replace(/-/g, '')}`;
+    db.transaction(() => {
+      db.prepare("UPDATE merchants SET verification_status = ?, updated_at = datetime('now') WHERE id = ?").run(
+        parsed.data.decision,
+        req.params.id
+      );
+
+      db.prepare(
+        `UPDATE merchant_verifications
+         SET status = ?, reviewer_user_id = ?, review_notes = ?, reviewed_at = datetime('now')
+         WHERE merchant_id = ? AND status = 'PENDING_REVIEW'`
+      ).run(
+        parsed.data.decision === 'VERIFIED' ? 'APPROVED' : 'REJECTED',
+        req.auth!.userId,
+        parsed.data.notes,
+        req.params.id
+      );
+
+      db.prepare(
+        `INSERT INTO admin_actions (id, admin_user_id, action_type, target_type, target_id, reason, previous_state_json, new_state_json)
+         VALUES (?, ?, 'MERCHANT_KYB_REVIEW', 'merchant', ?, ?, ?, ?)`
+      ).run(
+        actionId,
+        req.auth!.userId,
+        req.params.id,
+        parsed.data.notes,
+        JSON.stringify({ verification_status: merchant.verification_status }),
+        JSON.stringify({ verification_status: parsed.data.decision })
+      );
+
+      writeAuditLog(db, {
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+        action: 'ADMIN_MERCHANT_REVIEWED',
+        entityType: 'merchant',
+        entityId: req.params.id,
+        natureOfChange: `Admin changed merchant KYB status from ${String(merchant.verification_status)} to ${parsed.data.decision}`,
+        metadata: { decision: parsed.data.decision, notes: parsed.data.notes },
+        ipAddress: req.ip,
+      });
+    })();
+
+    return res.json({ updated: true, verificationStatus: parsed.data.decision });
+  });
+
+  router.post('/disputes/:id/resolve', (req, res) => {
+    const schema = z.object({
+      status: z.enum(['UNDER_ADMIN_REVIEW', 'RESOLVED_BUYER', 'RESOLVED_MERCHANT', 'CLOSED']),
+      resolutionNotes: z.string().min(5).max(1000),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'VALIDATION_ERROR' });
+
+    const dispute = db.prepare('SELECT * FROM disputes WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+    if (!dispute) return res.status(404).json({ error: 'DISPUTE_NOT_FOUND' });
+
+    db.transaction(() => {
+      db.prepare(
+        "UPDATE disputes SET status = ?, resolution_notes = ?, updated_at = datetime('now') WHERE id = ?"
+      ).run(parsed.data.status, parsed.data.resolutionNotes, req.params.id);
+
+      db.prepare(
+        `INSERT INTO admin_actions (id, admin_user_id, action_type, target_type, target_id, reason, previous_state_json, new_state_json)
+         VALUES (?, ?, 'DISPUTE_RESOLUTION', 'dispute', ?, ?, ?, ?)`
+      ).run(
+        `adm_${crypto.randomUUID().replace(/-/g, '')}`,
+        req.auth!.userId,
+        req.params.id,
+        parsed.data.resolutionNotes,
+        JSON.stringify({ status: dispute.status }),
+        JSON.stringify({ status: parsed.data.status })
+      );
+
+      writeAuditLog(db, {
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+        action: 'ADMIN_DISPUTE_RESOLVED',
+        entityType: 'dispute',
+        entityId: req.params.id,
+        natureOfChange: `Admin resolved dispute from ${String(dispute.status)} to ${parsed.data.status}`,
+        metadata: { status: parsed.data.status },
+        ipAddress: req.ip,
+      });
+    })();
+
+    return res.json({ updated: true, status: parsed.data.status });
+  });
+
+  router.post('/risk-events/:id/resolve', (req, res) => {
+    const schema = z.object({
+      notes: z.string().trim().min(5).max(500),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'VALIDATION_ERROR' });
+
+    const event = db.prepare('SELECT * FROM risk_events WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+    if (!event) return res.status(404).json({ error: 'RISK_EVENT_NOT_FOUND' });
+
+    db.transaction(() => {
+      db.prepare('UPDATE risk_events SET resolved = 1 WHERE id = ?').run(req.params.id);
+
+      db.prepare(
+        `INSERT INTO admin_actions (id, admin_user_id, action_type, target_type, target_id, reason, previous_state_json, new_state_json)
+         VALUES (?, ?, 'RISK_EVENT_RESOLVED', 'risk_event', ?, ?, ?, ?)`
+      ).run(
+        `adm_${crypto.randomUUID().replace(/-/g, '')}`,
+        req.auth!.userId,
+        req.params.id,
+        parsed.data.notes,
+        JSON.stringify({ resolved: Number(event.resolved || 0) }),
+        JSON.stringify({ resolved: 1 })
+      );
+
+      writeAuditLog(db, {
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+        action: 'ADMIN_RISK_EVENT_RESOLVED',
+        entityType: 'risk_event',
+        entityId: req.params.id,
+        natureOfChange: `Resolved ${String(event.risk_level)} risk event (score ${String(event.risk_score)})`,
+        metadata: { riskLevel: event.risk_level, riskScore: event.risk_score },
+        ipAddress: req.ip,
+      });
+    })();
+
+    return res.json({ resolved: true, id: req.params.id });
+  });
+
+  router.patch('/settings', (req, res) => {
+    const schema = z.object({
+      key: z.enum([
+        'high_value_payments_enabled',
+        'high_value_threshold_stroops',
+        'custodial_a2u_payouts_enabled',
+        'pi_network_mode',
+      ]),
+      value: z.string().min(1).max(120),
+      reason: z.string().min(5).max(300),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'VALIDATION_ERROR' });
+
+    const prev = db.prepare('SELECT value FROM system_settings WHERE key = ?').get(parsed.data.key) as { value: string } | undefined;
+
+    db.transaction(() => {
+      db.prepare(
+        "UPDATE system_settings SET value = ?, updated_at = datetime('now') WHERE key = ?"
+      ).run(parsed.data.value, parsed.data.key);
+
+      db.prepare(
+        `INSERT INTO admin_actions (id, admin_user_id, action_type, target_type, target_id, reason, previous_state_json, new_state_json)
+         VALUES (?, ?, 'SYSTEM_SETTING_UPDATE', 'system_setting', ?, ?, ?, ?)`
+      ).run(
+        `adm_${crypto.randomUUID().replace(/-/g, '')}`,
+        req.auth!.userId,
+        parsed.data.key,
+        parsed.data.reason,
+        JSON.stringify({ value: prev?.value ?? null }),
+        JSON.stringify({ value: parsed.data.value })
+      );
+
+      writeAuditLog(db, {
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+        action: 'ADMIN_SETTING_UPDATED',
+        entityType: 'system_setting',
+        entityId: parsed.data.key,
+        natureOfChange: `Updated system setting ${parsed.data.key}: ${prev?.value ?? 'unset'} -> ${parsed.data.value}`,
+        metadata: { previous: prev?.value ?? null, next: parsed.data.value, reason: parsed.data.reason },
+        ipAddress: req.ip,
+      });
+    })();
+
+    return res.json({ updated: true, key: parsed.data.key, value: parsed.data.value });
+  });
+
+  return router;
+}
+

@@ -1,0 +1,8 @@
+{
+  "name": "PI TRADE CONNECT",
+  "description": "Global Buyer-Seller Commerce & Pi Payment Integration Network connecting WooCommerce, e-commerce platforms, and B2B merchants to authorized Pi Network payments.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

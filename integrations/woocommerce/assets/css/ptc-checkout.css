@@ -1,0 +1,20 @@
+.ptc-pay-panel {
+  border: 1px solid #2b3242;
+  background: #111520;
+  color: #f1f3f7;
+  padding: 20px;
+  border-radius: 8px;
+  max-width: 520px;
+  margin: 16px 0;
+}
+.ptc-pay-panel h3 {
+  margin-top: 0;
+  color: #f1f3f7;
+}
+.ptc-status-error {
+  color: #f87171;
+}
+.ptc-env-note {
+  font-size: 0.9em;
+  color: #d4af37;
+}

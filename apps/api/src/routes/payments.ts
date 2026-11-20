@@ -1,0 +1,1018 @@
+import { Router } from 'express';
+import crypto from 'node:crypto';
+import type Database from 'better-sqlite3';
+import { z } from 'zod';
+import { PiNetworkClient } from '../../../../packages/payment-core/src/pi-network-client.ts';
+import { assertValidPaymentTransition } from '../../../../packages/payment-core/src/state-machine.ts';
+import { calculateCommission } from '../../../../packages/payment-core/src/commission-engine.ts';
+import { stroopsToPi } from '../../../../packages/payment-core/src/decimal-money.ts';
+import { evaluateTransactionRisk } from '../../../../packages/security/src/risk-engine.ts';
+import {
+  MerchantVerificationStatus,
+  PaymentStatus,
+  PlanTier,
+} from '../../../../packages/shared/src/types.ts';
+import {
+  checkHighValueWebAuthnRequirement,
+  requireAuth,
+  writeAuditLog,
+} from '../middleware/security.ts';
+import { dispatchMerchantWebhook } from '../services/webhook-dispatcher.ts';
+
+export function createPaymentsRouter(
+  db: Database.Database,
+  piClient: PiNetworkClient = new PiNetworkClient()
+): Router {
+  const router = Router();
+
+  function getComplianceSettings() {
+    const rows = db.prepare('SELECT key, value FROM system_settings').all() as Array<{ key: string; value: string }>;
+    const map = new Map(rows.map((r) => [r.key, r.value]));
+    return {
+      highValueEnabled: (map.get('high_value_payments_enabled') || process.env.ENABLE_HIGH_VALUE_PAYMENTS) === 'true',
+      highValueThresholdStroops: Number(map.get('high_value_threshold_stroops') || process.env.HIGH_VALUE_THRESHOLD_STROOPS || 10_000_000_000),
+      singleTxMaxStroops: Number(process.env.SINGLE_TX_MAX_STROOPS || 50_000_000_000),
+      manualReviewThresholdStroops: Number(process.env.REQUIRE_MANUAL_REVIEW_ABOVE_STROOPS || 5_000_000_000),
+      custodialA2uEnabled: (map.get('custodial_a2u_payouts_enabled') || process.env.ENABLE_CUSTODIAL_A2U_PAYOUTS) === 'true',
+      networkMode: map.get('pi_network_mode') || process.env.PI_NETWORK_MODE || 'testnet_sandbox',
+    };
+  }
+
+  /**
+   * Step 1: Create/register a Pi payment attempt bound to a server-verified order.
+   * Never trusts browser-supplied amount.
+   */
+  router.post('/create', (req, res) => {
+    const schema = z.object({
+      orderId: z.string().min(4),
+      piPaymentId: z.string().min(6).max(160),
+      payerPiUid: z.string().max(120).optional(),
+      idempotencyKey: z.string().min(8).max(128).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() });
+
+    const { orderId, piPaymentId, payerPiUid } = parsed.data;
+    const idempotencyKey =
+      parsed.data.idempotencyKey ||
+      (typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'] : '') ||
+      `idem_${orderId}_${piPaymentId}`;
+
+    // Idempotency return if already processed
+    const existingIdem = db
+      .prepare('SELECT response_status, response_body_json FROM idempotency_keys WHERE idempotency_key = ?')
+      .get(idempotencyKey) as { response_status: number; response_body_json: string } | undefined;
+    if (existingIdem) {
+      return res.status(existingIdem.response_status).json(JSON.parse(existingIdem.response_body_json));
+    }
+
+    const order = db
+      .prepare(
+        `SELECT o.*, m.verification_status, m.created_at as merchant_created_at
+         FROM orders o
+         JOIN merchants m ON m.id = o.merchant_id
+         WHERE o.id = ? OR o.order_reference = ?`
+      )
+      .get(orderId, orderId) as Record<string, unknown> | undefined;
+
+    if (!order) return res.status(404).json({ error: 'ORDER_NOT_FOUND' });
+    if (order.status === 'PAID' || order.status === 'FULFILLED') {
+      return res.status(409).json({ error: 'ORDER_ALREADY_PAID', message: 'Order has already been paid' });
+    }
+
+    const duplicatePayment = db
+      .prepare('SELECT id FROM payments WHERE pi_payment_id = ?')
+      .get(piPaymentId);
+    if (duplicatePayment) {
+      return res.status(409).json({ error: 'DUPLICATE_PI_PAYMENT_ID' });
+    }
+
+    const webauthnCheck = checkHighValueWebAuthnRequirement(db, req.auth, Number(order.total_stroops));
+    if (webauthnCheck.required && !webauthnCheck.satisfied) {
+      return res.status(403).json({
+        error: 'WEBAUTHN_STEP_UP_REQUIRED',
+        requiresWebAuthnStepUp: true,
+        message: 'High-value transaction (>= 100 Pi) requires biometric WebAuthn verification.',
+      });
+    }
+
+    const settings = getComplianceSettings();
+    const recentTxCount = (
+      db
+        .prepare("SELECT COUNT(*) as cnt FROM payments WHERE merchant_id = ? AND created_at > datetime('now', '-1 hour')")
+        .get(String(order.merchant_id)) as { cnt: number }
+    ).cnt;
+    const recentFailed = (
+      db
+        .prepare("SELECT COUNT(*) as cnt FROM payments WHERE merchant_id = ? AND status = 'FAILED' AND created_at > datetime('now', '-1 hour')")
+        .get(String(order.merchant_id)) as { cnt: number }
+    ).cnt;
+
+    const ageHours = Math.max(
+      0,
+      (Date.now() - new Date(String(order.merchant_created_at)).getTime()) / (1000 * 60 * 60)
+    );
+
+    const risk = evaluateTransactionRisk({
+      amountStroops: Number(order.total_stroops),
+      merchantVerificationStatus: String(order.verification_status) as MerchantVerificationStatus,
+      merchantAccountAgeHours: ageHours,
+      recentTxCountLastHour: recentTxCount,
+      recentFailedCountLastHour: recentFailed,
+      duplicateIdempotencyAttempt: false,
+      highValueEnabled: settings.highValueEnabled,
+      highValueThresholdStroops: settings.highValueThresholdStroops,
+      singleTxMaxStroops: settings.singleTxMaxStroops,
+      manualReviewThresholdStroops: settings.manualReviewThresholdStroops,
+    });
+
+    if (!risk.allowed) {
+      db.prepare(
+        `INSERT INTO risk_events (id, merchant_id, risk_score, risk_level, reasons_json)
+         VALUES (?, ?, ?, ?, ?)`
+      ).run(
+        `rsk_${crypto.randomUUID().replace(/-/g, '')}`,
+        String(order.merchant_id),
+        risk.score,
+        risk.level,
+        JSON.stringify(risk.reasons)
+      );
+
+      return res.status(403).json({
+        error: 'RISK_OR_COMPLIANCE_BLOCKED',
+        riskLevel: risk.level,
+        riskScore: risk.score,
+        reasons: risk.reasons,
+      });
+    }
+
+    const paymentId = `pay_${crypto.randomUUID().replace(/-/g, '')}`;
+    const networkEnv = settings.networkMode === 'mainnet' ? 'MAINNET' : 'TESTNET';
+
+    const tx = db.transaction(() => {
+      db.prepare(
+        `INSERT INTO payments (id, order_id, merchant_id, pi_payment_id, network_environment, amount_stroops, status, payer_pi_uid, idempotency_key, risk_score, risk_level, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, datetime('now', '+30 minutes'))`
+      ).run(
+        paymentId,
+        String(order.id),
+        String(order.merchant_id),
+        piPaymentId,
+        networkEnv,
+        Number(order.total_stroops),
+        payerPiUid ?? null,
+        idempotencyKey,
+        risk.score,
+        risk.level
+      );
+
+      db.prepare(
+        `INSERT INTO payment_events (id, payment_id, previous_status, new_status, event_source, payload_json)
+         VALUES (?, ?, NULL, 'PENDING', 'SERVER_CREATE', ?)`
+      ).run(
+        `pev_${crypto.randomUUID().replace(/-/g, '')}`,
+        paymentId,
+        JSON.stringify({ orderId: order.id, piPaymentId, riskScore: risk.score })
+      );
+
+      if (risk.requiresManualReview || risk.score >= 30) {
+        db.prepare(
+          `INSERT INTO risk_events (id, merchant_id, payment_id, risk_score, risk_level, reasons_json)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        ).run(
+          `rsk_${crypto.randomUUID().replace(/-/g, '')}`,
+          String(order.merchant_id),
+          paymentId,
+          risk.score,
+          risk.level,
+          JSON.stringify(risk.reasons)
+        );
+      }
+
+      const responseBody = {
+        payment: {
+          id: paymentId,
+          orderId: order.id,
+          piPaymentId,
+          amountStroops: Number(order.total_stroops),
+          amountPi: stroopsToPi(Number(order.total_stroops)),
+          status: PaymentStatus.PENDING,
+          networkEnvironment: networkEnv,
+          riskLevel: risk.level,
+        },
+      };
+
+      db.prepare(
+        `INSERT INTO idempotency_keys (idempotency_key, scope, response_status, response_body_json)
+         VALUES (?, 'payment.create', 201, ?)`
+      ).run(idempotencyKey, JSON.stringify(responseBody));
+
+      return responseBody;
+    });
+
+    const body = tx();
+    return res.status(201).json(body);
+  });
+
+  /**
+   * Step 2: Backend payment approval (triggered by Pi SDK onReadyForServerApproval).
+   * Calls Pi Platform API POST /v2/payments/{pi_payment_id}/approve.
+   */
+  router.post('/approve', async (req, res) => {
+    const schema = z.object({
+      piPaymentId: z.string().min(6),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'VALIDATION_ERROR' });
+
+    const payment = db
+      .prepare('SELECT * FROM payments WHERE pi_payment_id = ?')
+      .get(parsed.data.piPaymentId) as Record<string, unknown> | undefined;
+
+    if (!payment) return res.status(404).json({ error: 'PAYMENT_NOT_FOUND' });
+
+    // Idempotent if already approved
+    if (payment.status === PaymentStatus.APPROVED) {
+      return res.json({ status: PaymentStatus.APPROVED, piPaymentId: payment.pi_payment_id, idempotent: true });
+    }
+
+    if (new Date(String(payment.expires_at)).getTime() < Date.now()) {
+      db.prepare("UPDATE payments SET status = 'EXPIRED', updated_at = datetime('now') WHERE id = ?").run(String(payment.id));
+      return res.status(410).json({ error: 'PAYMENT_EXPIRED' });
+    }
+
+    try {
+      assertValidPaymentTransition(payment.status as PaymentStatus, PaymentStatus.APPROVED);
+      const piDto = await piClient.approvePayment(String(payment.pi_payment_id));
+
+      // Verify amount if Pi server returned a live amount > 0 (never allow substitution)
+      if (!piClient.isSandboxHarnessActive() && piDto.amount > 0) {
+        const expectedPi = Number(stroopsToPi(Number(payment.amount_stroops)));
+        if (Math.abs(piDto.amount - expectedPi) > 0.0000001) {
+          throw new Error(`Pi amount mismatch: expected ${expectedPi}, got ${piDto.amount}`);
+        }
+      }
+
+      const tx = db.transaction(() => {
+        db.prepare(
+          "UPDATE payments SET status = 'APPROVED', approved_at = datetime('now'), updated_at = datetime('now') WHERE id = ? AND status = 'PENDING'"
+        ).run(String(payment.id));
+
+        db.prepare(
+          `INSERT INTO payment_events (id, payment_id, previous_status, new_status, event_source, payload_json)
+           VALUES (?, ?, 'PENDING', 'APPROVED', 'PI_SERVER_APPROVE', ?)`
+        ).run(
+          `pev_${crypto.randomUUID().replace(/-/g, '')}`,
+          String(payment.id),
+          JSON.stringify({ piNetwork: piDto.network, developerApproved: piDto.status.developer_approved })
+        );
+      });
+      tx();
+
+      return res.json({
+        approved: true,
+        status: PaymentStatus.APPROVED,
+        piPaymentId: payment.pi_payment_id,
+        network: piDto.network,
+      });
+    } catch (err) {
+      db.prepare(
+        `INSERT INTO payment_events (id, payment_id, previous_status, new_status, event_source, payload_json)
+         VALUES (?, ?, ?, 'FAILED', 'PI_APPROVE_ERROR', ?)`
+      ).run(
+        `pev_${crypto.randomUUID().replace(/-/g, '')}`,
+        String(payment.id),
+        String(payment.status),
+        JSON.stringify({ error: err instanceof Error ? err.message : 'Approve failed' })
+      );
+
+      return res.status(400).json({
+        error: 'PAYMENT_APPROVAL_FAILED',
+        message: err instanceof Error ? err.message : 'Approval error',
+      });
+    }
+  });
+
+  /**
+   * Step 3: Backend payment completion (triggered by Pi SDK onReadyForServerCompletion).
+   * Calls Pi Platform API POST /v2/payments/{pi_payment_id}/complete with { txid }.
+   * Only verified completion marks the order as PAID and records commission/transaction ledger.
+   */
+  router.post('/complete', async (req, res) => {
+    const schema = z.object({
+      piPaymentId: z.string().min(6),
+      txid: z.string().min(12).max(160),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() });
+
+    const { piPaymentId, txid } = parsed.data;
+
+    const payment = db
+      .prepare('SELECT * FROM payments WHERE pi_payment_id = ?')
+      .get(piPaymentId) as Record<string, unknown> | undefined;
+
+    if (!payment) return res.status(404).json({ error: 'PAYMENT_NOT_FOUND' });
+
+    // Prevent txid substitution / reuse across different payments
+    const existingTxid = db
+      .prepare('SELECT id, pi_payment_id FROM payments WHERE pi_txid = ? AND id != ?')
+      .get(txid, String(payment.id));
+    if (existingTxid) {
+      return res.status(409).json({
+        error: 'DUPLICATE_TXID_BLOCKED',
+        message: 'Blockchain transaction ID already bound to another payment',
+      });
+    }
+
+    // Idempotent if already completed with same txid
+    if (payment.status === PaymentStatus.COMPLETED && payment.pi_txid === txid) {
+      return res.json({
+        completed: true,
+        status: PaymentStatus.COMPLETED,
+        orderStatus: 'PAID',
+        piPaymentId,
+        txid,
+        idempotent: true,
+      });
+    }
+
+    try {
+      assertValidPaymentTransition(payment.status as PaymentStatus, PaymentStatus.COMPLETED);
+      const piDto = await piClient.completePayment(piPaymentId, txid);
+
+      if (!piDto.status.developer_completed || !piDto.status.transaction_verified) {
+        throw new Error('Pi Platform did not verify completion and blockchain transaction');
+      }
+
+      const order = db
+        .prepare('SELECT * FROM orders WHERE id = ?')
+        .get(String(payment.order_id)) as Record<string, unknown>;
+      const merchant = db
+        .prepare('SELECT * FROM merchants WHERE id = ?')
+        .get(String(payment.merchant_id)) as Record<string, unknown>;
+
+      const settings = getComplianceSettings();
+      const commission = calculateCommission({
+        grossStroops: Number(payment.amount_stroops),
+        planTier: String(merchant.plan_tier) as PlanTier,
+        merchantOverride: merchant.custom_fee_bps
+          ? { feePercentageBps: Number(merchant.custom_fee_bps) }
+          : undefined,
+      });
+
+      const txId = `txn_${crypto.randomUUID().replace(/-/g, '')}`;
+      const commId = `com_${crypto.randomUUID().replace(/-/g, '')}`;
+
+      const dbTx = db.transaction(() => {
+        const updatePayment = db
+          .prepare(
+            `UPDATE payments
+             SET status = 'COMPLETED', pi_txid = ?, verified_by_pi_api = 1, completed_at = datetime('now'), updated_at = datetime('now')
+             WHERE id = ? AND status = 'APPROVED'`
+          )
+          .run(txid, String(payment.id));
+
+        if (updatePayment.changes === 0) {
+          throw new Error('Race condition prevented: payment status changed concurrently');
+        }
+
+        db.prepare(
+          "UPDATE orders SET status = 'PAID', updated_at = datetime('now') WHERE id = ?"
+        ).run(String(order.id));
+
+        // Decrement inventory for product order items
+        const items = db
+          .prepare("SELECT item_id, quantity FROM order_items WHERE order_id = ? AND item_type = 'PRODUCT'")
+          .all(String(order.id)) as Array<{ item_id: string | null; quantity: number }>;
+        for (const item of items) {
+          if (item.item_id) {
+            db.prepare(
+              'UPDATE inventory SET quantity_available = MAX(0, quantity_available - ?), updated_at = datetime(\'now\') WHERE product_id = ?'
+            ).run(item.quantity, item.item_id);
+          }
+        }
+
+        db.prepare(
+          'UPDATE merchants SET completed_order_count = completed_order_count + 1, updated_at = datetime(\'now\') WHERE id = ?'
+        ).run(String(merchant.id));
+
+        const settlementMode = settings.custodialA2uEnabled
+          ? 'FACILITATED_LEDGER_PENDING_KYB'
+          : 'DIRECT_MERCHANT_APP';
+
+        db.prepare(
+          `INSERT INTO transactions (id, payment_id, order_id, merchant_id, tx_type, gross_stroops, fee_stroops, net_stroops, blockchain_txid, settlement_mode)
+           VALUES (?, ?, ?, ?, 'PAYMENT_CAPTURE', ?, ?, ?, ?, ?)`
+        ).run(
+          txId,
+          String(payment.id),
+          String(order.id),
+          String(merchant.id),
+          commission.grossStroops,
+          commission.feeStroops,
+          commission.netSellerStroops,
+          txid,
+          settlementMode
+        );
+
+        db.prepare(
+          `INSERT INTO commissions (id, transaction_id, merchant_id, plan_tier, rule_applied, gross_stroops, fee_stroops, net_seller_stroops, effective_rate_bps)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          commId,
+          txId,
+          String(merchant.id),
+          String(merchant.plan_tier),
+          commission.ruleApplied,
+          commission.grossStroops,
+          commission.feeStroops,
+          commission.netSellerStroops,
+          commission.effectiveRateBps
+        );
+
+        db.prepare(
+          `INSERT INTO payment_events (id, payment_id, previous_status, new_status, event_source, payload_json)
+           VALUES (?, ?, 'APPROVED', 'COMPLETED', 'PI_SERVER_COMPLETE', ?)`
+        ).run(
+          `pev_${crypto.randomUUID().replace(/-/g, '')}`,
+          String(payment.id),
+          JSON.stringify({ txid, settlementMode, feeStroops: commission.feeStroops })
+        );
+
+        writeAuditLog(db, {
+          actorUserId: req.auth?.userId,
+          actorRole: req.auth?.role,
+          action: 'PAYMENT_COMPLETED',
+          entityType: 'payment',
+          entityId: String(payment.id),
+          natureOfChange: `Completed Pi payment (${stroopsToPi(Number(payment.amount_stroops))} Pi) for order ${String(order.order_reference)}`,
+          metadata: { orderId: order.id, txid, amountStroops: payment.amount_stroops },
+          ipAddress: req.ip,
+        });
+      });
+
+      dbTx();
+
+      // Dispatch signed webhook to merchant stores (e.g. WooCommerce)
+      void dispatchMerchantWebhook(db, String(merchant.id), 'payment.completed', {
+        paymentId: payment.id,
+        piPaymentId,
+        txid,
+        orderId: order.id,
+        orderReference: order.order_reference,
+        externalOrderId: order.external_order_id,
+        amountPi: stroopsToPi(Number(payment.amount_stroops)),
+        status: PaymentStatus.COMPLETED,
+      });
+
+      return res.json({
+        completed: true,
+        status: PaymentStatus.COMPLETED,
+        orderStatus: 'PAID',
+        paymentId: payment.id,
+        piPaymentId,
+        txid,
+        orderId: order.id,
+        orderReference: order.order_reference,
+        receipt: {
+          grossPi: commission.grossPi,
+          feePi: commission.feePi,
+          netSellerPi: commission.netSellerPi,
+          network: piDto.network,
+          verifiedByPiApi: true,
+        },
+      });
+    } catch (err) {
+      return res.status(400).json({
+        error: 'PAYMENT_COMPLETION_FAILED',
+        message: err instanceof Error ? err.message : 'Completion error',
+      });
+    }
+  });
+
+  router.post('/cancel', async (req, res) => {
+    const schema = z.object({ piPaymentId: z.string().min(6), reason: z.string().max(200).optional() });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'VALIDATION_ERROR' });
+
+    const payment = db.prepare('SELECT * FROM payments WHERE pi_payment_id = ?').get(parsed.data.piPaymentId) as Record<string, unknown> | undefined;
+    if (!payment) return res.status(404).json({ error: 'PAYMENT_NOT_FOUND' });
+
+    try {
+      assertValidPaymentTransition(payment.status as PaymentStatus, PaymentStatus.CANCELLED);
+      await piClient.cancelPayment(parsed.data.piPaymentId);
+
+      db.transaction(() => {
+        db.prepare("UPDATE payments SET status = 'CANCELLED', updated_at = datetime('now') WHERE id = ?").run(String(payment.id));
+        db.prepare("UPDATE orders SET status = 'CANCELLED', updated_at = datetime('now') WHERE id = ?").run(String(payment.order_id));
+        db.prepare(
+          `INSERT INTO payment_events (id, payment_id, previous_status, new_status, event_source, payload_json)
+           VALUES (?, ?, ?, 'CANCELLED', 'CLIENT_OR_MERCHANT_CANCEL', ?)`
+        ).run(`pev_${crypto.randomUUID().replace(/-/g, '')}`, String(payment.id), String(payment.status), JSON.stringify({ reason: parsed.data.reason || 'Cancelled' }));
+      })();
+
+      return res.json({ cancelled: true, status: PaymentStatus.CANCELLED });
+    } catch (err) {
+      return res.status(400).json({ error: 'CANCEL_FAILED', message: err instanceof Error ? err.message : 'Cannot cancel' });
+    }
+  });
+
+  router.get('/history/me', requireAuth, (req, res) => {
+    const rows = db
+      .prepare(
+        `SELECT p.*, o.order_reference, o.status as order_status, m.business_name,
+                m.pi_app_wallet_public as recipient_address,
+                m.support_email as merchant_support_email,
+                (SELECT t.id FROM transactions t WHERE t.payment_id = p.id AND t.tx_type = 'PAYMENT_CAPTURE' LIMIT 1) as transaction_id,
+                COALESCE(tn.label, '') as private_label,
+                COALESCE(tn.note, '') as private_note,
+                d.id as dispute_id,
+                d.status as dispute_status,
+                d.reason_category as dispute_reason_category,
+                d.description as dispute_description,
+                d.evidence_json as dispute_evidence_json,
+                d.merchant_response as dispute_merchant_response,
+                d.updated_at as dispute_updated_at
+         FROM payments p
+         JOIN orders o ON o.id = p.order_id
+         JOIN merchants m ON m.id = p.merchant_id
+         LEFT JOIN transaction_notes tn ON tn.payment_id = p.id AND tn.user_id = ?
+         LEFT JOIN disputes d ON d.payment_id = p.id
+         WHERE o.buyer_user_id = ? OR LOWER(o.buyer_email) = LOWER(?)
+         ORDER BY p.created_at DESC
+         LIMIT 50`
+      )
+      .all(req.auth!.userId, req.auth!.userId, req.auth!.email) as Array<Record<string, unknown>>;
+
+    const favorites = db
+      .prepare(
+        `SELECT id, wallet_address, label, merchant_id, business_name, created_at
+         FROM favorite_wallets
+         WHERE user_id = ?
+         ORDER BY created_at DESC`
+      )
+      .all(req.auth!.userId) as Array<Record<string, unknown>>;
+
+    const favoriteSet = new Set(favorites.map((f) => String(f.wallet_address).toLowerCase()));
+
+    return res.json({
+      payments: rows.map((r) => {
+        const addr = String(r.recipient_address || r.merchant_support_email || '');
+        return {
+          ...r,
+          amountPi: stroopsToPi(Number(r.amount_stroops)),
+          is_favorite_wallet: addr ? favoriteSet.has(addr.toLowerCase()) : false,
+        };
+      }),
+      favorites,
+    });
+  });
+
+  router.get('/favorites', requireAuth, (req, res) => {
+    const favorites = db
+      .prepare(
+        `SELECT id, wallet_address, label, merchant_id, business_name, created_at
+         FROM favorite_wallets
+         WHERE user_id = ?
+         ORDER BY created_at DESC`
+      )
+      .all(req.auth!.userId);
+    return res.json({ favorites });
+  });
+
+  router.post('/favorites', requireAuth, (req, res) => {
+    const schema = z.object({
+      walletAddress: z.string().trim().min(3).max(160),
+      label: z.string().trim().max(80).default(''),
+      merchantId: z.string().trim().max(80).optional(),
+      businessName: z.string().trim().max(150).default(''),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'VALIDATION_ERROR', issues: parsed.error.issues });
+    }
+
+    const { walletAddress, label, merchantId, businessName } = parsed.data;
+    const existing = db
+      .prepare('SELECT id FROM favorite_wallets WHERE user_id = ? AND LOWER(wallet_address) = LOWER(?)')
+      .get(req.auth!.userId, walletAddress) as { id: string } | undefined;
+
+    if (existing) {
+      db.prepare(
+        `UPDATE favorite_wallets
+         SET label = COALESCE(NULLIF(?, ''), label),
+             business_name = COALESCE(NULLIF(?, ''), business_name)
+         WHERE id = ?`
+      ).run(label, businessName, existing.id);
+      const updated = db.prepare('SELECT * FROM favorite_wallets WHERE id = ?').get(existing.id);
+      return res.json({ favorite: updated, favorited: true });
+    }
+
+    const id = `fav_${crypto.randomUUID().replace(/-/g, '')}`;
+    db.prepare(
+      `INSERT INTO favorite_wallets (id, user_id, wallet_address, label, merchant_id, business_name)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    ).run(id, req.auth!.userId, walletAddress, label || businessName || 'Saved Wallet', merchantId || null, businessName);
+
+    const created = db.prepare('SELECT * FROM favorite_wallets WHERE id = ?').get(id);
+    return res.status(201).json({ favorite: created, favorited: true });
+  });
+
+  router.post('/favorites/toggle', requireAuth, (req, res) => {
+    const schema = z.object({
+      walletAddress: z.string().trim().min(3).max(160),
+      label: z.string().trim().max(80).default(''),
+      merchantId: z.string().trim().max(80).optional(),
+      businessName: z.string().trim().max(150).default(''),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'VALIDATION_ERROR', issues: parsed.error.issues });
+    }
+
+    const { walletAddress, label, merchantId, businessName } = parsed.data;
+    const existing = db
+      .prepare('SELECT id FROM favorite_wallets WHERE user_id = ? AND LOWER(wallet_address) = LOWER(?)')
+      .get(req.auth!.userId, walletAddress) as { id: string } | undefined;
+
+    if (existing) {
+      db.prepare('DELETE FROM favorite_wallets WHERE id = ?').run(existing.id);
+      return res.json({ favorited: false, walletAddress });
+    }
+
+    const id = `fav_${crypto.randomUUID().replace(/-/g, '')}`;
+    db.prepare(
+      `INSERT INTO favorite_wallets (id, user_id, wallet_address, label, merchant_id, business_name)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    ).run(id, req.auth!.userId, walletAddress, label || businessName || 'Saved Wallet', merchantId || null, businessName);
+
+    const created = db.prepare('SELECT * FROM favorite_wallets WHERE id = ?').get(id);
+    return res.status(201).json({ favorited: true, favorite: created, walletAddress });
+  });
+
+  router.delete('/favorites/:walletAddress', requireAuth, (req, res) => {
+    const walletAddress = decodeURIComponent(req.params.walletAddress || '').trim();
+    if (!walletAddress) return res.status(400).json({ error: 'VALIDATION_ERROR' });
+    const info = db
+      .prepare('DELETE FROM favorite_wallets WHERE user_id = ? AND LOWER(wallet_address) = LOWER(?)')
+      .run(req.auth!.userId, walletAddress);
+    return res.json({ removed: info.changes > 0, walletAddress });
+  });
+
+  router.put('/:paymentId/note', requireAuth, (req, res) => {
+    const schema = z.object({
+      label: z.string().trim().max(60).default(''),
+      note: z.string().trim().max(500).default(''),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'VALIDATION_ERROR', issues: parsed.error.issues });
+    }
+
+    const owned = db
+      .prepare(
+        `SELECT p.id
+         FROM payments p
+         JOIN orders o ON o.id = p.order_id
+         WHERE p.id = ? AND (o.buyer_user_id = ? OR o.buyer_email = ?)`
+      )
+      .get(req.params.paymentId, req.auth!.userId, req.auth!.email) as { id: string } | undefined;
+
+    if (!owned) {
+      return res.status(404).json({
+        error: 'PAYMENT_NOT_FOUND',
+        message: 'Transaction not found for this account.',
+      });
+    }
+
+    const { label, note } = parsed.data;
+    if (!label && !note) {
+      db.prepare('DELETE FROM transaction_notes WHERE user_id = ? AND payment_id = ?').run(
+        req.auth!.userId,
+        owned.id
+      );
+      return res.json({ paymentId: owned.id, privateLabel: '', privateNote: '' });
+    }
+
+    const existing = db
+      .prepare('SELECT id FROM transaction_notes WHERE user_id = ? AND payment_id = ?')
+      .get(req.auth!.userId, owned.id) as { id: string } | undefined;
+
+    if (existing) {
+      db.prepare(
+        `UPDATE transaction_notes
+         SET label = ?, note = ?, updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(label, note, existing.id);
+    } else {
+      db.prepare(
+        `INSERT INTO transaction_notes (id, user_id, payment_id, label, note)
+         VALUES (?, ?, ?, ?, ?)`
+      ).run(`tnote_${crypto.randomUUID().replace(/-/g, '')}`, req.auth!.userId, owned.id, label, note);
+    }
+
+    return res.json({
+      paymentId: owned.id,
+      privateLabel: label,
+      privateNote: note,
+    });
+  });
+
+  router.get('/:piPaymentId', (req, res) => {
+    const payment = db
+      .prepare(
+        `SELECT p.*, o.order_reference, o.external_order_id, o.status as order_status, m.business_name
+         FROM payments p
+         JOIN orders o ON o.id = p.order_id
+         JOIN merchants m ON m.id = p.merchant_id
+         WHERE p.pi_payment_id = ? OR p.id = ?`
+      )
+      .get(req.params.piPaymentId, req.params.piPaymentId) as Record<string, unknown> | undefined;
+
+    if (!payment) return res.status(404).json({ error: 'PAYMENT_NOT_FOUND' });
+
+    const events = db
+      .prepare('SELECT * FROM payment_events WHERE payment_id = ? ORDER BY created_at ASC')
+      .all(String(payment.id));
+
+    return res.json({
+      payment: {
+        ...payment,
+        amountPi: stroopsToPi(Number(payment.amount_stroops)),
+      },
+      events,
+    });
+  });
+
+  // Refund request workflow (respecting Pi A2U feasibility gate)
+  router.post('/refunds', requireAuth, (req, res) => {
+    const schema = z.object({
+      orderId: z.string().min(4),
+      reason: z.string().trim().min(5).max(500),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'VALIDATION_ERROR' });
+
+    const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(parsed.data.orderId) as Record<string, unknown> | undefined;
+    if (!order) return res.status(404).json({ error: 'ORDER_NOT_FOUND' });
+
+    const isOwner =
+      (order.buyer_user_id && String(order.buyer_user_id) === req.auth!.userId) ||
+      String(order.buyer_email || '').toLowerCase() === req.auth!.email.toLowerCase() ||
+      (req.auth!.merchantId && String(order.merchant_id) === req.auth!.merchantId);
+
+    if (!isOwner && req.auth!.role !== 'ADMIN' && req.auth!.role !== 'SUPER_ADMIN') {
+      return res.status(403).json({
+        error: 'FORBIDDEN',
+        message: 'Only the buyer or merchant on this order may request a refund.',
+      });
+    }
+
+    const payment = db
+      .prepare("SELECT * FROM payments WHERE order_id = ? AND status = 'COMPLETED'")
+      .get(String(order.id)) as Record<string, unknown> | undefined;
+    if (!payment) {
+      return res.status(400).json({ error: 'NO_COMPLETED_PAYMENT', message: 'Refunds can only be requested on verified completed payments' });
+    }
+
+    const existingRefund = db
+      .prepare('SELECT id FROM refunds WHERE payment_id = ?')
+      .get(String(payment.id)) as { id: string } | undefined;
+    if (existingRefund) {
+      return res.status(409).json({
+        error: 'REFUND_ALREADY_REQUESTED',
+        message: 'A refund request already exists for this payment.',
+      });
+    }
+
+    const merchant = db
+      .prepare('SELECT user_id FROM merchants WHERE id = ?')
+      .get(String(order.merchant_id)) as { user_id: string } | undefined;
+
+    const settings = getComplianceSettings();
+    const refundId = `ref_${crypto.randomUUID().replace(/-/g, '')}`;
+    const note = settings.custodialA2uEnabled
+      ? 'Queued for Pi App-to-User (A2U) refund settlement'
+      : 'Merchant direct-refund review required (automated custodial A2U payouts disabled pending KYB/Mainnet approval)';
+
+    db.transaction(() => {
+      db.prepare(
+        `INSERT INTO refunds (id, payment_id, order_id, merchant_id, requested_by_user_id, amount_stroops, reason, status, notes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'REFUND_PENDING', ?)`
+      ).run(refundId, String(payment.id), String(order.id), String(order.merchant_id), req.auth!.userId, Number(payment.amount_stroops), parsed.data.reason, note);
+
+      db.prepare("UPDATE payments SET status = 'REFUND_PENDING', updated_at = datetime('now') WHERE id = ?").run(String(payment.id));
+      db.prepare("UPDATE orders SET status = 'REFUND_PENDING', updated_at = datetime('now') WHERE id = ?").run(String(order.id));
+
+      if (merchant) {
+        db.prepare(
+          `INSERT INTO notifications (id, user_id, category, title, body, is_read)
+           VALUES (?, ?, 'REFUND', ?, ?, 0)`
+        ).run(
+          `ntf_${crypto.randomUUID().replace(/-/g, '')}`,
+          merchant.user_id,
+          `Refund Requested: Order ${String(order.order_reference)}`,
+          `${req.auth!.email} requested a refund of ${stroopsToPi(Number(payment.amount_stroops))} Pi. Reason: ${parsed.data.reason.slice(0, 140)}`
+        );
+      }
+
+      writeAuditLog(db, {
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+        action: 'REFUND_REQUESTED',
+        entityType: 'refund',
+        entityId: refundId,
+        natureOfChange: `Requested refund of ${stroopsToPi(Number(payment.amount_stroops))} Pi for order ${String(order.order_reference)}`,
+        metadata: {
+          orderId: String(order.id),
+          orderReference: String(order.order_reference),
+          amountStroops: Number(payment.amount_stroops),
+        },
+        ipAddress: req.ip,
+      });
+    })();
+
+    return res.status(201).json({
+      refundId,
+      status: 'REFUND_PENDING',
+      automatedA2uEnabled: settings.custodialA2uEnabled,
+      note,
+    });
+  });
+
+  // Dispute workflow
+  router.post('/disputes', requireAuth, (req, res) => {
+    const schema = z.object({
+      orderId: z.string().min(4),
+      reasonCategory: z.enum(['NON_DELIVERY', 'SIGNIFICANTLY_NOT_AS_DESCRIBED', 'UNAUTHORIZED_CHARGE', 'SERVICE_INCOMPLETE']),
+      description: z.string().trim().min(10).max(2000),
+      evidence: z.string().trim().max(4000).optional(),
+      evidenceUrls: z.array(z.string().trim().max(500)).max(5).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'VALIDATION_ERROR', issues: parsed.error.issues });
+    }
+
+    const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(parsed.data.orderId) as Record<string, unknown> | undefined;
+    if (!order) return res.status(404).json({ error: 'ORDER_NOT_FOUND' });
+
+    const isBuyerOwner =
+      (order.buyer_user_id && String(order.buyer_user_id) === req.auth!.userId) ||
+      String(order.buyer_email || '').toLowerCase() === req.auth!.email.toLowerCase();
+    if (!isBuyerOwner) {
+      return res.status(403).json({
+        error: 'FORBIDDEN',
+        message: 'Only the buyer on this order can open a dispute.',
+      });
+    }
+
+    const payment = db.prepare('SELECT * FROM payments WHERE order_id = ?').get(String(order.id)) as Record<string, unknown> | undefined;
+    if (!payment || payment.status !== 'COMPLETED') {
+      return res.status(400).json({ error: 'DISPUTE_REQUIRES_COMPLETED_PAYMENT' });
+    }
+
+    const existingDispute = db
+      .prepare('SELECT id FROM disputes WHERE payment_id = ?')
+      .get(String(payment.id)) as { id: string } | undefined;
+    if (existingDispute) {
+      return res.status(409).json({
+        error: 'DISPUTE_ALREADY_EXISTS',
+        message: 'A dispute has already been submitted for this transaction.',
+      });
+    }
+
+    const evidenceItems: Array<{ type: string; content: string; submittedAt: string }> = [];
+    const nowIso = new Date().toISOString();
+    if (parsed.data.evidence && parsed.data.evidence.length > 0) {
+      evidenceItems.push({
+        type: 'BUYER_STATEMENT_EVIDENCE',
+        content: parsed.data.evidence,
+        submittedAt: nowIso,
+      });
+    }
+    for (const ref of parsed.data.evidenceUrls || []) {
+      if (ref.trim()) {
+        evidenceItems.push({
+          type: 'SUPPORTING_REFERENCE',
+          content: ref.trim(),
+          submittedAt: nowIso,
+        });
+      }
+    }
+
+    const merchant = db
+      .prepare('SELECT id, user_id, business_name FROM merchants WHERE id = ?')
+      .get(String(order.merchant_id)) as { id: string; user_id: string; business_name: string } | undefined;
+
+    const disputeId = `dsp_${crypto.randomUUID().replace(/-/g, '')}`;
+    db.transaction(() => {
+      db.prepare(
+        `INSERT INTO disputes (id, order_id, payment_id, buyer_user_id, merchant_id, reason_category, description, evidence_json, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'OPEN')`
+      ).run(
+        disputeId,
+        String(order.id),
+        String(payment.id),
+        req.auth!.userId,
+        String(order.merchant_id),
+        parsed.data.reasonCategory,
+        parsed.data.description,
+        JSON.stringify(evidenceItems)
+      );
+
+      db.prepare("UPDATE payments SET status = 'DISPUTED', updated_at = datetime('now') WHERE id = ?").run(String(payment.id));
+      db.prepare("UPDATE orders SET status = 'DISPUTED', updated_at = datetime('now') WHERE id = ?").run(String(order.id));
+
+      if (merchant) {
+        db.prepare(
+          `INSERT INTO notifications (id, user_id, category, title, body, is_read)
+           VALUES (?, ?, 'DISPUTE', ?, ?, 0)`
+        ).run(
+          `ntf_${crypto.randomUUID().replace(/-/g, '')}`,
+          merchant.user_id,
+          `Dispute Opened: Order ${String(order.order_reference)}`,
+          `Buyer ${req.auth!.email} marked payment (${stroopsToPi(Number(payment.amount_stroops))} Pi) as DISPUTED (${parsed.data.reasonCategory}). ${parsed.data.evidence ? `Evidence provided: ${parsed.data.evidence.slice(0, 160)}` : parsed.data.description.slice(0, 160)}`
+        );
+      }
+
+      writeAuditLog(db, {
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+        action: 'ORDER_DISPUTED',
+        entityType: 'dispute',
+        entityId: disputeId,
+        natureOfChange: `Buyer disputed order ${String(order.order_reference)} (${parsed.data.reasonCategory})`,
+        metadata: {
+          orderId: String(order.id),
+          orderReference: String(order.order_reference),
+          reasonCategory: parsed.data.reasonCategory,
+          evidenceCount: evidenceItems.length,
+        },
+        ipAddress: req.ip,
+      });
+    })();
+
+    void dispatchMerchantWebhook(db, String(order.merchant_id), 'order.disputed', {
+      disputeId,
+      orderId: String(order.id),
+      orderReference: String(order.order_reference),
+      paymentId: String(payment.id),
+      reasonCategory: parsed.data.reasonCategory,
+      description: parsed.data.description,
+      evidence: evidenceItems,
+    }).catch(() => {});
+
+    return res.status(201).json({
+      disputeId,
+      status: 'OPEN',
+      paymentStatus: 'DISPUTED',
+      merchantNotified: Boolean(merchant),
+      evidenceCount: evidenceItems.length,
+    });
+  });
+
+  // Genuine verified-purchase reviews only
+  router.post('/reviews', requireAuth, (req, res) => {
+    const schema = z.object({
+      orderId: z.string().min(4),
+      rating: z.number().int().min(1).max(5),
+      comment: z.string().min(5).max(1000),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'VALIDATION_ERROR' });
+
+    const order = db
+      .prepare("SELECT * FROM orders WHERE id = ? AND status IN ('PAID', 'FULFILLED')")
+      .get(parsed.data.orderId) as Record<string, unknown> | undefined;
+
+    if (!order) {
+      return res.status(403).json({
+        error: 'VERIFIED_PURCHASE_REQUIRED',
+        message: 'Reviews can only be submitted for verified paid orders.',
+      });
+    }
+
+    const reviewId = `rev_${crypto.randomUUID().replace(/-/g, '')}`;
+    db.transaction(() => {
+      db.prepare(
+        `INSERT INTO reviews (id, order_id, merchant_id, buyer_user_id, rating, comment, verified_purchase)
+         VALUES (?, ?, ?, ?, ?, ?, 1)`
+      ).run(reviewId, String(order.id), String(order.merchant_id), req.auth!.userId, parsed.data.rating, parsed.data.comment);
+
+      const avg = db
+        .prepare('SELECT AVG(rating) as avg_rating FROM reviews WHERE merchant_id = ?')
+        .get(String(order.merchant_id)) as { avg_rating: number };
+
+      db.prepare('UPDATE merchants SET reputation_avg_x100 = ? WHERE id = ?').run(
+        Math.round((avg.avg_rating || 0) * 100),
+        String(order.merchant_id)
+      );
+    })();
+
+    return res.status(201).json({ reviewId, verifiedPurchase: true });
+  });
+
+  return router;
+}
