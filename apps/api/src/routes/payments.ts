@@ -34,7 +34,10 @@ export function createPaymentsRouter(
       singleTxMaxStroops: Number(process.env.SINGLE_TX_MAX_STROOPS || 50_000_000_000),
       manualReviewThresholdStroops: Number(process.env.REQUIRE_MANUAL_REVIEW_ABOVE_STROOPS || 5_000_000_000),
       custodialA2uEnabled: (map.get('custodial_a2u_payouts_enabled') || process.env.ENABLE_CUSTODIAL_A2U_PAYOUTS) === 'true',
-      networkMode: map.get('pi_network_mode') || process.env.PI_NETWORK_MODE || 'testnet_sandbox',
+      networkMode:
+        piClient.getMode() !== 'testnet_sandbox'
+          ? piClient.getMode()
+          : (map.get('pi_network_mode') || process.env.PI_NETWORK_MODE || 'testnet_sandbox'),
     };
   }
 
@@ -114,6 +117,21 @@ export function createPaymentsRouter(
     if (!parsed.success) return res.status(400).json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() });
 
     const { orderId, piPaymentId, payerPiUid } = parsed.data;
+    if (piClient.getMode() !== 'testnet_sandbox') {
+      if (piPaymentId.startsWith('pi_sandbox_') || (payerPiUid && payerPiUid.startsWith('testnet_sandbox_'))) {
+        return res.status(400).json({
+          error: 'SANDBOX_PAYLOAD_REJECTED_IN_LIVE_MODE',
+          message: `Sandbox payment IDs and simulated payer UIDs are disabled when PI_NETWORK_MODE="${piClient.getMode()}".`,
+        });
+      }
+      if (!piClient.hasApiKeyConfigured()) {
+        return res.status(503).json({
+          error: 'PI_API_KEY_NOT_CONFIGURED',
+          message: `PI_API_KEY must be configured on the backend before creating ${piClient.getMode()} payments.`,
+        });
+      }
+    }
+
     const idempotencyKey =
       parsed.data.idempotencyKey ||
       (typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'] : '') ||

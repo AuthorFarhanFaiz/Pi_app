@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { OFFICIAL_PI_API_BASE_URL } from '../../shared/src/pi-constants.ts';
+import { isPlaceholderSecretValue } from '../../security/src/crypto.ts';
 import { PiPaymentDTO } from '../../shared/src/types.ts';
 
 export type PiNetworkMode = 'testnet_sandbox' | 'testnet_live' | 'mainnet';
@@ -26,19 +27,28 @@ export interface PiUserMeResponse {
  *   POST /v2/payments/{payment_id}/approve
  *   POST /v2/payments/{payment_id}/complete
  *   POST /v2/payments/{payment_id}/cancel
- * - When PI_NETWORK_MODE is `testnet_sandbox` and no PI_API_KEY is configured,
- *   uses a deterministic Testnet Sandbox verification harness (explicitly tagged
- *   `network: "Pi Testnet"` and never used for Mainnet).
+ * - STRICT SEPARATION:
+ *   - `testnet_sandbox` (with no PI_API_KEY): uses deterministic Testnet Sandbox harness.
+ *   - `testnet_live`: STRICTLY requires real Pi Developer Portal Server `PI_API_KEY` targeting Testnet; NEVER falls back to sandbox harness.
+ *   - `mainnet`: STRICTLY requires real approved Mainnet `PI_API_KEY` targeting Pi Mainnet; NEVER falls back to sandbox harness.
  */
 export class PiNetworkClient {
   private readonly config: PiClientConfig;
 
   constructor(config?: Partial<PiClientConfig>) {
-    const mode = (config?.mode ?? (process.env.PI_NETWORK_MODE as PiNetworkMode) ?? 'testnet_sandbox');
+    const rawMode = config?.mode ?? process.env.PI_NETWORK_MODE ?? 'testnet_sandbox';
+    const mode: PiNetworkMode =
+      rawMode === 'testnet_live' || rawMode === 'mainnet' || rawMode === 'testnet_sandbox'
+        ? rawMode
+        : 'testnet_sandbox';
+
+    const rawApiKey = (config?.apiKey ?? process.env.PI_API_KEY ?? '').trim();
+    const apiKey = rawApiKey && !isPlaceholderSecretValue(rawApiKey) ? rawApiKey : '';
+
     this.config = {
       mode,
-      apiBaseUrl: config?.apiBaseUrl ?? process.env.PI_API_BASE_URL ?? OFFICIAL_PI_API_BASE_URL,
-      apiKey: config?.apiKey ?? process.env.PI_API_KEY ?? '',
+      apiBaseUrl: (config?.apiBaseUrl ?? process.env.PI_API_BASE_URL ?? OFFICIAL_PI_API_BASE_URL).replace(/\/+$/, ''),
+      apiKey,
     };
   }
 
@@ -50,13 +60,29 @@ export class PiNetworkClient {
     return this.config.mode;
   }
 
+  public getApiBaseUrl(): string {
+    return this.config.apiBaseUrl;
+  }
+
+  public hasApiKeyConfigured(): boolean {
+    return Boolean(this.config.apiKey);
+  }
+
   private assertLiveCredentials(): string {
     if (!this.config.apiKey) {
       throw new Error(
-        `PI_API_KEY is required when operating in "${this.config.mode}" mode.`
+        `PI_API_KEY is required when operating in "${this.config.mode}" mode (sandbox harness fallback is disabled).`
       );
     }
     return this.config.apiKey;
+  }
+
+  private assertNonSandboxPaymentId(paymentId: string): void {
+    if (this.config.mode !== 'testnet_sandbox' && paymentId.startsWith('pi_sandbox_')) {
+      throw new Error(
+        `Sandbox payment ID "${paymentId}" is strictly rejected in "${this.config.mode}" mode.`
+      );
+    }
   }
 
   private async fetchWithRetry(
@@ -96,6 +122,10 @@ export class PiNetworkClient {
       throw new Error('Invalid Pi access token');
     }
 
+    if (this.config.mode !== 'testnet_sandbox' && accessToken.startsWith('pi_sandbox_token_')) {
+      throw new Error(`Sandbox Pi user tokens are rejected when PI_NETWORK_MODE="${this.config.mode}".`);
+    }
+
     if (this.isSandboxHarnessActive() && accessToken.startsWith('pi_sandbox_token_')) {
       const uidHash = crypto.createHash('sha256').update(accessToken).digest('hex').slice(0, 16);
       return {
@@ -126,6 +156,8 @@ export class PiNetworkClient {
   }
 
   public async getPayment(paymentId: string): Promise<PiPaymentDTO> {
+    this.assertNonSandboxPaymentId(paymentId);
+
     if (this.isSandboxHarnessActive()) {
       return this.buildSandboxPaymentDto(paymentId, {
         approved: true,
@@ -159,6 +191,7 @@ export class PiNetworkClient {
     if (!paymentId || paymentId.length < 6) {
       throw new Error('Invalid Pi paymentId');
     }
+    this.assertNonSandboxPaymentId(paymentId);
 
     if (this.isSandboxHarnessActive()) {
       return this.buildSandboxPaymentDto(paymentId, {
@@ -194,6 +227,7 @@ export class PiNetworkClient {
     if (!paymentId || !txid || txid.length < 12) {
       throw new Error('Both paymentId and valid blockchain txid are required for completion');
     }
+    this.assertNonSandboxPaymentId(paymentId);
 
     if (this.isSandboxHarnessActive()) {
       return this.buildSandboxPaymentDto(
@@ -231,6 +265,7 @@ export class PiNetworkClient {
   }
 
   public async cancelPayment(paymentId: string): Promise<PiPaymentDTO> {
+    this.assertNonSandboxPaymentId(paymentId);
     if (this.isSandboxHarnessActive()) {
       return this.buildSandboxPaymentDto(paymentId, {
         approved: false,

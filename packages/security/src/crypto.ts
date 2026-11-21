@@ -296,19 +296,71 @@ export function isSafeWebhookUrl(rawUrl: string, allowLocalhost = false): { vali
   return { valid: true };
 }
 
-function deriveSecretCipherKey(): Buffer {
-  const master =
-    process.env.WEBHOOK_SIGNING_SECRET ||
-    process.env.SESSION_SECRET ||
-    process.env.COOKIE_SECRET ||
-    'ptc-dev-webhook-cipher-key';
-  return crypto.createHash('sha256').update(master, 'utf8').digest();
+export function hmacSha256Hex(secret: string, input: string): string {
+  return crypto.createHmac('sha256', secret).update(input, 'utf8').digest('hex');
+}
+
+export function isPlaceholderSecretValue(value: string | undefined | null): boolean {
+  if (!value) return false;
+  const normalized = value.trim().toLowerCase();
+  if (!normalized) return false;
+  return (
+    normalized.startsWith('replace-with-') ||
+    normalized.startsWith('change-me') ||
+    normalized.startsWith('your-') ||
+    normalized === 'changeme' ||
+    normalized === 'placeholder' ||
+    normalized === 'secret' ||
+    normalized.includes('example-secret')
+  );
+}
+
+function getEncryptionKeyCandidates(): { primary: Buffer; fallbacks: Buffer[] } {
+  const dedicated = process.env.CREDENTIAL_ENCRYPTION_KEY?.trim();
+  const hasDedicated = Boolean(dedicated && !isPlaceholderSecretValue(dedicated));
+
+  const legacyList = (process.env.CREDENTIAL_ENCRYPTION_LEGACY_KEYS || '')
+    .split(',')
+    .map((k) => k.trim())
+    .filter((k) => Boolean(k) && !isPlaceholderSecretValue(k));
+
+  const legacySecretFallbacks = [
+    process.env.WEBHOOK_SIGNING_SECRET,
+    process.env.SESSION_SECRET,
+    process.env.COOKIE_SECRET,
+    'ptc-dev-webhook-cipher-key',
+  ]
+    .map((v) => v?.trim() || '')
+    .filter((v) => Boolean(v) && !isPlaceholderSecretValue(v));
+
+  const deriveDedicated = (raw: string) =>
+    crypto.createHash('sha256').update(`ptc:cred-enc:v1:${raw}`, 'utf8').digest();
+  const deriveLegacy = (raw: string) =>
+    crypto.createHash('sha256').update(raw, 'utf8').digest();
+
+  const primary = hasDedicated
+    ? deriveDedicated(dedicated!)
+    : deriveLegacy(legacySecretFallbacks[0] || 'ptc-dev-webhook-cipher-key');
+
+  const fallbacks: Buffer[] = [];
+  for (const lk of legacyList) {
+    fallbacks.push(deriveDedicated(lk));
+    fallbacks.push(deriveLegacy(lk));
+  }
+  for (const lf of legacySecretFallbacks) {
+    const buf = deriveLegacy(lf);
+    if (!buf.equals(primary)) {
+      fallbacks.push(buf);
+    }
+  }
+
+  return { primary, fallbacks };
 }
 
 export function encryptSecret(plaintext: string): string {
-  const key = deriveSecretCipherKey();
+  const { primary } = getEncryptionKeyCandidates();
   const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const cipher = crypto.createCipheriv('aes-256-gcm', primary, iv);
   const ciphertext = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
   const tag = cipher.getAuthTag();
   return `v1.${iv.toString('hex')}.${tag.toString('hex')}.${ciphertext.toString('hex')}`;
@@ -318,16 +370,27 @@ export function decryptSecret(encoded: string): string | null {
   if (!encoded) return null;
   const parts = encoded.split('.');
   if (parts.length !== 4 || parts[0] !== 'v1') return null;
-  try {
-    const key = deriveSecretCipherKey();
-    const iv = Buffer.from(parts[1], 'hex');
-    const tag = Buffer.from(parts[2], 'hex');
-    const ciphertext = Buffer.from(parts[3], 'hex');
-    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-    decipher.setAuthTag(tag);
-    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-    return plaintext.toString('utf8');
-  } catch {
-    return null;
+
+  const { primary, fallbacks } = getEncryptionKeyCandidates();
+  const iv = Buffer.from(parts[1], 'hex');
+  const tag = Buffer.from(parts[2], 'hex');
+  const ciphertext = Buffer.from(parts[3], 'hex');
+
+  for (const key of [primary, ...fallbacks]) {
+    try {
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+      decipher.setAuthTag(tag);
+      const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+      return plaintext.toString('utf8');
+    } catch {
+      // Try next key candidate (supports rotating CREDENTIAL_ENCRYPTION_KEY cleanly)
+    }
   }
+  return null;
+}
+
+export function reencryptSecret(encoded: string): string | null {
+  const plaintext = decryptSecret(encoded);
+  if (plaintext === null) return null;
+  return encryptSecret(plaintext);
 }

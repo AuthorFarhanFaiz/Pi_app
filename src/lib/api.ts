@@ -8,6 +8,23 @@ export function getCsrfToken(): string {
   return csrfTokenStore;
 }
 
+const RAW_API_BASE =
+  typeof import.meta !== 'undefined' && import.meta.env && typeof import.meta.env.VITE_API_BASE_URL === 'string'
+    ? import.meta.env.VITE_API_BASE_URL.trim().replace(/\/+$/, '')
+    : '';
+
+export function resolveApiUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  if (RAW_API_BASE && path.startsWith('/')) {
+    return `${RAW_API_BASE}${path}`;
+  }
+  return path;
+}
+
+export function asArray<T = unknown>(value: unknown): T[] {
+  return Array.isArray(value) ? (value as T[]) : [];
+}
+
 export class ApiError extends Error {
   code?: string;
   status?: number;
@@ -35,24 +52,62 @@ export async function apiRequest<T = unknown>(
     headers.set('X-CSRF-Token', csrfTokenStore);
   }
 
-  const res = await fetch(path, {
-    ...options,
-    headers,
-    credentials: 'include',
-  });
+  let res: Response;
+  try {
+    res = await fetch(resolveApiUrl(path), {
+      ...options,
+      headers,
+      credentials: 'include',
+    });
+  } catch (networkErr) {
+    throw new ApiError(
+      networkErr instanceof Error && networkErr.message
+        ? `Network error reaching API backend: ${networkErr.message}`
+        : 'Network error reaching API backend.',
+      { code: 'API_NETWORK_ERROR', status: 0 }
+    );
+  }
 
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
   const text = await res.text();
+  const trimmed = text.trim();
+  const looksLikeHtml =
+    contentType.includes('text/html') ||
+    trimmed.startsWith('<!doctype') ||
+    trimmed.startsWith('<!DOCTYPE') ||
+    trimmed.startsWith('<html');
+
+  if (looksLikeHtml) {
+    throw new ApiError(
+      'Backend API service is unavailable at this origin (received HTML page instead of JSON). Run the Express server or configure VITE_API_BASE_URL.',
+      {
+        code: 'API_BACKEND_UNREACHABLE',
+        status: res.ok ? 503 : res.status,
+      }
+    );
+  }
+
   let data: unknown = null;
   try {
-    data = text ? JSON.parse(text) : {};
+    data = trimmed ? JSON.parse(trimmed) : {};
   } catch {
-    data = { message: text };
+    throw new ApiError(
+      `Invalid JSON response received from API (${res.status}).`,
+      {
+        code: 'API_INVALID_JSON',
+        status: res.status,
+      }
+    );
   }
 
   if (!res.ok) {
-    const errObj = data as { message?: string; error?: string; reasons?: string[] };
+    const errObj = (data && typeof data === 'object' ? data : {}) as {
+      message?: string;
+      error?: string;
+      reasons?: string[];
+    };
     const msg =
-      (errObj.reasons && errObj.reasons.join('; ')) ||
+      (Array.isArray(errObj.reasons) && errObj.reasons.join('; ')) ||
       errObj.message ||
       errObj.error ||
       `Request failed (${res.status})`;
@@ -63,7 +118,37 @@ export async function apiRequest<T = unknown>(
     });
   }
 
-  return data as T;
+  return (data ?? {}) as T;
+}
+
+export async function triggerVerifiedDownload(
+  downloadPath: string,
+  filename: string
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const res = await fetch(resolveApiUrl(downloadPath), { credentials: 'include' });
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (!res.ok || contentType.includes('text/html') || contentType.includes('application/json')) {
+      let reason = `Archive ${filename} is not served on this static origin. Build or run via Express backend (npm run package:zips && npm start) or download directly from the repository release.`;
+      if (contentType.includes('application/json')) {
+        const json = (await res.json().catch(() => null)) as { message?: string } | null;
+        if (json?.message) reason = json.message;
+      }
+      return { ok: false, error: reason };
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: (err as Error).message || 'Download failed.' };
+  }
 }
 
 export interface AuthUser {
@@ -84,6 +169,7 @@ export interface AuthUser {
 
 export type PageRoute =
   | 'home'
+  | 'explore'
   | 'how-it-works'
   | 'register'
   | 'listings'
@@ -99,4 +185,5 @@ export type PageRoute =
   | 'privacy'
   | 'terms'
   | 'contact'
+  | 'not-found'
   | 'admin';

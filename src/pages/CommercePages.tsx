@@ -24,9 +24,12 @@ import {
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { startAuthentication } from '@simplewebauthn/browser';
-import { ApiError, apiRequest, type AuthUser, type PageRoute } from '../lib/api';
+import { ApiError, apiRequest, asArray, type AuthUser, type PageRoute } from '../lib/api';
+import { ensurePiSdkInitialized, fetchPublicPiConfig, getWindowPi, type PublicPiConfig } from '../lib/pi-sdk';
 import { PrivacyMask, PrivacyModeToggle } from '../lib/privacy';
 import { QrScannerModal } from '../components/QrScannerModal';
+import { ErrorBoundary } from '../components/ErrorBoundary';
+import { AlertBanner, PageHeader } from '../components/ui';
 import {
   extractIsoDate,
   filterPaymentsByTimeRange,
@@ -123,10 +126,12 @@ export function ListingsAndMatchingPage({
   user,
   onNavigate,
   onStartCheckout,
+  initialTab,
 }: {
   user: AuthUser | null;
-  onNavigate: (p: PageRoute) => void;
+  onNavigate: (p: PageRoute, subTab?: string) => void;
   onStartCheckout: (order: ActiveOrderState) => void;
+  initialTab?: string;
 }) {
   const [categories, setCategories] = useState<CategoryItem[]>([]);
   const [selectedCat, setSelectedCat] = useState('');
@@ -134,9 +139,12 @@ export function ListingsAndMatchingPage({
   const [products, setProducts] = useState<ListingItem[]>([]);
   const [services, setServices] = useState<ListingItem[]>([]);
   const [requests, setRequests] = useState<PurchaseRequestItem[]>([]);
-  const [activeTab, setActiveTab] = useState<'catalog' | 'matching'>('catalog');
+  const [activeTab, setActiveTab] = useState<'catalog' | 'matching'>(
+    initialTab === 'matching' ? 'matching' : 'catalog'
+  );
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [orderingId, setOrderingId] = useState<string | null>(null);
 
   // Purchase request form
   const [reqCat, setReqCat] = useState('cat_electronics');
@@ -149,22 +157,33 @@ export function ListingsAndMatchingPage({
 
   const [buyerEmail, setBuyerEmail] = useState(user?.email || '');
 
+  useEffect(() => {
+    if (initialTab === 'matching' || initialTab === 'catalog') {
+      setActiveTab(initialTab);
+    }
+  }, [initialTab]);
+
   const loadData = async () => {
     setLoading(true);
+    setError('');
     try {
       const [catRes, listRes, reqRes] = await Promise.all([
-        apiRequest<{ categories: CategoryItem[] }>('/api/v1/commerce/categories'),
-        apiRequest<{ products: ListingItem[]; services: ListingItem[] }>(
+        apiRequest<{ categories?: CategoryItem[] }>('/api/v1/commerce/categories'),
+        apiRequest<{ products?: ListingItem[]; services?: ListingItem[] }>(
           `/api/v1/commerce/listings?categoryId=${encodeURIComponent(selectedCat)}&q=${encodeURIComponent(query)}`
         ),
-        apiRequest<{ purchaseRequests: PurchaseRequestItem[] }>('/api/v1/commerce/purchase-requests'),
+        apiRequest<{ purchaseRequests?: PurchaseRequestItem[] }>('/api/v1/commerce/purchase-requests'),
       ]);
-      setCategories(catRes.categories);
-      setProducts(listRes.products);
-      setServices(listRes.services);
-      setRequests(reqRes.purchaseRequests);
+      setCategories(asArray<CategoryItem>(catRes.categories));
+      setProducts(asArray<ListingItem>(listRes.products));
+      setServices(asArray<ListingItem>(listRes.services));
+      setRequests(asArray<PurchaseRequestItem>(reqRes.purchaseRequests));
     } catch (e) {
-      setError((e as Error).message);
+      setError((e as Error).message || 'Unable to load catalog data.');
+      setCategories([]);
+      setProducts([]);
+      setServices([]);
+      setRequests([]);
     } finally {
       setLoading(false);
     }
@@ -180,12 +199,14 @@ export function ListingsAndMatchingPage({
   };
 
   const handleOrderListing = async (item: ListingItem) => {
+    if (orderingId) return;
     setError('');
     const emailToUse = buyerEmail.trim() || user?.email || '';
     if (!emailToUse || !emailToUse.includes('@')) {
       setError('Enter your buyer receipt email above before initiating checkout.');
       return;
     }
+    setOrderingId(item.id);
     try {
       const res = await apiRequest<{ order: ActiveOrderState }>('/api/v1/commerce/orders', {
         method: 'POST',
@@ -201,6 +222,8 @@ export function ListingsAndMatchingPage({
       onNavigate('checkout');
     } catch (e) {
       setError((e as Error).message);
+    } finally {
+      setOrderingId(null);
     }
   };
 
@@ -235,42 +258,47 @@ export function ListingsAndMatchingPage({
   const allListings = [...products, ...services];
 
   return (
-    <div className="mx-auto max-w-7xl space-y-8 px-6 py-12">
-      <div className="flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
-        <div className="space-y-2">
-          <div className="text-xs font-medium text-[#D4AF37]">Verified Merchant Catalog & Matching Engine</div>
-          <h1 className="font-display text-3xl font-bold text-[#F1F3F7]">Products, Services & Purchase Requests</h1>
-          <p className="text-sm text-[#A3ACBE] max-w-2xl">
-            Every listing below is published directly by registered merchants. No simulated stores or synthetic inventory are ever injected.
-          </p>
-        </div>
-
-        <div className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#121620] p-1 shrink-0">
-          <button
-            type="button"
-            onClick={() => setActiveTab('catalog')}
-            className={`rounded-md px-3.5 py-2 text-xs font-medium whitespace-nowrap cursor-pointer ${
-              activeTab === 'catalog' ? 'bg-[#D4AF37] text-[#0B0D12]' : 'text-[#A3ACBE] hover:text-white'
-            }`}
-          >
-            Merchant Listings ({allListings.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('matching')}
-            className={`rounded-md px-3.5 py-2 text-xs font-medium whitespace-nowrap cursor-pointer ${
-              activeTab === 'matching' ? 'bg-[#D4AF37] text-[#0B0D12]' : 'text-[#A3ACBE] hover:text-white'
-            }`}
-          >
-            Buyer Matching ({requests.length})
-          </button>
-        </div>
-      </div>
+    <div className="mx-auto max-w-7xl space-y-8 px-4 sm:px-6 py-10 sm:py-12">
+      <PageHeader
+        eyebrow="Verified Merchant Catalog & Matching Engine"
+        title="Products, Services & Purchase Requests"
+        subtitle="Every listing below is published directly by registered merchants. No simulated stores or synthetic inventory are ever injected."
+        breadcrumbs={[
+          { label: 'Home', page: 'home' },
+          { label: 'Marketplace' },
+        ]}
+        onNavigate={onNavigate}
+        actions={
+          <div className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#121620] p-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => setActiveTab('catalog')}
+              className={`rounded-md px-3.5 py-2 text-xs font-medium whitespace-nowrap cursor-pointer ${
+                activeTab === 'catalog' ? 'bg-[#D4AF37] text-[#0B0D12]' : 'text-[#A3ACBE] hover:text-white'
+              }`}
+            >
+              Merchant Listings ({allListings.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('matching')}
+              className={`rounded-md px-3.5 py-2 text-xs font-medium whitespace-nowrap cursor-pointer ${
+                activeTab === 'matching' ? 'bg-[#D4AF37] text-[#0B0D12]' : 'text-[#A3ACBE] hover:text-white'
+              }`}
+            >
+              Buyer Matching ({requests.length})
+            </button>
+          </div>
+        }
+      />
 
       {error && (
-        <div className="rounded-md border border-red-500/30 bg-red-500/10 px-4 py-3 text-xs text-red-200">
-          {error}
-        </div>
+        <AlertBanner
+          variant="error"
+          message={error}
+          onRetry={() => void loadData()}
+          onDismiss={() => setError('')}
+        />
       )}
 
       {activeTab === 'catalog' ? (
@@ -359,6 +387,12 @@ export function ListingsAndMatchingPage({
                           src={item.image_url || fallbackImg}
                           alt={item.title}
                           referrerPolicy="no-referrer"
+                          onError={(e) => {
+                            const imgEl = e.currentTarget;
+                            if (imgEl.dataset.fallbackApplied) return;
+                            imgEl.dataset.fallbackApplied = '1';
+                            imgEl.src = fallbackImg;
+                          }}
                           className="h-full w-full object-cover"
                         />
                       </div>
@@ -387,11 +421,12 @@ export function ListingsAndMatchingPage({
                       </div>
                       <button
                         type="button"
+                        disabled={orderingId === item.id}
                         onClick={() => handleOrderListing(item)}
-                        className="inline-flex items-center gap-1.5 rounded-md bg-[#D4AF37] px-4 py-2 text-xs font-semibold text-[#0B0D12] hover:bg-[#E5C158] cursor-pointer"
+                        className="inline-flex min-h-[40px] items-center gap-1.5 rounded-md bg-[#D4AF37] px-4 py-2 text-xs font-semibold text-[#0B0D12] hover:bg-[#E5C158] disabled:opacity-50 cursor-pointer"
                       >
                         <ShoppingBag className="h-3.5 w-3.5" />
-                        Buy with Pi
+                        {orderingId === item.id ? 'Creating Order...' : 'Buy with Pi'}
                       </button>
                     </div>
                   </article>
@@ -507,6 +542,13 @@ export function CheckoutPage({
   const [stepUpActive, setStepUpActive] = useState(false);
   const [stepUpBusy, setStepUpBusy] = useState(false);
   const [hasWebAuthnCreds, setHasWebAuthnCreds] = useState(false);
+  const [publicConfig, setPublicConfig] = useState<PublicPiConfig | null>(null);
+  const [hasPiBrowser, setHasPiBrowser] = useState(false);
+
+  useEffect(() => {
+    void fetchPublicPiConfig().then(setPublicConfig);
+    setHasPiBrowser(Boolean(getWindowPi()));
+  }, []);
 
   useEffect(() => {
     if (!order) return;
@@ -537,29 +579,60 @@ export function CheckoutPage({
     setBusy(true);
     setStatusLog([]);
     try {
+      const cfg = publicConfig ?? (await fetchPublicPiConfig());
+      if (useSandboxHarness && !cfg.sandboxHarnessActive) {
+        throw new Error(
+          `Testnet Sandbox Simulator is disabled because the backend is running in "${cfg.piNetworkMode}" mode.`
+        );
+      }
+
       const piPaymentId = useSandboxHarness
         ? `pi_sandbox_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
         : '';
 
       if (!useSandboxHarness) {
-        const w = window as unknown as { Pi?: { init: (c: unknown) => void; authenticate: (s: string[], cb: unknown) => Promise<unknown>; createPayment: (d: unknown, c: unknown) => Promise<void> } };
-        if (!w.Pi) {
-          throw new Error('Official Pi Browser SDK (window.Pi) is not available in this standard web browser. Use the Pi Browser for live Pi Wallet signing or run Testnet Sandbox Verification.');
+        const pi = ensurePiSdkInitialized(cfg);
+        pushLog(
+          `Initializing Pi SDK v2.0 (mode: ${cfg.piNetworkMode}, sdkSandbox: ${String(cfg.piSdkSandboxMode)}${cfg.piAppId ? `, app: ${cfg.piAppId}` : ''})...`
+        );
+        const authResult = await pi.authenticate(['username', 'payments'], (incompletePayment) => {
+          if (incompletePayment?.identifier) {
+            pushLog(`Incomplete Pi payment detected (${incompletePayment.identifier}); triggering server reconciliation...`);
+            void apiRequest(`/api/v1/payments/${encodeURIComponent(incompletePayment.identifier)}/reconcile`, {
+              method: 'POST',
+            }).catch(() => {});
+          }
+        });
+        if (authResult?.accessToken) {
+          pushLog(`Pi Browser authenticated as @${authResult.user?.username || 'pioneer'}. Verifying token on server...`);
+          await apiRequest('/api/v1/auth/pi-verify', {
+            method: 'POST',
+            body: JSON.stringify({ accessToken: authResult.accessToken }),
+          }).catch(() => {
+            // Guest buyers without a platform session still proceed to server payment approval/completion
+          });
         }
-        w.Pi.init({ version: '2.0', sandbox: true });
-        await w.Pi.authenticate(['username', 'payments'], () => {});
-        await w.Pi.createPayment(
+
+        await pi.createPayment(
           {
             amount: Number(order.totalPi),
             memo: `PI TRADE CONNECT ${order.orderReference}`,
-            metadata: { orderId: order.id, orderReference: order.orderReference },
+            metadata: {
+              orderId: order.id,
+              orderReference: order.orderReference,
+              piAppId: cfg.piAppId || undefined,
+            },
           },
           {
             onReadyForServerApproval: async (paymentId: string) => {
               pushLog(`1. Registered payment ${paymentId} on server...`);
               await apiRequest('/api/v1/payments/create', {
                 method: 'POST',
-                body: JSON.stringify({ orderId: order.id, piPaymentId: paymentId }),
+                body: JSON.stringify({
+                  orderId: order.id,
+                  piPaymentId: paymentId,
+                  payerPiUid: authResult?.user?.uid,
+                }),
               });
               pushLog('2. Calling POST /api/v1/payments/approve (Pi Platform /approve)...');
               await apiRequest('/api/v1/payments/approve', {
@@ -755,6 +828,27 @@ export function CheckoutPage({
             </div>
           )}
 
+          <div className="rounded-md border border-white/10 bg-[#0B0D12] p-3 text-[11px] space-y-1 text-[#9AA3B5]">
+            <div className="flex items-center justify-between">
+              <span>Network Environment</span>
+              <span className="font-mono font-semibold text-[#D4AF37]">
+                {publicConfig?.piNetworkMode || 'testnet_sandbox'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span>Registered Pi App ID</span>
+              <span className="font-mono text-[#F1F3F7]">
+                {publicConfig?.piAppId || 'Not Configured (Sandbox)'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span>Pi Browser SDK</span>
+              <span className={`font-mono ${hasPiBrowser ? 'text-emerald-300' : 'text-amber-300'}`}>
+                {hasPiBrowser ? 'Detected (window.Pi)' : 'Standard Browser (Use Pi Browser for Live Signing)'}
+              </span>
+            </div>
+          </div>
+
           <div className="space-y-3">
             <button
               type="button"
@@ -764,14 +858,16 @@ export function CheckoutPage({
             >
               Pay with Pi Browser SDK (v2.0)
             </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => executeThreePhasePayment(true)}
-              className="w-full rounded-md border border-white/15 bg-[#191F2E] py-3 text-xs font-medium text-[#F1F3F7] hover:border-[#D4AF37] disabled:opacity-50 cursor-pointer"
-            >
-              Run Testnet Sandbox 3-Phase Verification
-            </button>
+            {(publicConfig?.sandboxHarnessActive ?? false) && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => executeThreePhasePayment(true)}
+                className="w-full rounded-md border border-white/15 bg-[#191F2E] py-3 text-xs font-medium text-[#F1F3F7] hover:border-[#D4AF37] disabled:opacity-50 cursor-pointer"
+              >
+                Run Testnet Sandbox 3-Phase Verification
+              </button>
+            )}
           </div>
 
           {statusLog.length > 0 && (
@@ -885,18 +981,20 @@ export function TransactionHistoryPage({
   user,
   onNavigate,
   onStartCheckout,
+  initialSubTab,
 }: {
   user: AuthUser | null;
-  onNavigate: (p: PageRoute) => void;
+  onNavigate: (p: PageRoute, subTab?: string) => void;
   onStartCheckout?: (order: ActiveOrderState) => void;
+  initialSubTab?: string;
 }) {
   const [payments, setPayments] = useState<Array<Record<string, unknown>>>([]);
   const [favoriteWallets, setFavoriteWallets] = useState<Array<Record<string, unknown>>>([]);
   const [openInvoices, setOpenInvoices] = useState<Array<ActiveOrderState & { sourcePlatform?: string; createdAt?: string }>>([]);
   const [searchQuery, setSearchQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState('ALL');
+  const [statusFilter, setStatusFilter] = useState(initialSubTab === 'disputes' ? 'DISPUTED' : 'ALL');
   const [networkFilter, setNetworkFilter] = useState('ALL');
-  const [favoritesOnly, setFavoritesOnly] = useState(false);
+  const [favoritesOnly, setFavoritesOnly] = useState(initialSubTab === 'favorites');
   const [timeRange, setTimeRange] = useState<TimeRangeMode>('ALL');
   const [groupBy, setGroupBy] = useState<GroupByMode>('NONE');
   const [sortField, setSortField] = useState<'DATE' | 'AMOUNT' | 'STATUS'>('DATE');
@@ -921,23 +1019,40 @@ export function TransactionHistoryPage({
   const [disputeEvidenceRef, setDisputeEvidenceRef] = useState('');
   const [submittingDispute, setSubmittingDispute] = useState(false);
 
+  useEffect(() => {
+    if (initialSubTab === 'disputes') {
+      setStatusFilter('DISPUTED');
+      setFavoritesOnly(false);
+    } else if (initialSubTab === 'favorites') {
+      setFavoritesOnly(true);
+      setStatusFilter('ALL');
+    } else if (initialSubTab === 'all') {
+      setStatusFilter('ALL');
+      setFavoritesOnly(false);
+    }
+  }, [initialSubTab]);
+
   const loadHistory = () => {
     if (!user) return;
+    setErr('');
     apiRequest<{
-      payments: Array<Record<string, unknown>>;
+      payments?: Array<Record<string, unknown>>;
       favorites?: Array<Record<string, unknown>>;
     }>('/api/v1/payments/history/me')
       .then((r) => {
-        setPayments(r.payments);
-        if (r.favorites) setFavoriteWallets(r.favorites);
+        setPayments(asArray<Record<string, unknown>>(r.payments));
+        setFavoriteWallets(asArray<Record<string, unknown>>(r.favorites));
       })
-      .catch((e) => setErr((e as Error).message));
+      .catch((e) => {
+        setErr((e as Error).message || 'Unable to load payment history.');
+        setPayments([]);
+      });
 
     apiRequest<{
-      invoices: Array<ActiveOrderState & { sourcePlatform?: string; createdAt?: string }>;
+      invoices?: Array<ActiveOrderState & { sourcePlatform?: string; createdAt?: string }>;
     }>('/api/v1/commerce/invoices/me')
-      .then((r) => setOpenInvoices(r.invoices || []))
-      .catch(() => {});
+      .then((r) => setOpenInvoices(asArray(r.invoices)))
+      .catch(() => setOpenInvoices([]));
   };
 
   useEffect(() => {
@@ -1609,46 +1724,57 @@ export function TransactionHistoryPage({
 
   return (
     <div className="mx-auto max-w-6xl space-y-6 px-6 py-12">
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
-        <div className="space-y-1">
-          <h1 className="font-display text-3xl font-bold text-[#F1F3F7]">Buyer Transaction History</h1>
-          <p className="text-sm text-[#A3ACBE]">Verified server-recorded Pi payments for {user.email}</p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <PrivacyModeToggle />
-          <button
-            type="button"
-            onClick={() => openExportModal('CSV')}
-            disabled={filteredPayments.length === 0}
-            className="inline-flex items-center justify-center gap-2 rounded-md border border-[#D4AF37]/40 bg-[#D4AF37]/10 px-4 py-2.5 text-xs font-semibold text-[#D4AF37] hover:bg-[#D4AF37] hover:text-[#0B0D12] transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-[#D4AF37]/10 disabled:hover:text-[#D4AF37]"
-          >
-            <Download className="h-3.5 w-3.5 shrink-0" />
-            <span>Download CSV</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => openExportModal('PDF')}
-            disabled={filteredPayments.length === 0}
-            className="inline-flex items-center justify-center gap-2 rounded-md border border-white/15 bg-[#121620] px-4 py-2.5 text-xs font-semibold text-[#F1F3F7] hover:border-[#D4AF37] hover:text-[#D4AF37] transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-          >
-            <Printer className="h-3.5 w-3.5 shrink-0" />
-            <span>Download PDF</span>
-          </button>
-        </div>
-      </div>
-
-      <TransactionSummaryDashboard
-        payments={filteredPayments}
-        timeRange={timeRange}
-        onTimeRangeChange={setTimeRange}
-        groupBy={groupBy}
-        userEmail={user.email}
-        activeFiltersSummary={activeFiltersSummary}
-        onReportGenerated={(message) => {
-          setErr('');
-          setMsg(message);
-        }}
+      <PageHeader
+        eyebrow="Ledger & Dispute Resolution"
+        title="Buyer Transaction History"
+        subtitle={`Verified server-recorded Pi payments for ${user.email}`}
+        breadcrumbs={[
+          { label: 'Home', page: 'home' },
+          { label: 'Transaction History' },
+        ]}
+        onNavigate={onNavigate}
+        actions={
+          <>
+            <PrivacyModeToggle />
+            <button
+              type="button"
+              onClick={() => openExportModal('CSV')}
+              disabled={filteredPayments.length === 0}
+              className="inline-flex min-h-[40px] items-center justify-center gap-2 rounded-md border border-[#D4AF37]/40 bg-[#D4AF37]/10 px-4 py-2 text-xs font-semibold text-[#D4AF37] hover:bg-[#D4AF37] hover:text-[#0B0D12] transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-[#D4AF37]/10 disabled:hover:text-[#D4AF37]"
+            >
+              <Download className="h-3.5 w-3.5 shrink-0" />
+              <span>Download CSV</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => openExportModal('PDF')}
+              disabled={filteredPayments.length === 0}
+              className="inline-flex min-h-[40px] items-center justify-center gap-2 rounded-md border border-white/15 bg-[#121620] px-4 py-2 text-xs font-semibold text-[#F1F3F7] hover:border-[#D4AF37] hover:text-[#D4AF37] transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <Printer className="h-3.5 w-3.5 shrink-0" />
+              <span>Download PDF</span>
+            </button>
+          </>
+        }
       />
+
+      {err && <AlertBanner variant="error" message={err} onRetry={loadHistory} />}
+      {msg && <AlertBanner variant="success" message={msg} onDismiss={() => setMsg('')} />}
+
+      <ErrorBoundary compact fallbackTitle="Transaction analytics charts unavailable">
+        <TransactionSummaryDashboard
+          payments={filteredPayments}
+          timeRange={timeRange}
+          onTimeRangeChange={setTimeRange}
+          groupBy={groupBy}
+          userEmail={user.email}
+          activeFiltersSummary={activeFiltersSummary}
+          onReportGenerated={(message) => {
+            setErr('');
+            setMsg(message);
+          }}
+        />
+      </ErrorBoundary>
 
       <div className="flex flex-col gap-3 rounded-lg border border-white/10 bg-[#121620] p-4">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
@@ -1887,7 +2013,7 @@ export function TransactionHistoryPage({
             role="dialog"
             aria-modal="true"
             aria-labelledby="export-csv-modal-title"
-            className="w-full max-w-lg rounded-lg border border-white/15 bg-[#121620] p-6 shadow-2xl space-y-5"
+            className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-lg border border-white/15 bg-[#121620] p-6 shadow-2xl space-y-5"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between gap-4 border-b border-white/10 pb-4">
@@ -2063,7 +2189,7 @@ export function TransactionHistoryPage({
             aria-labelledby="private-note-modal-title"
             onSubmit={(e) => handleSavePrivateNote(e, false)}
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md rounded-lg border border-white/15 bg-[#121620] p-6 shadow-2xl space-y-4"
+            className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-lg border border-white/15 bg-[#121620] p-6 shadow-2xl space-y-4"
           >
             <div className="flex items-start justify-between gap-4 border-b border-white/10 pb-3">
               <div className="space-y-1">
@@ -2171,7 +2297,7 @@ export function TransactionHistoryPage({
             aria-labelledby="dispute-modal-title"
             onSubmit={handleSubmitDispute}
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-lg rounded-lg border border-white/15 bg-[#121620] p-6 shadow-2xl space-y-4"
+            className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-lg border border-white/15 bg-[#121620] p-6 shadow-2xl space-y-4"
           >
             <div className="flex items-start justify-between gap-4 border-b border-white/10 pb-3">
               <div className="space-y-1">
@@ -2286,7 +2412,7 @@ export function TransactionHistoryPage({
             aria-modal="true"
             aria-labelledby="view-dispute-modal-title"
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-lg rounded-lg border border-white/15 bg-[#121620] p-6 shadow-2xl space-y-4"
+            className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-lg border border-white/15 bg-[#121620] p-6 shadow-2xl space-y-4"
           >
             <div className="flex items-start justify-between gap-4 border-b border-white/10 pb-3">
               <div className="space-y-1">

@@ -1,9 +1,12 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Navbar } from './components/Navbar';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { Footer } from './components/Footer';
 import { IdleSessionManager, type IdlePolicy } from './components/IdleSessionManager';
-import { PrivacyProvider } from './lib/privacy';
+import { Navbar } from './components/Navbar';
+import { LoadingGrid } from './components/ui';
 import { apiRequest, setCsrfToken, type AuthUser, type PageRoute } from './lib/api';
+import { PrivacyProvider } from './lib/privacy';
+import { getRouteTitle, parsePathToRoute, routeToPath } from './lib/router';
 import {
   ApiDocsPage,
   ContactSupportPage,
@@ -15,22 +18,54 @@ import {
   SecurityAndCompliancePage,
   WooCommercePage,
 } from './pages/HomeAndInfoPages';
-import {
-  CheckoutPage,
-  ConfirmationPage,
-  ListingsAndMatchingPage,
-  TransactionHistoryPage,
-  type ActiveOrderState,
-  type ReceiptState,
-} from './pages/CommercePages';
-import {
-  AdminDashboardPage,
-  AuthRegisterPage,
-  MerchantDashboardPage,
-} from './pages/PortalPages';
+import { NotFoundPage } from './pages/NotFoundPage';
+import type { ActiveOrderState, ReceiptState } from './pages/CommercePages';
+
+const ExplorePage = lazy(() =>
+  import('./pages/ExplorePage').then((m) => ({ default: m.ExplorePage }))
+);
+const ListingsAndMatchingPage = lazy(() =>
+  import('./pages/CommercePages').then((m) => ({ default: m.ListingsAndMatchingPage }))
+);
+const CheckoutPage = lazy(() =>
+  import('./pages/CommercePages').then((m) => ({ default: m.CheckoutPage }))
+);
+const ConfirmationPage = lazy(() =>
+  import('./pages/CommercePages').then((m) => ({ default: m.ConfirmationPage }))
+);
+const TransactionHistoryPage = lazy(() =>
+  import('./pages/CommercePages').then((m) => ({ default: m.TransactionHistoryPage }))
+);
+const AuthRegisterPage = lazy(() =>
+  import('./pages/PortalPages').then((m) => ({ default: m.AuthRegisterPage }))
+);
+const MerchantDashboardPage = lazy(() =>
+  import('./pages/PortalPages').then((m) => ({ default: m.MerchantDashboardPage }))
+);
+const AdminDashboardPage = lazy(() =>
+  import('./pages/PortalPages').then((m) => ({ default: m.AdminDashboardPage }))
+);
+
+function RouteLoadingFallback() {
+  return (
+    <div className="mx-auto max-w-7xl px-4 sm:px-6 py-14 space-y-6">
+      <div className="space-y-2 animate-pulse">
+        <div className="h-3 w-36 rounded bg-white/10" />
+        <div className="h-8 w-72 rounded bg-white/10" />
+      </div>
+      <LoadingGrid rows={3} />
+    </div>
+  );
+}
 
 export default function App() {
-  const [currentPage, setCurrentPage] = useState<PageRoute>('home');
+  const initialRoute =
+    typeof window !== 'undefined'
+      ? parsePathToRoute(window.location.pathname, window.location.search)
+      : { page: 'home' as PageRoute };
+
+  const [currentPage, setCurrentPage] = useState<PageRoute>(initialRoute.page);
+  const [routeSubTab, setRouteSubTab] = useState<string | undefined>(initialRoute.subTab);
   const [user, setUser] = useState<AuthUser | null>(null);
   const [activeOrder, setActiveOrder] = useState<ActiveOrderState | null>(null);
   const [receipt, setReceipt] = useState<ReceiptState | null>(null);
@@ -55,10 +90,32 @@ export default function App() {
       .catch(() => {});
   }, []);
 
-  const navigate = (page: PageRoute) => {
+  useEffect(() => {
+    document.title = getRouteTitle(currentPage);
+  }, [currentPage]);
+
+  useEffect(() => {
+    const handlePopState = () => {
+      const matched = parsePathToRoute(window.location.pathname, window.location.search);
+      setCurrentPage(matched.page);
+      setRouteSubTab(matched.subTab);
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  const navigate = useCallback((page: PageRoute, subTab?: string) => {
     setCurrentPage(page);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-  };
+    setRouteSubTab(subTab);
+    if (typeof window !== 'undefined') {
+      const targetUrl = routeToPath(page, subTab);
+      const currentFull = `${window.location.pathname}${window.location.search}`;
+      if (targetUrl !== currentFull && page !== 'not-found') {
+        window.history.pushState({ page, subTab }, '', targetUrl);
+      }
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, []);
 
   const handleAuthChange = useCallback((nextUser: AuthUser | null) => {
     if (nextUser) {
@@ -73,14 +130,14 @@ export default function App() {
     setIdleNotice(
       'You were automatically signed out due to inactivity to safeguard your account and wallet data.'
     );
-    setCurrentPage('register');
-  }, []);
+    navigate('register', 'login');
+  }, [navigate]);
 
   const handleManualLogout = useCallback(() => {
     setCsrfToken('');
     setUser(null);
-    setCurrentPage('register');
-  }, []);
+    navigate('register', 'login');
+  }, [navigate]);
 
   return (
     <PrivacyProvider>
@@ -95,61 +152,75 @@ export default function App() {
         />
 
         <main className="flex-1">
-          {currentPage === 'home' && <HomePage onNavigate={navigate} />}
-          {currentPage === 'how-it-works' && <HowItWorksPage onNavigate={navigate} />}
-          {currentPage === 'woocommerce' && <WooCommercePage onNavigate={navigate} />}
-          {currentPage === 'api-docs' && <ApiDocsPage />}
-          {currentPage === 'pricing' && <PricingPage onNavigate={navigate} />}
-          {currentPage === 'security' && <SecurityAndCompliancePage />}
-          {currentPage === 'help' && <HelpCenterPage onNavigate={navigate} />}
-          {currentPage === 'privacy' && <LegalPage mode="privacy" />}
-          {currentPage === 'terms' && <LegalPage mode="terms" />}
-          {currentPage === 'contact' && <ContactSupportPage />}
-          {currentPage === 'register' && (
-            <AuthRegisterPage
-              user={user}
-              onAuthChange={handleAuthChange}
-              onNavigate={navigate}
-              idlePolicy={idlePolicy}
-              sessionNotice={idleNotice}
-              onClearSessionNotice={() => setIdleNotice('')}
-            />
-          )}
-          {currentPage === 'listings' && (
-            <ListingsAndMatchingPage
-              user={user}
-              onNavigate={navigate}
-              onStartCheckout={setActiveOrder}
-            />
-          )}
-          {currentPage === 'checkout' && (
-            <CheckoutPage
-              order={activeOrder}
-              onNavigate={navigate}
-              onReceiptReady={setReceipt}
-            />
-          )}
-          {currentPage === 'confirmation' && (
-            <ConfirmationPage receipt={receipt} onNavigate={navigate} />
-          )}
-          {currentPage === 'transactions' && (
-            <TransactionHistoryPage
-              user={user}
-              onNavigate={navigate}
-              onStartCheckout={setActiveOrder}
-            />
-          )}
-          {currentPage === 'merchant-dashboard' && (
-            <MerchantDashboardPage
-              user={user}
-              onAuthChange={handleAuthChange}
-              onNavigate={navigate}
-              idlePolicy={idlePolicy}
-            />
-          )}
-          {currentPage === 'admin' && (
-            <AdminDashboardPage user={user} onNavigate={navigate} />
-          )}
+          <ErrorBoundary
+            key={`${currentPage}:${routeSubTab || ''}`}
+            fallbackTitle="This page encountered a display error"
+            onResetHome={() => navigate('home')}
+          >
+            <Suspense fallback={<RouteLoadingFallback />}>
+              {currentPage === 'home' && <HomePage onNavigate={navigate} />}
+              {currentPage === 'explore' && <ExplorePage user={user} onNavigate={navigate} />}
+              {currentPage === 'how-it-works' && <HowItWorksPage onNavigate={navigate} />}
+              {currentPage === 'woocommerce' && <WooCommercePage onNavigate={navigate} />}
+              {currentPage === 'api-docs' && <ApiDocsPage onNavigate={navigate} />}
+              {currentPage === 'pricing' && <PricingPage onNavigate={navigate} />}
+              {currentPage === 'security' && <SecurityAndCompliancePage onNavigate={navigate} />}
+              {currentPage === 'help' && <HelpCenterPage onNavigate={navigate} />}
+              {currentPage === 'privacy' && <LegalPage mode="privacy" onNavigate={navigate} />}
+              {currentPage === 'terms' && <LegalPage mode="terms" onNavigate={navigate} />}
+              {currentPage === 'contact' && <ContactSupportPage onNavigate={navigate} />}
+              {currentPage === 'register' && (
+                <AuthRegisterPage
+                  user={user}
+                  onAuthChange={handleAuthChange}
+                  onNavigate={navigate}
+                  idlePolicy={idlePolicy}
+                  sessionNotice={idleNotice}
+                  onClearSessionNotice={() => setIdleNotice('')}
+                  initialTab={routeSubTab}
+                />
+              )}
+              {currentPage === 'listings' && (
+                <ListingsAndMatchingPage
+                  user={user}
+                  onNavigate={navigate}
+                  onStartCheckout={setActiveOrder}
+                  initialTab={routeSubTab}
+                />
+              )}
+              {currentPage === 'checkout' && (
+                <CheckoutPage
+                  order={activeOrder}
+                  onNavigate={navigate}
+                  onReceiptReady={setReceipt}
+                />
+              )}
+              {currentPage === 'confirmation' && (
+                <ConfirmationPage receipt={receipt} onNavigate={navigate} />
+              )}
+              {currentPage === 'transactions' && (
+                <TransactionHistoryPage
+                  user={user}
+                  onNavigate={navigate}
+                  onStartCheckout={setActiveOrder}
+                  initialSubTab={routeSubTab}
+                />
+              )}
+              {currentPage === 'merchant-dashboard' && (
+                <MerchantDashboardPage
+                  user={user}
+                  onAuthChange={handleAuthChange}
+                  onNavigate={navigate}
+                  idlePolicy={idlePolicy}
+                  initialSection={routeSubTab}
+                />
+              )}
+              {currentPage === 'admin' && (
+                <AdminDashboardPage user={user} onNavigate={navigate} />
+              )}
+              {currentPage === 'not-found' && <NotFoundPage onNavigate={navigate} />}
+            </Suspense>
+          </ErrorBoundary>
         </main>
 
         <Footer onNavigate={navigate} />

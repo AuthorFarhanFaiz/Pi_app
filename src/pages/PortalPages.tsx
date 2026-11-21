@@ -25,9 +25,11 @@ import {
   startAuthentication,
   startRegistration,
 } from '@simplewebauthn/browser';
-import { ApiError, apiRequest, setCsrfToken, type AuthUser, type PageRoute } from '../lib/api';
+import { ApiError, apiRequest, asArray, setCsrfToken, type AuthUser, type PageRoute } from '../lib/api';
+import { ensurePiSdkInitialized, fetchPublicPiConfig, type PublicPiConfig } from '../lib/pi-sdk';
 import { PrivacyMask, PrivacyModeToggle } from '../lib/privacy';
 import { IdleTimeoutPreferenceControl, type IdlePolicy } from '../components/IdleSessionManager';
+import { AlertBanner, ConfirmDialog, PageHeader } from '../components/ui';
 
 interface ActiveSessionItem {
   id: string;
@@ -123,15 +125,17 @@ export function AuthRegisterPage({
   idlePolicy = { timeoutSeconds: 900, warningSeconds: 60 },
   sessionNotice = '',
   onClearSessionNotice,
+  initialTab,
 }: {
   user: AuthUser | null;
   onAuthChange: (u: AuthUser | null) => void;
-  onNavigate: (p: PageRoute) => void;
+  onNavigate: (p: PageRoute, subTab?: string) => void;
   idlePolicy?: IdlePolicy;
   sessionNotice?: string;
   onClearSessionNotice?: () => void;
+  initialTab?: string;
 }) {
-  const [tab, setTab] = useState<'login' | 'register'>('register');
+  const [tab, setTab] = useState<'login' | 'register'>(initialTab === 'login' ? 'login' : 'register');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [fullName, setFullName] = useState('');
@@ -151,18 +155,24 @@ export function AuthRegisterPage({
   const [currentPw, setCurrentPw] = useState('');
   const [newPw, setNewPw] = useState('');
 
+  useEffect(() => {
+    if (initialTab === 'login' || initialTab === 'register') {
+      setTab(initialTab);
+    }
+  }, [initialTab]);
+
   const loadSessions = async () => {
     try {
       const [sessRes, waRes] = await Promise.all([
-        apiRequest<{ sessions: ActiveSessionItem[] }>('/api/v1/auth/sessions'),
-        apiRequest<{ credentials: WebAuthnCredentialItem[]; stepUpActive: boolean }>('/api/v1/auth/webauthn/credentials').catch(() => ({
+        apiRequest<{ sessions?: ActiveSessionItem[] }>('/api/v1/auth/sessions'),
+        apiRequest<{ credentials?: WebAuthnCredentialItem[]; stepUpActive?: boolean }>('/api/v1/auth/webauthn/credentials').catch(() => ({
           credentials: [],
           stepUpActive: false,
         })),
       ]);
-      setSessions(sessRes.sessions);
-      setWebauthnCreds(waRes.credentials);
-      setStepUpActive(waRes.stepUpActive);
+      setSessions(asArray<ActiveSessionItem>(sessRes.sessions));
+      setWebauthnCreds(asArray<WebAuthnCredentialItem>(waRes.credentials));
+      setStepUpActive(Boolean(waRes.stepUpActive));
     } catch {
       setSessions([]);
       setWebauthnCreds([]);
@@ -293,7 +303,11 @@ export function AuthRegisterPage({
   };
 
   const handleLogout = async () => {
-    await apiRequest('/api/v1/auth/logout', { method: 'POST' });
+    try {
+      await apiRequest('/api/v1/auth/logout', { method: 'POST' });
+    } catch {
+      // Sign out client session even if backend host is unreachable
+    }
     setCsrfToken('');
     onAuthChange(null);
   };
@@ -482,6 +496,29 @@ export function AuthRegisterPage({
                 Open Admin Console
               </button>
             )}
+            <button
+              type="button"
+              onClick={async () => {
+                setError('');
+                setMessage('');
+                try {
+                  const cfg: PublicPiConfig = await fetchPublicPiConfig();
+                  const pi = ensurePiSdkInitialized(cfg);
+                  const auth = await pi.authenticate(['username', 'payments']);
+                  const res = await apiRequest<{ piUsername: string; piUid: string }>('/api/v1/auth/pi-verify', {
+                    method: 'POST',
+                    body: JSON.stringify({ accessToken: auth.accessToken }),
+                  });
+                  onAuthChange({ ...user, piUsername: res.piUsername, piUid: res.piUid });
+                  setMessage(`Verified Pi Network identity @${res.piUsername} (${cfg.piNetworkMode}).`);
+                } catch (err) {
+                  setError((err as Error).message);
+                }
+              }}
+              className="rounded-md border border-[#D4AF37]/40 bg-[#D4AF37]/10 px-4 py-2.5 text-xs font-medium text-[#D4AF37] cursor-pointer"
+            >
+              {user.piUsername ? `Pi Linked: @${user.piUsername} (Re-verify)` : 'Link Pi Account (Pi Browser SDK)'}
+            </button>
             <button type="button" onClick={() => onNavigate('transactions')} className="rounded-md border border-white/15 px-4 py-2.5 text-xs font-medium text-[#F1F3F7] cursor-pointer">
               Transaction History
             </button>
@@ -777,11 +814,13 @@ export function MerchantDashboardPage({
   onAuthChange,
   onNavigate,
   idlePolicy = { timeoutSeconds: 900, warningSeconds: 60 },
+  initialSection,
 }: {
   user: AuthUser | null;
   onAuthChange?: (u: AuthUser | null) => void;
-  onNavigate: (p: PageRoute) => void;
+  onNavigate: (p: PageRoute, subTab?: string) => void;
   idlePolicy?: IdlePolicy;
+  initialSection?: string;
 }) {
   const [section, setSection] = useState<
     'overview' | 'stores' | 'catalog' | 'orders' | 'recurring' | 'quick-send' | 'developers' | 'kyb' | 'audit'
@@ -789,6 +828,22 @@ export function MerchantDashboardPage({
   const [data, setData] = useState<Record<string, unknown> | null>(null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [confirmState, setConfirmState] = useState<{
+    open: boolean;
+    title: string;
+    message: string;
+    confirmLabel: string;
+    danger?: boolean;
+    action: () => Promise<void>;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+
+  useEffect(() => {
+    const valid = new Set(['overview', 'stores', 'catalog', 'orders', 'recurring', 'quick-send', 'developers', 'kyb', 'audit']);
+    if (initialSection && valid.has(initialSection)) {
+      setSection(initialSection as typeof section);
+    }
+  }, [initialSection]);
 
   // Store form
   const [storeName, setStoreName] = useState('');
@@ -859,30 +914,30 @@ export function MerchantDashboardPage({
     try {
       const [res, sessRes, waRes] = await Promise.all([
         apiRequest<Record<string, unknown>>('/api/v1/merchants/dashboard'),
-        apiRequest<{ sessions: ActiveSessionItem[] }>('/api/v1/auth/sessions').catch(() => ({ sessions: [] })),
-        apiRequest<{ credentials: WebAuthnCredentialItem[]; stepUpActive: boolean }>('/api/v1/auth/webauthn/credentials').catch(() => ({
+        apiRequest<{ sessions?: ActiveSessionItem[] }>('/api/v1/auth/sessions').catch(() => ({ sessions: [] })),
+        apiRequest<{ credentials?: WebAuthnCredentialItem[]; stepUpActive?: boolean }>('/api/v1/auth/webauthn/credentials').catch(() => ({
           credentials: [],
           stepUpActive: false,
         })),
       ]);
       setData(res);
-      setSessions(sessRes.sessions);
-      setWebauthnCreds(waRes.credentials);
-      setStepUpActive(waRes.stepUpActive);
+      setSessions(asArray<ActiveSessionItem>(sessRes.sessions));
+      setWebauthnCreds(asArray<WebAuthnCredentialItem>(waRes.credentials));
+      setStepUpActive(Boolean(waRes.stepUpActive));
       if (typeof res.mfaEnabled === 'boolean') {
         setMfaEnabledState(res.mfaEnabled);
       }
-      const m = (res.merchant || {}) as Record<string, unknown>;
+      const m = (res.merchant && typeof res.merchant === 'object' ? res.merchant : {}) as Record<string, unknown>;
       setProfSupportEmail((prev) => prev || String(m.support_email || ''));
       setProfWebsiteUrl((prev) => prev || String(m.website_url || ''));
       setProfWalletPublic((prev) => prev || String(m.pi_app_wallet_public || ''));
       setProfCountry((prev) => prev || String(m.country || ''));
-      const plans = (res.recurringPlans || []) as Array<Record<string, unknown>>;
+      const plans = asArray<Record<string, unknown>>(res.recurringPlans);
       if (plans.length > 0 && !subPlanId) {
         setSubPlanId(String(plans[0].id));
       }
     } catch (e) {
-      setError((e as Error).message);
+      setError((e as Error).message || 'Unable to load merchant dashboard.');
     }
   };
 
@@ -895,33 +950,33 @@ export function MerchantDashboardPage({
 
   if (!user || user.role === 'BUYER') {
     return (
-      <div className="mx-auto max-w-2xl px-6 py-20 text-center space-y-4">
+      <div className="mx-auto max-w-2xl px-4 sm:px-6 py-20 text-center space-y-4">
         <Store className="mx-auto h-8 w-8 text-[#7E8799]" />
         <h1 className="font-display text-2xl font-bold text-[#F1F3F7]">Merchant Portal Access Required</h1>
         <p className="text-sm text-[#A3ACBE]">Register or sign in with a Merchant account to manage stores, API credentials, listings, and settlements.</p>
-        <button type="button" onClick={() => onNavigate('register')} className="rounded-md bg-[#D4AF37] px-5 py-2.5 text-xs font-semibold text-[#0B0D12] cursor-pointer">
+        <button type="button" onClick={() => onNavigate('register')} className="min-h-[44px] rounded-md bg-[#D4AF37] px-5 py-2.5 text-xs font-semibold text-[#0B0D12] cursor-pointer">
           Register / Sign In as Merchant
         </button>
       </div>
     );
   }
 
-  const merchant = (data?.merchant || {}) as Record<string, unknown>;
-  const metrics = (data?.metrics || {}) as Record<string, string | number>;
-  const stores = (data?.stores || []) as Array<Record<string, unknown>>;
-  const apiKeys = (data?.apiKeys || []) as Array<Record<string, unknown>>;
-  const webhooks = (data?.webhooks || []) as Array<Record<string, unknown>>;
-  const webhookLogs = (data?.webhookLogs || []) as Array<Record<string, unknown>>;
-  const recentOrders = (data?.recentOrders || []) as Array<Record<string, unknown>>;
-  const disputes = (data?.disputes || []) as Array<Record<string, unknown>>;
-  const notifications = (data?.notifications || []) as Array<Record<string, unknown>>;
-  const recurringPlans = (data?.recurringPlans || []) as Array<Record<string, unknown>>;
-  const customerSubscriptions = (data?.customerSubscriptions || []) as Array<Record<string, unknown>>;
-  const recurringInvoices = (data?.recurringInvoices || []) as Array<Record<string, unknown>>;
-  const favoriteWallets = (data?.favoriteWallets || []) as Array<Record<string, unknown>>;
-  const quickSends = (data?.quickSends || []) as Array<Record<string, unknown>>;
+  const merchant = (data?.merchant && typeof data.merchant === 'object' ? data.merchant : {}) as Record<string, unknown>;
+  const metrics = (data?.metrics && typeof data.metrics === 'object' ? data.metrics : {}) as Record<string, string | number>;
+  const stores = asArray<Record<string, unknown>>(data?.stores);
+  const apiKeys = asArray<Record<string, unknown>>(data?.apiKeys);
+  const webhooks = asArray<Record<string, unknown>>(data?.webhooks);
+  const webhookLogs = asArray<Record<string, unknown>>(data?.webhookLogs);
+  const recentOrders = asArray<Record<string, unknown>>(data?.recentOrders);
+  const disputes = asArray<Record<string, unknown>>(data?.disputes);
+  const notifications = asArray<Record<string, unknown>>(data?.notifications);
+  const recurringPlans = asArray<Record<string, unknown>>(data?.recurringPlans);
+  const customerSubscriptions = asArray<Record<string, unknown>>(data?.customerSubscriptions);
+  const recurringInvoices = asArray<Record<string, unknown>>(data?.recurringInvoices);
+  const favoriteWallets = asArray<Record<string, unknown>>(data?.favoriteWallets);
+  const quickSends = asArray<Record<string, unknown>>(data?.quickSends);
   const custodialA2uEnabled = Boolean(data?.custodialA2uEnabled);
-  const activityLogs = (data?.activityLogs || []) as AuditLogEntry[];
+  const activityLogs = asArray<AuditLogEntry>(data?.activityLogs);
   const unreadNotifications = notifications.filter((n) => !n.is_read);
   const openDisputesCount = disputes.filter((d) => String(d.status) === 'OPEN').length;
   const filteredMerchantAuditLogs = activityLogs.filter((l) => {
@@ -1552,9 +1607,9 @@ export function MerchantDashboardPage({
   }
 
   return (
-    <div className="mx-auto max-w-7xl px-6 py-10">
-      <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
-        <aside className="lg:col-span-3 space-y-2">
+    <div className="mx-auto max-w-7xl px-4 sm:px-6 py-8 sm:py-10">
+      <div className="grid grid-cols-1 gap-6 lg:gap-8 lg:grid-cols-12">
+        <aside className="lg:col-span-3 space-y-3">
           <div className="rounded-lg border border-white/10 bg-[#121620] p-4 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <div className="text-xs text-[#9AA3B5]">Merchant Workspace</div>
@@ -1568,7 +1623,10 @@ export function MerchantDashboardPage({
             </div>
           </div>
 
-          <nav className="rounded-lg border border-white/10 bg-[#121620] p-2 space-y-1">
+          <nav
+            aria-label="Merchant workspace sections"
+            className="flex lg:block overflow-x-auto lg:overflow-visible gap-1.5 rounded-lg border border-white/10 bg-[#121620] p-2 lg:space-y-1"
+          >
             {[
               { id: 'overview', label: 'Overview & Alerts' },
               { id: 'quick-send', label: `Quick Send (${favoriteWallets.length})` },
@@ -1584,7 +1642,7 @@ export function MerchantDashboardPage({
                 key={item.id}
                 type="button"
                 onClick={() => setSection(item.id as typeof section)}
-                className={`block w-full rounded-md px-3 py-2 text-left text-xs font-medium whitespace-nowrap truncate cursor-pointer ${
+                className={`shrink-0 lg:block lg:w-full min-h-[38px] rounded-md px-3 py-2 text-left text-xs font-medium whitespace-nowrap lg:truncate cursor-pointer ${
                   section === item.id ? 'bg-[#D4AF37] text-[#0B0D12] font-semibold' : 'text-[#A3ACBE] hover:bg-white/5 hover:text-white'
                 }`}
               >
@@ -1594,9 +1652,9 @@ export function MerchantDashboardPage({
           </nav>
         </aside>
 
-        <div className="lg:col-span-9 space-y-6">
-          {error && <div className="rounded-md border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-200">{error}</div>}
-          {notice && <div className="rounded-md border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-200">{notice}</div>}
+        <div className="lg:col-span-9 space-y-6 min-w-0">
+          {error && <AlertBanner variant="error" message={error} onRetry={loadDashboard} onDismiss={() => setError('')} />}
+          {notice && <AlertBanner variant="success" message={notice} onDismiss={() => setNotice('')} />}
 
           {section === 'overview' && (
             <div className="space-y-6">
@@ -2142,7 +2200,16 @@ export function MerchantDashboardPage({
                               {sub.status !== 'CANCELLED' && (
                                 <button
                                   type="button"
-                                  onClick={() => handleUpdateSubscriptionStatus(String(sub.id), 'CANCELLED')}
+                                  onClick={() =>
+                                    setConfirmState({
+                                      open: true,
+                                      title: 'Cancel Customer Subscription',
+                                      message: `Cancel recurring billing subscription for ${String(sub.customer_email)}? Future billing cycles will stop immediately.`,
+                                      confirmLabel: 'Cancel Subscription',
+                                      danger: true,
+                                      action: () => handleUpdateSubscriptionStatus(String(sub.id), 'CANCELLED'),
+                                    })
+                                  }
                                   className="text-xs text-red-400 hover:underline cursor-pointer"
                                 >
                                   Cancel
@@ -2392,7 +2459,16 @@ export function MerchantDashboardPage({
                         {Boolean(k.is_active) && (
                           <button
                             type="button"
-                            onClick={() => handleRevokeKey(String(k.id))}
+                            onClick={() =>
+                              setConfirmState({
+                                open: true,
+                                title: 'Revoke Merchant API Key',
+                                message: `Revoke "${String(k.label)}" (${String(k.key_prefix)}...)? Connected WooCommerce or SDK integrations using this key will fail authentication immediately.`,
+                                confirmLabel: 'Revoke API Key',
+                                danger: true,
+                                action: () => handleRevokeKey(String(k.id)),
+                              })
+                            }
                             className="rounded border border-red-500/35 bg-red-500/10 px-2.5 py-1 text-[11px] text-red-200 hover:bg-red-500/20 cursor-pointer"
                           >
                             Revoke
@@ -2440,7 +2516,16 @@ export function MerchantDashboardPage({
                         </button>
                         <button
                           type="button"
-                          onClick={() => handleDeleteWebhook(String(w.id))}
+                          onClick={() =>
+                            setConfirmState({
+                              open: true,
+                              title: 'Remove Webhook Endpoint',
+                              message: `Delete outbound webhook endpoint ${String(w.url)}? Payment notifications will no longer be delivered to this URL.`,
+                              confirmLabel: 'Delete Endpoint',
+                              danger: true,
+                              action: () => handleDeleteWebhook(String(w.id)),
+                            })
+                          }
                           className="rounded border border-red-500/35 bg-red-500/10 p-1.5 text-red-200 hover:bg-red-500/20 cursor-pointer"
                           title="Delete Webhook Endpoint"
                         >
@@ -2711,7 +2796,16 @@ export function MerchantDashboardPage({
                         </div>
                         <button
                           type="button"
-                          onClick={() => handleMerchantDeleteWebAuthn(c.id)}
+                          onClick={() =>
+                            setConfirmState({
+                              open: true,
+                              title: 'Remove Biometric Passkey',
+                              message: `Remove "${c.deviceLabel}" from your merchant account? High-value actions will require another enrolled hardware key.`,
+                              confirmLabel: 'Remove Passkey',
+                              danger: true,
+                              action: () => handleMerchantDeleteWebAuthn(c.id),
+                            })
+                          }
                           className="rounded border border-red-500/35 bg-red-500/10 px-2.5 py-1 text-[11px] text-red-200 cursor-pointer"
                         >
                           Remove
@@ -2835,6 +2929,24 @@ export function MerchantDashboardPage({
           )}
         </div>
       </div>
+
+      <ConfirmDialog
+        open={Boolean(confirmState?.open)}
+        title={confirmState?.title || ''}
+        message={confirmState?.message || ''}
+        confirmLabel={confirmState?.confirmLabel}
+        danger={confirmState?.danger}
+        busy={confirmBusy}
+        onCancel={() => setConfirmState(null)}
+        onConfirm={() => {
+          if (!confirmState) return;
+          setConfirmBusy(true);
+          void confirmState.action().finally(() => {
+            setConfirmBusy(false);
+            setConfirmState(null);
+          });
+        }}
+      />
     </div>
   );
 }
@@ -2844,7 +2956,7 @@ export function AdminDashboardPage({
   onNavigate,
 }: {
   user: AuthUser | null;
-  onNavigate: (p: PageRoute) => void;
+  onNavigate: (p: PageRoute, subTab?: string) => void;
 }) {
   const [data, setData] = useState<Record<string, unknown> | null>(null);
   const [err, setErr] = useState('');
@@ -2856,19 +2968,85 @@ export function AdminDashboardPage({
   const [auditQuery, setAuditQuery] = useState('');
   const [auditRoleFilter, setAuditRoleFilter] = useState('');
   const [auditActionFilter, setAuditActionFilter] = useState('');
+  const [configDiag, setConfigDiag] = useState<{
+    overallReady: boolean;
+    nodeEnv: string;
+    runtime: { architecture: string; cloudflareWorkersNote: string };
+    piNetwork: {
+      effectiveMode: string;
+      piSdkSandboxMode: boolean;
+      sandboxHarnessActive: boolean;
+      appIdConfigured: boolean;
+      appId: string;
+      serverApiKeyConfigured: boolean;
+      apiBaseUrl: string;
+    };
+    complianceGates: {
+      highValuePaymentsEnabled: boolean;
+      custodialA2uPayoutsEnabled: boolean;
+      mainnetCommercialReady: boolean;
+    };
+    errors: string[];
+    warnings: string[];
+    variables: Array<{
+      name: string;
+      category: string;
+      scope: string;
+      requiredInProduction: boolean;
+      configured: boolean;
+      valid: boolean;
+      status: string;
+      source: string;
+      note: string;
+    }>;
+  } | null>(null);
+  const [connectivityResult, setConnectivityResult] = useState<{
+    reachable: boolean;
+    httpStatus?: number;
+    apiBaseUrl: string;
+    checkedAt: string;
+    note?: string;
+    error?: string;
+  } | null>(null);
+  const [confirmState, setConfirmState] = useState<{
+    open: boolean;
+    title: string;
+    message: string;
+    confirmLabel: string;
+    danger?: boolean;
+    action: () => Promise<void>;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
 
   const loadOverview = async () => {
+    setErr('');
     try {
-      const r = await apiRequest<Record<string, unknown>>('/api/v1/admin/overview');
+      const [r, diagRes] = await Promise.all([
+        apiRequest<Record<string, unknown>>('/api/v1/admin/overview'),
+        apiRequest<NonNullable<typeof configDiag>>('/api/v1/admin/config-status').catch(() => null),
+      ]);
       setData(r);
-      if (Array.isArray(r.auditLogs)) {
-        setAuditLogsState(r.auditLogs as AuditLogEntry[]);
-      }
-      if (r.chainVerification) {
+      setAuditLogsState(asArray<AuditLogEntry>(r.auditLogs));
+      if (r.chainVerification && typeof r.chainVerification === 'object') {
         setChainStatus(r.chainVerification as ChainVerificationResult);
       }
+      if (diagRes) {
+        setConfigDiag(diagRes);
+      }
     } catch (e) {
-      setErr((e as Error).message);
+      setErr((e as Error).message || 'Unable to load admin overview.');
+    }
+  };
+
+  const handleProbePiApi = async () => {
+    setErr('');
+    try {
+      const res = await apiRequest<NonNullable<typeof connectivityResult>>('/api/v1/admin/pi-connectivity-check', {
+        method: 'POST',
+      });
+      setConnectivityResult(res);
+    } catch (e) {
+      setErr((e as Error).message || 'Pi API connectivity probe failed.');
     }
   };
 
@@ -2878,11 +3056,11 @@ export function AdminDashboardPage({
       if (nextQ.trim()) params.set('q', nextQ.trim());
       if (nextRole) params.set('actorRole', nextRole);
       if (nextAction) params.set('action', nextAction);
-      const res = await apiRequest<{ logs: AuditLogEntry[]; chainVerification: ChainVerificationResult }>(
+      const res = await apiRequest<{ logs?: AuditLogEntry[]; chainVerification?: ChainVerificationResult }>(
         `/api/v1/admin/audit-logs?${params.toString()}`
       );
-      setAuditLogsState(res.logs);
-      setChainStatus(res.chainVerification);
+      setAuditLogsState(asArray<AuditLogEntry>(res.logs));
+      if (res.chainVerification) setChainStatus(res.chainVerification);
     } catch (e) {
       setErr((e as Error).message);
     }
@@ -2896,23 +3074,23 @@ export function AdminDashboardPage({
 
   if (!user || (user.role !== 'ADMIN' && user.role !== 'SUPER_ADMIN')) {
     return (
-      <div className="mx-auto max-w-2xl px-6 py-20 text-center space-y-4">
+      <div className="mx-auto max-w-2xl px-4 sm:px-6 py-20 text-center space-y-4">
         <Shield className="mx-auto h-8 w-8 text-[#7E8799]" />
         <h1 className="font-display text-2xl font-bold text-[#F1F3F7]">Administrator Access Restricted</h1>
         <p className="text-sm text-[#A3ACBE]">Only authenticated ADMIN or SUPER_ADMIN accounts may inspect platform risk alerts, KYB queues, and audit logs.</p>
-        <button type="button" onClick={() => onNavigate('register')} className="rounded-md bg-[#D4AF37] px-5 py-2.5 text-xs font-semibold text-[#0B0D12] cursor-pointer">
+        <button type="button" onClick={() => onNavigate('register', 'login')} className="min-h-[44px] rounded-md bg-[#D4AF37] px-5 py-2.5 text-xs font-semibold text-[#0B0D12] cursor-pointer">
           Sign In as Administrator
         </button>
       </div>
     );
   }
 
-  const overview = (data?.overview || {}) as Record<string, string | number>;
-  const merchants = (data?.merchants || []) as Array<Record<string, unknown>>;
-  const riskAlerts = (data?.riskAlerts || []) as Array<Record<string, unknown>>;
-  const disputes = (data?.disputes || []) as Array<Record<string, unknown>>;
-  const auditLogs = auditLogsState.length > 0 ? auditLogsState : ((data?.auditLogs || []) as AuditLogEntry[]);
-  const settings = (data?.systemSettings || []) as Array<Record<string, unknown>>;
+  const overview = (data?.overview && typeof data.overview === 'object' ? data.overview : {}) as Record<string, string | number>;
+  const merchants = asArray<Record<string, unknown>>(data?.merchants);
+  const riskAlerts = asArray<Record<string, unknown>>(data?.riskAlerts);
+  const disputes = asArray<Record<string, unknown>>(data?.disputes);
+  const auditLogs = auditLogsState.length > 0 ? auditLogsState : asArray<AuditLogEntry>(data?.auditLogs);
+  const settings = asArray<Record<string, unknown>>(data?.systemSettings);
 
   const handleReviewMerchant = async (id: string, decision: 'VERIFIED' | 'REJECTED' | 'SUSPENDED') => {
     setErr('');
@@ -2967,16 +3145,18 @@ export function AdminDashboardPage({
     }
   };
 
-  const handleToggleSetting = async (key: string, currentValue: string) => {
+  const handleToggleSetting = async (key: string, currentValue: string, explicitNextValue?: string) => {
     setErr('');
     setMsg('');
-    let nextValue = currentValue;
-    if (currentValue === 'true' || currentValue === 'false') {
-      nextValue = currentValue === 'true' ? 'false' : 'true';
-    } else if (key === 'pi_network_mode') {
-      nextValue = currentValue === 'mainnet' ? 'testnet_sandbox' : 'mainnet';
-    } else {
-      return;
+    let nextValue = explicitNextValue ?? currentValue;
+    if (!explicitNextValue) {
+      if (currentValue === 'true' || currentValue === 'false') {
+        nextValue = currentValue === 'true' ? 'false' : 'true';
+      } else if (key === 'pi_network_mode') {
+        nextValue = currentValue === 'testnet_sandbox' ? 'testnet_live' : 'testnet_sandbox';
+      } else {
+        return;
+      }
     }
 
     try {
@@ -2985,7 +3165,7 @@ export function AdminDashboardPage({
         body: JSON.stringify({
           key,
           value: nextValue,
-          reason: settingReason.trim().length >= 5 ? settingReason.trim() : 'Admin Console governance toggle',
+          reason: settingReason.trim().length >= 5 ? settingReason.trim() : 'Admin Console governance change',
         }),
       });
       setMsg(`Updated ${key} to ${nextValue}.`);
@@ -2996,20 +3176,25 @@ export function AdminDashboardPage({
   };
 
   return (
-    <div className="mx-auto max-w-7xl space-y-8 px-6 py-12">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <div className="text-xs font-medium text-[#D4AF37]">RBAC Protected · Immutable Audit Trail</div>
-          <h1 className="font-display text-3xl font-bold text-[#F1F3F7]">Admin Control Panel</h1>
-        </div>
-        <div className="flex items-center gap-3">
-          <PrivacyModeToggle />
-          <Users className="h-6 w-6 text-[#9AA3B5]" />
-        </div>
-      </div>
+    <div className="mx-auto max-w-7xl space-y-8 px-4 sm:px-6 py-10 sm:py-12">
+      <PageHeader
+        eyebrow="RBAC Protected · Immutable Audit Trail"
+        title="Admin Control Panel"
+        breadcrumbs={[
+          { label: 'Home', page: 'home' },
+          { label: 'Admin Console' },
+        ]}
+        onNavigate={onNavigate}
+        actions={
+          <div className="flex items-center gap-3">
+            <PrivacyModeToggle />
+            <Users className="h-5 w-5 text-[#9AA3B5]" />
+          </div>
+        }
+      />
 
-      {err && <div className="rounded-md border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-200">{err}</div>}
-      {msg && <div className="rounded-md border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-200">{msg}</div>}
+      {err && <AlertBanner variant="error" message={err} onRetry={loadOverview} onDismiss={() => setErr('')} />}
+      {msg && <AlertBanner variant="success" message={msg} onDismiss={() => setMsg('')} />}
 
       <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
         <div className="rounded-lg border border-white/10 bg-[#121620] p-4">
@@ -3065,10 +3250,36 @@ export function AdminDashboardPage({
                       <button type="button" onClick={() => handleReviewMerchant(String(m.id), 'VERIFIED')} className="text-emerald-400 hover:underline cursor-pointer">
                         Approve
                       </button>
-                      <button type="button" onClick={() => handleReviewMerchant(String(m.id), 'REJECTED')} className="text-red-400 hover:underline cursor-pointer">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setConfirmState({
+                            open: true,
+                            title: 'Reject Merchant KYB Application',
+                            message: `Reject KYB verification for ${String(m.business_name)}?`,
+                            confirmLabel: 'Reject Application',
+                            danger: true,
+                            action: () => handleReviewMerchant(String(m.id), 'REJECTED'),
+                          })
+                        }
+                        className="text-red-400 hover:underline cursor-pointer"
+                      >
                         Reject
                       </button>
-                      <button type="button" onClick={() => handleReviewMerchant(String(m.id), 'SUSPENDED')} className="text-amber-300 hover:underline cursor-pointer">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setConfirmState({
+                            open: true,
+                            title: 'Suspend Merchant Account',
+                            message: `Suspend ${String(m.business_name)}? Storefront checkouts and API keys will be blocked until reinstated.`,
+                            confirmLabel: 'Suspend Merchant',
+                            danger: true,
+                            action: () => handleReviewMerchant(String(m.id), 'SUSPENDED'),
+                          })
+                        }
+                        className="text-amber-300 hover:underline cursor-pointer"
+                      >
                         Suspend
                       </button>
                     </td>
@@ -3153,20 +3364,53 @@ export function AdminDashboardPage({
             {settings.map((s) => {
               const k = String(s.key);
               const v = String(s.value);
-              const toggleable = v === 'true' || v === 'false' || k === 'pi_network_mode';
+              const toggleable = v === 'true' || v === 'false';
               return (
                 <div key={k} className="flex items-center justify-between py-2.5 gap-3">
                   <span className="font-mono text-[#A3ACBE] truncate">{k}</span>
                   <div className="flex items-center gap-2 shrink-0">
-                    <span className="font-mono text-[#D4AF37]">{v}</span>
-                    {toggleable && (
-                      <button
-                        type="button"
-                        onClick={() => handleToggleSetting(k, v)}
-                        className="rounded border border-white/15 px-2 py-0.5 text-[11px] text-[#F1F3F7] hover:bg-white/5 cursor-pointer"
+                    {k === 'pi_network_mode' ? (
+                      <select
+                        value={v}
+                        onChange={(e) => {
+                          const targetMode = e.target.value;
+                          setConfirmState({
+                            open: true,
+                            title: `Switch Pi Network Mode -> ${targetMode}`,
+                            message: `Switch pi_network_mode from "${v}" to "${targetMode}"? Live Testnet and Mainnet modes require valid server PI_API_KEY configuration and disable the sandbox simulator.`,
+                            confirmLabel: `Switch to ${targetMode}`,
+                            danger: targetMode === 'mainnet',
+                            action: () => handleToggleSetting(k, v, targetMode),
+                          });
+                        }}
+                        className="rounded border border-white/15 bg-[#0B0D12] px-2 py-1 font-mono text-[11px] text-[#D4AF37]"
                       >
-                        Toggle
-                      </button>
+                        <option value="testnet_sandbox">testnet_sandbox</option>
+                        <option value="testnet_live">testnet_live</option>
+                        <option value="mainnet">mainnet</option>
+                      </select>
+                    ) : (
+                      <>
+                        <span className="font-mono text-[#D4AF37]">{v}</span>
+                        {toggleable && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setConfirmState({
+                                open: true,
+                                title: `Change Compliance Control: ${k}`,
+                                message: `Toggle system compliance setting "${k}" from "${v}"? This action is recorded in the immutable SHA-256 admin audit log.`,
+                                confirmLabel: 'Apply Governance Change',
+                                danger: v === 'false',
+                                action: () => handleToggleSetting(k, v),
+                              })
+                            }
+                            className="rounded border border-white/15 px-2 py-0.5 text-[11px] text-[#F1F3F7] hover:bg-white/5 cursor-pointer"
+                          >
+                            Toggle
+                          </button>
+                        )}
+                      </>
                     )}
                   </div>
                 </div>
@@ -3212,6 +3456,139 @@ export function AdminDashboardPage({
           )}
         </div>
       </div>
+
+      {configDiag && (
+        <div className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <KeyRound className="h-4 w-4 text-[#D4AF37]" />
+                <h3 className="font-display text-base font-semibold text-[#F1F3F7]">
+                  Production Environment &amp; Live Pi Configuration Audit
+                </h3>
+              </div>
+              <p className="text-xs text-[#9AA3B5]">
+                Server-side secret-free configuration status across {configDiag.variables.length} environment variables. Zero secrets are transmitted to browsers.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <span
+                className={`rounded px-2.5 py-1 font-mono text-[11px] ${
+                  configDiag.overallReady
+                    ? 'border border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+                    : 'border border-amber-500/35 bg-amber-500/10 text-amber-200'
+                }`}
+              >
+                {configDiag.overallReady ? 'CONFIG VALIDATED' : `${configDiag.errors.length} ACTION(S) REQUIRED`}
+              </span>
+              <button
+                type="button"
+                onClick={handleProbePiApi}
+                className="rounded border border-[#D4AF37]/40 bg-[#D4AF37]/10 px-3 py-1.5 text-xs font-semibold text-[#D4AF37] hover:bg-[#D4AF37] hover:text-[#0B0D12] cursor-pointer"
+              >
+                Probe Pi API Host
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-4 text-xs">
+            <div className="rounded border border-white/10 bg-[#0B0D12] p-3">
+              <div className="text-[#9AA3B5]">Pi Network Mode</div>
+              <div className="mt-1 font-mono font-semibold text-[#D4AF37]">{configDiag.piNetwork.effectiveMode}</div>
+            </div>
+            <div className="rounded border border-white/10 bg-[#0B0D12] p-3">
+              <div className="text-[#9AA3B5]">Pi App ID</div>
+              <div className="mt-1 font-mono text-[#F1F3F7]">
+                {configDiag.piNetwork.appIdConfigured ? configDiag.piNetwork.appId : 'Missing'}
+              </div>
+            </div>
+            <div className="rounded border border-white/10 bg-[#0B0D12] p-3">
+              <div className="text-[#9AA3B5]">Pi Server API Key</div>
+              <div className={`mt-1 font-mono ${configDiag.piNetwork.serverApiKeyConfigured ? 'text-emerald-300' : 'text-amber-300'}`}>
+                {configDiag.piNetwork.serverApiKeyConfigured ? 'Configured (Backend Only)' : 'Not Configured'}
+              </div>
+            </div>
+            <div className="rounded border border-white/10 bg-[#0B0D12] p-3">
+              <div className="text-[#9AA3B5]">Mainnet KYB Gate</div>
+              <div className="mt-1 font-mono text-[#F1F3F7]">
+                {configDiag.complianceGates.mainnetCommercialReady ? 'Ready' : 'Disabled / Gated'}
+              </div>
+            </div>
+          </div>
+
+          {connectivityResult && (
+            <div
+              className={`rounded border p-3 text-xs font-mono ${
+                connectivityResult.reachable
+                  ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-200'
+                  : 'border-red-500/35 bg-red-500/10 text-red-200'
+              }`}
+            >
+              {connectivityResult.reachable
+                ? `LIVE PROBE OK (${connectivityResult.apiBaseUrl} -> HTTP ${connectivityResult.httpStatus}): ${connectivityResult.note}`
+                : `PROBE FAILED (${connectivityResult.apiBaseUrl}): ${connectivityResult.error}`}
+            </div>
+          )}
+
+          <div className="rounded border border-white/10 bg-[#0B0D12] p-3 text-[11px] text-[#A3ACBE]">
+            <strong className="text-[#F1F3F7]">Deployment Architecture:</strong> {configDiag.runtime.cloudflareWorkersNote}
+          </div>
+
+          {(configDiag.errors.length > 0 || configDiag.warnings.length > 0) && (
+            <div className="space-y-1.5 text-xs">
+              {configDiag.errors.map((er) => (
+                <div key={er} className="rounded border border-red-500/30 bg-red-500/10 px-3 py-2 text-red-200">
+                  {er}
+                </div>
+              ))}
+              {configDiag.warnings.map((w) => (
+                <div key={w} className="rounded border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-amber-200">
+                  {w}
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="overflow-x-auto max-h-72 overflow-y-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-white/10 text-[#9AA3B5]">
+                <tr>
+                  <th className="py-2 pr-3">Variable</th>
+                  <th className="py-2 pr-3">Scope</th>
+                  <th className="py-2 pr-3">Status</th>
+                  <th className="py-2 pr-3">Source</th>
+                  <th className="py-2">Usage &amp; Validation</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-white/5">
+                {configDiag.variables.map((v) => (
+                  <tr key={v.name}>
+                    <td className="py-2 pr-3 font-mono text-[#F1F3F7] whitespace-nowrap">{v.name}</td>
+                    <td className="py-2 pr-3 font-mono text-[10px] text-[#9AA3B5] whitespace-nowrap">{v.scope}</td>
+                    <td className="py-2 pr-3 font-mono whitespace-nowrap">
+                      <span
+                        className={
+                          v.status === 'CONFIGURED' || v.status === 'DERIVED'
+                            ? 'text-emerald-300'
+                            : v.status === 'DEFAULT'
+                              ? 'text-[#A3ACBE]'
+                              : v.status === 'WARNING'
+                                ? 'text-amber-300'
+                                : 'text-red-300'
+                        }
+                      >
+                        {v.status}
+                      </span>
+                    </td>
+                    <td className="py-2 pr-3 font-mono text-[11px] text-[#9AA3B5] whitespace-nowrap">{v.source}</td>
+                    <td className="py-2 text-[#D1D7E3]">{v.note}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       <div className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -3323,6 +3700,24 @@ export function AdminDashboardPage({
           </table>
         </div>
       </div>
+
+      <ConfirmDialog
+        open={Boolean(confirmState?.open)}
+        title={confirmState?.title || ''}
+        message={confirmState?.message || ''}
+        confirmLabel={confirmState?.confirmLabel}
+        danger={confirmState?.danger}
+        busy={confirmBusy}
+        onCancel={() => setConfirmState(null)}
+        onConfirm={() => {
+          if (!confirmState) return;
+          setConfirmBusy(true);
+          void confirmState.action().finally(() => {
+            setConfirmBusy(false);
+            setConfirmState(null);
+          });
+        }}
+      />
     </div>
   );
 }

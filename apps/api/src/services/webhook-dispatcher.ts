@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { decryptSecret, isSafeWebhookUrl, signHmacPayload } from '../../../../packages/security/src/crypto.ts';
+import { loadRuntimeConfig } from '../config/env.ts';
 
 export interface WebhookDispatchResult {
   endpointId: string;
@@ -41,7 +42,7 @@ export async function dispatchMerchantWebhook(
     events_json: string;
   }>;
 
-  const fallbackSecret = process.env.WEBHOOK_SIGNING_SECRET || 'ptc-dev-webhook-secret';
+  const fallbackSecret = loadRuntimeConfig().webhookSigningSecret;
   const bodyObj = {
     event: eventType,
     timestamp: new Date().toISOString(),

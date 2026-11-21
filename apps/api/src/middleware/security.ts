@@ -1,7 +1,8 @@
 import type { Request, Response, NextFunction } from 'express';
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
-import { sha256Hex, redactSecrets, timingSafeStringEqual } from '../../../../packages/security/src/crypto.ts';
+import { generateOpaqueToken, hmacSha256Hex, sha256Hex, redactSecrets, timingSafeStringEqual } from '../../../../packages/security/src/crypto.ts';
+import { getSessionSecret } from '../config/env.ts';
 import { UserRole } from '../../../../packages/shared/src/types.ts';
 
 export interface AuthenticatedContext {
@@ -262,6 +263,12 @@ export function attachAuthMiddleware(db: Database.Database) {
   };
 }
 
+export function generateSessionCsrfToken(sessionId: string): string {
+  const nonce = generateOpaqueToken(20);
+  const sig = hmacSha256Hex(getSessionSecret(), `${sessionId}.${nonce}`).slice(0, 32);
+  return `${nonce}.${sig}`;
+}
+
 export function requireAuth(req: Request, res: Response, next: NextFunction) {
   if (!req.auth) {
     return res.status(401).json({ error: 'UNAUTHORIZED', message: 'Authentication required' });
@@ -277,6 +284,16 @@ export function requireAuth(req: Request, res: Response, next: NextFunction) {
         error: 'CSRF_VALIDATION_FAILED',
         message: 'Invalid or missing X-CSRF-Token header',
       });
+    }
+    if (req.auth.sessionId && csrfHeader.includes('.')) {
+      const [nonce, sig] = csrfHeader.split('.');
+      const expectedSig = hmacSha256Hex(getSessionSecret(), `${req.auth.sessionId}.${nonce}`).slice(0, 32);
+      if (!sig || !timingSafeStringEqual(sig, expectedSig)) {
+        return res.status(403).json({
+          error: 'CSRF_VALIDATION_FAILED',
+          message: 'Session CSRF signature verification failed',
+        });
+      }
     }
   }
   return next();

@@ -4,6 +4,15 @@
   --font-display: "Outfit", ui-sans-serif, system-ui, sans-serif;
   --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-canvas: #0b0d12;
+  --color-surface: #121620;
+  --color-well: #080a0e;
+  --color-gold: #d4af37;
+  --color-gold-hover: #e5c158;
+  --color-ink: #f1f3f7;
+  --color-ink-muted: #a3acbe;
+  --color-ink-subtle: #7e8799;
 }
 
 @layer base {
@@ -12,6 +21,13 @@
     background-color: #0b0d12;
     color: #f1f3f7;
     scroll-behavior: smooth;
+    -webkit-text-size-adjust: 100%;
+  }
+
+  body {
+    background-color: #0b0d12;
+    color: #f1f3f7;
+    overflow-x: clip;
   }
 
   h1, h2, h3, h4, .font-display {
@@ -20,6 +36,15 @@
 
   .tabular-nums {
     font-variant-numeric: tabular-nums;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid #d4af37;
+    outline-offset: 2px;
   }
 }
 

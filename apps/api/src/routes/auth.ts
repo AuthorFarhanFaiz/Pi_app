@@ -16,6 +16,7 @@ import { UserRole } from '../../../../packages/shared/src/types.ts';
 import QRCode from 'qrcode';
 import {
   createRateLimiter,
+  generateSessionCsrfToken,
   getIdleSessionPolicy,
   requireAuth,
   writeAuditLog,
@@ -144,8 +145,8 @@ export function createAuthRouter(
 
     // Create active session right after registration (with email_verified=0 until verified)
     const sessionToken = generateOpaqueToken(32);
-    const csrfToken = generateOpaqueToken(24);
     const sessionId = `ses_${crypto.randomUUID().replace(/-/g, '')}`;
+    const csrfToken = generateSessionCsrfToken(sessionId);
     db.prepare(
       `INSERT INTO sessions (id, user_id, token_hash, csrf_token, ip_address, user_agent, last_activity_at, expires_at)
        VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now', '+7 days'))`
@@ -299,8 +300,8 @@ export function createAuthRouter(
     ).run(user.id);
 
     const sessionToken = generateOpaqueToken(32);
-    const csrfToken = generateOpaqueToken(24);
     const sessionId = `ses_${crypto.randomUUID().replace(/-/g, '')}`;
+    const csrfToken = generateSessionCsrfToken(sessionId);
     db.prepare(
       `INSERT INTO sessions (id, user_id, token_hash, csrf_token, ip_address, user_agent, last_activity_at, expires_at)
        VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now', '+7 days'))`
@@ -667,6 +668,17 @@ export function createAuthRouter(
       db.prepare(
         "UPDATE users SET pi_uid = ?, pi_username = ?, updated_at = datetime('now') WHERE id = ?"
       ).run(piUser.uid, piUser.username, req.auth!.userId);
+
+      writeAuditLog(db, {
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+        action: 'PI_ACCOUNT_LINKED',
+        entityType: 'user',
+        entityId: req.auth!.userId,
+        natureOfChange: `Verified Pi Network identity @${piUser.username} via ${piClient.getMode()}`,
+        metadata: { piUid: piUser.uid, piUsername: piUser.username, mode: piClient.getMode() },
+        ipAddress: req.ip,
+      });
 
       return res.json({
         linked: true,

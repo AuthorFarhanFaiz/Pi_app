@@ -10,11 +10,73 @@ import {
   verifyAuditLogChain,
   writeAuditLog,
 } from '../middleware/security.ts';
+import { buildConfigDiagnostics, loadRuntimeConfig } from '../config/env.ts';
+import type { PiNetworkClient } from '../../../../packages/payment-core/src/pi-network-client.ts';
 
-export function createAdminRouter(db: Database.Database): Router {
+export function createAdminRouter(db: Database.Database, piClient?: PiNetworkClient): Router {
   const router = Router();
 
   router.use(requireAuth, requireRole(UserRole.ADMIN, UserRole.SUPER_ADMIN));
+
+  router.get('/config-status', (_req, res) => {
+    const cfg = loadRuntimeConfig();
+    const diagnostics = buildConfigDiagnostics(
+      cfg,
+      db,
+      process.env,
+      piClient?.getMode(),
+      piClient?.isSandboxHarnessActive()
+    );
+    return res.json(diagnostics);
+  });
+
+  router.post('/pi-connectivity-check', async (req, res) => {
+    const cfg = loadRuntimeConfig();
+    const baseUrl = piClient?.getApiBaseUrl() || cfg.piApiBaseUrl;
+    const mode = piClient?.getMode() || cfg.piNetworkMode;
+    const hasKey = piClient ? piClient.hasApiKeyConfigured() : Boolean(cfg.piApiKey);
+
+    try {
+      const probeRes = await fetch(`${baseUrl}/me`, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(8_000),
+      });
+      const reachable = probeRes.status === 401 || probeRes.status === 200 || probeRes.status === 403;
+      writeAuditLog(db, {
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+        action: 'ADMIN_PI_CONNECTIVITY_CHECKED',
+        entityType: 'system_config',
+        entityId: 'pi_platform_api',
+        natureOfChange: `Probed Pi Platform API host (${baseUrl}) -> HTTP ${probeRes.status}`,
+        metadata: { baseUrl, httpStatus: probeRes.status, reachable, mode, keyConfigured: hasKey },
+        ipAddress: req.ip,
+      });
+      return res.json({
+        reachable,
+        httpStatus: probeRes.status,
+        apiBaseUrl: baseUrl,
+        mode,
+        appIdConfigured: Boolean(cfg.piAppId),
+        serverApiKeyConfigured: hasKey,
+        checkedAt: new Date().toISOString(),
+        note: reachable
+          ? 'Pi Platform API host responded cleanly to unauthenticated probe (401 expected without Pioneer Bearer token).'
+          : `Unexpected HTTP ${probeRes.status} from Pi Platform host.`,
+      });
+    } catch (err) {
+      return res.status(502).json({
+        reachable: false,
+        apiBaseUrl: baseUrl,
+        mode,
+        appIdConfigured: Boolean(cfg.piAppId),
+        serverApiKeyConfigured: hasKey,
+        checkedAt: new Date().toISOString(),
+        error: err instanceof Error ? err.message : 'Network unreachable',
+      });
+    }
+  });
 
   router.get('/overview', (_req, res) => {
     const merchantStats = db
@@ -301,11 +363,27 @@ export function createAdminRouter(db: Database.Database): Router {
         message: `${key} must be "true" or "false".`,
       });
     }
-    if (key === 'pi_network_mode' && !['testnet_sandbox', 'testnet_live', 'mainnet'].includes(value)) {
-      return res.status(400).json({
-        error: 'INVALID_SETTING_VALUE',
-        message: 'pi_network_mode must be testnet_sandbox, testnet_live, or mainnet.',
-      });
+    if (key === 'pi_network_mode') {
+      if (!['testnet_sandbox', 'testnet_live', 'mainnet'].includes(value)) {
+        return res.status(400).json({
+          error: 'INVALID_SETTING_VALUE',
+          message: 'pi_network_mode must be testnet_sandbox, testnet_live, or mainnet.',
+        });
+      }
+      const cfg = loadRuntimeConfig();
+      const hasKey = piClient ? piClient.hasApiKeyConfigured() : Boolean(cfg.piApiKey);
+      if (value === 'testnet_live' && !hasKey) {
+        return res.status(400).json({
+          error: 'PI_LIVE_CREDENTIALS_REQUIRED',
+          message: 'Configure PI_API_KEY on the server before activating testnet_live mode.',
+        });
+      }
+      if (value === 'mainnet' && (!hasKey || !cfg.piAppId)) {
+        return res.status(400).json({
+          error: 'PI_MAINNET_CREDENTIALS_REQUIRED',
+          message: 'Configure both PI_API_KEY and PI_APP_ID on the server before activating mainnet mode.',
+        });
+      }
     }
     if (key === 'high_value_threshold_stroops') {
       const n = Number(value);

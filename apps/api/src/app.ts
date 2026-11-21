@@ -21,6 +21,7 @@ import { createMerchantsRouter } from './routes/merchants.ts';
 import { createCommerceRouter } from './routes/commerce.ts';
 import { createPaymentsRouter } from './routes/payments.ts';
 import { createAdminRouter } from './routes/admin.ts';
+import { buildConfigDiagnostics, buildPublicClientConfig, loadRuntimeConfig } from './config/env.ts';
 
 export interface AppBuildOptions {
   db?: Database.Database;
@@ -61,15 +62,13 @@ export function createApiApp(options?: AppBuildOptions): { app: Express; db: Dat
     next();
   });
 
-  const allowedOrigins = (process.env.ALLOWED_ORIGINS || 'http://localhost:3000')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const runtimeConfig = loadRuntimeConfig();
+  const allowedOrigins = runtimeConfig.allowedOrigins;
 
   app.use(
     cors({
       origin: (origin, callback) => {
-        if (!origin || allowedOrigins.includes(origin) || process.env.NODE_ENV !== 'production') {
+        if (!origin || allowedOrigins.includes(origin) || !runtimeConfig.isProduction) {
           callback(null, true);
         } else {
           callback(new Error('Origin not allowed by CORS policy'));
@@ -79,17 +78,23 @@ export function createApiApp(options?: AppBuildOptions): { app: Express; db: Dat
     })
   );
 
-  if (process.env.NODE_ENV === 'production') {
-    const missingProdSecrets = ['COOKIE_SECRET', 'WEBHOOK_SIGNING_SECRET'].filter((k) => !process.env[k]);
-    if (missingProdSecrets.length > 0) {
-      logStructured('warn', 'production_secret_defaults_active', {
-        missingEnvVars: missingProdSecrets,
-        message: 'Set explicit strong random secrets in production environment.',
+  if (runtimeConfig.isProduction) {
+    const startupDiag = buildConfigDiagnostics(
+      runtimeConfig,
+      db,
+      process.env,
+      piClient.getMode(),
+      piClient.isSandboxHarnessActive()
+    );
+    if (!startupDiag.overallReady) {
+      logStructured('warn', 'production_configuration_incomplete', {
+        errors: startupDiag.errors,
+        warnings: startupDiag.warnings,
       });
     }
   }
 
-  app.use(cookieParser(process.env.COOKIE_SECRET || 'ptc-dev-cookie-secret'));
+  app.use(cookieParser(runtimeConfig.cookieSecret));
   app.use(express.json({ limit: '512kb' }));
   app.use(attachAuthMiddleware(db));
 
@@ -103,20 +108,30 @@ export function createApiApp(options?: AppBuildOptions): { app: Express; db: Dat
   app.use('/api/v1/payments/disputes', paymentMutationLimiter);
   app.use('/api/v1/payments/refunds', paymentMutationLimiter);
 
+  app.get('/api/v1/config/public', (_req, res) => {
+    const cfg = loadRuntimeConfig();
+    return res.json(
+      buildPublicClientConfig(cfg, db, piClient.getMode(), piClient.isSandboxHarnessActive())
+    );
+  });
+
   app.get('/api/v1/health', (_req, res) => {
+    const cfg = loadRuntimeConfig();
     const dbCheck = db.prepare('SELECT 1 as ok').get() as { ok: number };
-    const modeRow = db.prepare("SELECT value FROM system_settings WHERE key = 'pi_network_mode'").get() as { value: string } | undefined;
-    const hvRow = db.prepare("SELECT value FROM system_settings WHERE key = 'high_value_payments_enabled'").get() as { value: string } | undefined;
-    const a2uRow = db.prepare("SELECT value FROM system_settings WHERE key = 'custodial_a2u_payouts_enabled'").get() as { value: string } | undefined;
+    const pub = buildPublicClientConfig(cfg, db, piClient.getMode(), piClient.isSandboxHarnessActive());
+    const diag = buildConfigDiagnostics(cfg, db, process.env, piClient.getMode(), piClient.isSandboxHarnessActive());
 
     res.json({
       status: dbCheck.ok === 1 ? 'healthy' : 'degraded',
       service: 'pi-trade-connect-api',
       version: '1.0.1',
-      piNetworkMode: modeRow?.value || piClient.getMode(),
-      sandboxHarnessActive: piClient.isSandboxHarnessActive(),
-      highValuePaymentsEnabled: hvRow?.value === 'true',
-      custodialA2uPayoutsEnabled: a2uRow?.value === 'true',
+      piNetworkMode: pub.piNetworkMode,
+      piSdkSandboxMode: pub.piSdkSandboxMode,
+      sandboxHarnessActive: pub.sandboxHarnessActive,
+      piAppIdConfigured: pub.piCredentialsConfigured.appId,
+      highValuePaymentsEnabled: pub.highValuePaymentsEnabled,
+      custodialA2uPayoutsEnabled: pub.custodialA2uPayoutsEnabled,
+      configReady: diag.overallReady,
       timestamp: new Date().toISOString(),
     });
   });
@@ -129,7 +144,7 @@ export function createApiApp(options?: AppBuildOptions): { app: Express; db: Dat
   app.use('/api/v1/merchants', createMerchantsRouter(db));
   app.use('/api/v1/commerce', createCommerceRouter(db));
   app.use('/api/v1/payments', createPaymentsRouter(db, piClient));
-  app.use('/api/v1/admin', createAdminRouter(db));
+  app.use('/api/v1/admin', createAdminRouter(db, piClient));
 
   // Direct verified ZIP archive downloads
   app.get('/downloads/:filename', (req, res) => {
@@ -149,6 +164,15 @@ export function createApiApp(options?: AppBuildOptions): { app: Express; db: Dat
       });
     }
     return res.download(fullPath, filename);
+  });
+
+  // Explicit JSON 404 fallback for unmatched /api routes (never serve SPA HTML for API requests)
+  app.use('/api', (req, res) => {
+    res.status(404).json({
+      error: 'API_ENDPOINT_NOT_FOUND',
+      message: `API endpoint ${req.method} ${req.originalUrl} does not exist.`,
+      requestId: req.requestId,
+    });
   });
 
   // Safe JSON error handler (never leaks stack traces in production)

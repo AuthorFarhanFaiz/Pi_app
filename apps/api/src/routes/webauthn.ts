@@ -13,18 +13,26 @@ import {
 } from '@simplewebauthn/server';
 import { generateOpaqueToken, sha256Hex } from '../../../../packages/security/src/crypto.ts';
 import { UserRole } from '../../../../packages/shared/src/types.ts';
-import { createRateLimiter, requireAuth, writeAuditLog } from '../middleware/security.ts';
+import { createRateLimiter, generateSessionCsrfToken, requireAuth, writeAuditLog } from '../middleware/security.ts';
+import { loadRuntimeConfig } from '../config/env.ts';
 
 function resolveWebAuthnContext(req: Request): { rpName: string; rpID: string; expectedOrigin: string } {
   const rpName = 'PI TRADE CONNECT';
+  const cfg = loadRuntimeConfig();
   const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : '';
   const forwardedProto = typeof req.headers['x-forwarded-proto'] === 'string' ? req.headers['x-forwarded-proto'].split(',')[0].trim() : '';
   const forwardedHost = typeof req.headers['x-forwarded-host'] === 'string' ? req.headers['x-forwarded-host'].split(',')[0].trim() : '';
   const host = forwardedHost || (typeof req.headers.host === 'string' ? req.headers.host : 'localhost:3000');
   const proto = forwardedProto || (req.secure ? 'https' : 'http');
 
-  const expectedOrigin = process.env.WEBAUTHN_ORIGIN || originHeader || `${proto}://${host}`;
-  let rpID = process.env.WEBAUTHN_RP_ID || '';
+  const hasExplicitConfig = Boolean(process.env.WEBAUTHN_ORIGIN?.trim() || process.env.APP_URL?.trim());
+  const expectedOrigin =
+    process.env.WEBAUTHN_ORIGIN?.trim() ||
+    (hasExplicitConfig && cfg.webauthnOrigin ? cfg.webauthnOrigin : '') ||
+    originHeader ||
+    `${proto}://${host}`;
+
+  let rpID = process.env.WEBAUTHN_RP_ID?.trim() || (hasExplicitConfig && cfg.webauthnRpId ? cfg.webauthnRpId : '') || '';
   if (!rpID) {
     try {
       rpID = new URL(expectedOrigin).hostname;
@@ -347,8 +355,8 @@ export function createWebAuthnRouter(db: Database.Database): Router {
       }
 
       const sessionToken = generateOpaqueToken(32);
-      const csrfToken = generateOpaqueToken(24);
       const sessionId = `ses_${crypto.randomUUID().replace(/-/g, '')}`;
+      const csrfToken = generateSessionCsrfToken(sessionId);
 
       db.transaction(() => {
         db.prepare(
@@ -379,10 +387,11 @@ export function createWebAuthnRouter(db: Database.Database): Router {
         });
       })();
 
+      const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
       res.cookie('ptc_session', sessionToken, {
         httpOnly: true,
         sameSite: 'lax',
-        secure: process.env.NODE_ENV === 'production',
+        secure: process.env.NODE_ENV === 'production' && isHttps,
         path: '/',
         maxAge: 7 * 24 * 60 * 60 * 1000,
       });
