@@ -1,7 +1,8 @@
 import { useMemo } from 'react';
-import { FileBarChart2 } from 'lucide-react';
+import { EyeOff, FileBarChart2 } from 'lucide-react';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
+import { PrivacyMask, usePrivacyMode } from '../lib/privacy';
 import {
   Area,
   AreaChart,
@@ -158,6 +159,7 @@ export function TransactionSummaryDashboard({
   activeFiltersSummary: string;
   onReportGenerated?: (message: string) => void;
 }) {
+  const { privacyMode } = usePrivacyMode();
   const chartCadence: Exclude<GroupByMode, 'NONE'> =
     groupBy === 'WEEKLY' || groupBy === 'MONTHLY' ? groupBy : 'DAILY';
 
@@ -484,10 +486,10 @@ export function TransactionSummaryDashboard({
         <div className="rounded-md border border-white/10 bg-[#0B0D12] p-4">
           <div className="text-[11px] uppercase tracking-wider text-[#9AA3B5]">Total Pi Volume</div>
           <div className="mt-1 font-mono text-2xl font-bold text-[#D4AF37] tabular-nums">
-            {summary.totalPi} Pi
+            <PrivacyMask>{summary.totalPi} Pi</PrivacyMask>
           </div>
           <div className="mt-1 font-mono text-[11px] text-[#7E8799] tabular-nums">
-            {summary.completedPi} Pi settled completed
+            <PrivacyMask>{summary.completedPi} Pi</PrivacyMask> settled completed
           </div>
         </div>
         <div className="rounded-md border border-white/10 bg-[#0B0D12] p-4">
@@ -502,7 +504,7 @@ export function TransactionSummaryDashboard({
         <div className="rounded-md border border-white/10 bg-[#0B0D12] p-4">
           <div className="text-[11px] uppercase tracking-wider text-[#9AA3B5]">Average Transaction</div>
           <div className="mt-1 font-mono text-2xl font-bold text-[#F1F3F7] tabular-nums">
-            {summary.avgPi} Pi
+            <PrivacyMask>{summary.avgPi} Pi</PrivacyMask>
           </div>
           <div className="mt-1 font-mono text-[11px] text-[#7E8799]">
             Across active filters &amp; range
@@ -521,53 +523,67 @@ export function TransactionSummaryDashboard({
               <span className="text-xs font-medium text-[#F1F3F7]">Pi Volume Trend</span>
               <span className="font-mono text-[11px] text-[#D4AF37]">{chartCadence}</span>
             </div>
-            <div className="h-[220px] w-full min-w-0">
-              <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={chartData} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
-                  <defs>
-                    <linearGradient id="piVolumeFill" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#D4AF37" stopOpacity={0.35} />
-                      <stop offset="95%" stopColor="#D4AF37" stopOpacity={0.02} />
-                    </linearGradient>
-                  </defs>
-                  <CartesianGrid stroke="rgba(255,255,255,0.06)" vertical={false} />
-                  <XAxis
-                    dataKey="label"
-                    stroke="#7E8799"
-                    tick={{ fill: '#9AA3B5', fontSize: 11 }}
-                    tickLine={false}
-                    axisLine={{ stroke: 'rgba(255,255,255,0.1)' }}
-                  />
-                  <YAxis
-                    stroke="#7E8799"
-                    tick={{ fill: '#9AA3B5', fontSize: 11 }}
-                    tickLine={false}
-                    axisLine={false}
-                    width={48}
-                  />
-                  <Tooltip
-                    contentStyle={{
-                      backgroundColor: '#121620',
-                      border: '1px solid rgba(255,255,255,0.15)',
-                      borderRadius: '6px',
-                      fontSize: '12px',
-                      color: '#F1F3F7',
-                    }}
-                    labelFormatter={(_, payload) =>
-                      String(payload?.[0]?.payload?.fullLabel || '')
-                    }
-                    formatter={(value) => [`${Number(value ?? 0).toFixed(2)} Pi`, 'Pi Volume']}
-                  />
-                  <Area
-                    type="monotone"
-                    dataKey="volumePi"
-                    stroke="#D4AF37"
-                    strokeWidth={2}
-                    fill="url(#piVolumeFill)"
-                    activeDot={{ r: 4, fill: '#D4AF37', stroke: '#0B0D12', strokeWidth: 2 }}
-                  />
-                </AreaChart>
-              </ResponsiveContainer>
+            <div className="relative h-[220px] w-full min-w-0">
+              <div
+                className={`h-full w-full transition-all duration-200 ${
+                  privacyMode ? 'blur-md select-none pointer-events-none' : ''
+                }`}
+              >
+                <ResponsiveContainer width="100%" height="100%">
+                  <AreaChart data={chartData} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
+                    <defs>
+                      <linearGradient id="piVolumeFill" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="5%" stopColor="#D4AF37" stopOpacity={0.35} />
+                        <stop offset="95%" stopColor="#D4AF37" stopOpacity={0.02} />
+                      </linearGradient>
+                    </defs>
+                    <CartesianGrid stroke="rgba(255,255,255,0.06)" vertical={false} />
+                    <XAxis
+                      dataKey="label"
+                      stroke="#7E8799"
+                      tick={{ fill: '#9AA3B5', fontSize: 11 }}
+                      tickLine={false}
+                      axisLine={{ stroke: 'rgba(255,255,255,0.1)' }}
+                    />
+                    <YAxis
+                      stroke="#7E8799"
+                      tick={{ fill: '#9AA3B5', fontSize: 11 }}
+                      tickLine={false}
+                      axisLine={false}
+                      width={48}
+                    />
+                    <Tooltip
+                      contentStyle={{
+                        backgroundColor: '#121620',
+                        border: '1px solid rgba(255,255,255,0.15)',
+                        borderRadius: '6px',
+                        fontSize: '12px',
+                        color: '#F1F3F7',
+                      }}
+                      labelFormatter={(_, payload) =>
+                        String(payload?.[0]?.payload?.fullLabel || '')
+                      }
+                      formatter={(value) => [`${Number(value ?? 0).toFixed(2)} Pi`, 'Pi Volume']}
+                    />
+                    <Area
+                      type="monotone"
+                      dataKey="volumePi"
+                      stroke="#D4AF37"
+                      strokeWidth={2}
+                      fill="url(#piVolumeFill)"
+                      activeDot={{ r: 4, fill: '#D4AF37', stroke: '#0B0D12', strokeWidth: 2 }}
+                    />
+                  </AreaChart>
+                </ResponsiveContainer>
+              </div>
+              {privacyMode && (
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                  <div className="inline-flex items-center gap-1.5 rounded-md border border-[#D4AF37]/40 bg-[#121620]/90 px-3 py-1.5 text-xs font-medium text-[#D4AF37]">
+                    <EyeOff className="h-3.5 w-3.5 shrink-0" />
+                    <span>Volume blurred in Privacy Mode</span>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
 

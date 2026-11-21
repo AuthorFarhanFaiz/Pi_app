@@ -356,8 +356,8 @@ export function createWebAuthnRouter(db: Database.Database): Router {
         ).run(verification.authenticationInfo.newCounter, credRow.id);
 
         db.prepare(
-          `INSERT INTO sessions (id, user_id, token_hash, csrf_token, ip_address, user_agent, webauthn_verified_at, expires_at)
-           VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now', '+7 days'))`
+          `INSERT INTO sessions (id, user_id, token_hash, csrf_token, ip_address, user_agent, webauthn_verified_at, last_activity_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'), datetime('now', '+7 days'))`
         ).run(
           sessionId,
           credRow.user_id,

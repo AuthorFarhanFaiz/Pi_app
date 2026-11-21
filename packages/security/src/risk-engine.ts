@@ -57,6 +57,19 @@ export function evaluateTransactionRisk(input: RiskAssessmentInput): RiskAssessm
     };
   }
 
+  if (
+    input.merchantVerificationStatus === MerchantVerificationStatus.SUSPENDED ||
+    input.merchantVerificationStatus === MerchantVerificationStatus.REJECTED
+  ) {
+    return {
+      score: 100,
+      level: RiskLevel.BLOCKED,
+      allowed: false,
+      requiresManualReview: false,
+      reasons: [`Merchant account is ${input.merchantVerificationStatus} and blocked from payment processing.`],
+    };
+  }
+
   if (input.merchantVerificationStatus !== MerchantVerificationStatus.VERIFIED) {
     score += 25;
     reasons.push('Merchant KYB verification is not yet complete');

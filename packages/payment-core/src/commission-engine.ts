@@ -81,7 +81,7 @@ export function calculateCommission(input: CommissionCalculationInput): Commissi
     feePi: stroopsToPi(boundedFee),
     netSellerPi: stroopsToPi(netSellerStroops),
     effectiveRateBps,
-    ruleApplied: `${input.planTier}_BPS_${percentageBps}${volumeDiscountBps ? `_VOL_- ${volumeDiscountBps}` : ''}`,
+    ruleApplied: `${input.planTier}_BPS_${percentageBps}${volumeDiscountBps ? `_VOL_-${volumeDiscountBps}` : ''}`,
     microtransactionViable,
   };
 }

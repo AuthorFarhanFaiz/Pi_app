@@ -269,7 +269,49 @@ export function createCommerceRouter(db: Database.Database): Router {
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'VALIDATION_ERROR' });
 
-    const offeredPriceStroops = piToStroops(parsed.data.offeredPricePi);
+    const merchantId = req.auth!.merchantId;
+    if (!merchantId) {
+      return res.status(403).json({ error: 'MERCHANT_ACCOUNT_REQUIRED' });
+    }
+
+    const purchaseRequest = db
+      .prepare("SELECT id, status FROM purchase_requests WHERE id = ? AND status != 'SPAM_FLAGGED'")
+      .get(parsed.data.purchaseRequestId) as { id: string; status: string } | undefined;
+    if (!purchaseRequest) {
+      return res.status(404).json({ error: 'PURCHASE_REQUEST_NOT_FOUND' });
+    }
+
+    const listingTable = parsed.data.listingType === 'PRODUCT' ? 'products' : 'services';
+    const ownedListing = db
+      .prepare(`SELECT id, merchant_id FROM ${listingTable} WHERE id = ? AND is_active = 1`)
+      .get(parsed.data.listingId) as { id: string; merchant_id: string } | undefined;
+    if (!ownedListing) {
+      return res.status(404).json({ error: 'LISTING_NOT_FOUND' });
+    }
+    if (ownedListing.merchant_id !== merchantId) {
+      return res.status(403).json({
+        error: 'FORBIDDEN',
+        message: 'You can only submit offers referencing your own merchant listings.',
+      });
+    }
+
+    let offeredPriceStroops: number;
+    try {
+      offeredPriceStroops = piToStroops(parsed.data.offeredPricePi);
+    } catch (e) {
+      return res.status(400).json({ error: 'INVALID_PI_AMOUNT', message: (e as Error).message });
+    }
+    if (offeredPriceStroops <= 0) {
+      return res.status(400).json({ error: 'INVALID_PI_AMOUNT', message: 'Offer price must be greater than zero' });
+    }
+
+    const existingOffer = db
+      .prepare('SELECT id FROM seller_offers WHERE purchase_request_id = ? AND merchant_id = ? AND listing_id = ?')
+      .get(parsed.data.purchaseRequestId, merchantId, parsed.data.listingId);
+    if (existingOffer) {
+      return res.status(409).json({ error: 'OFFER_ALREADY_EXISTS' });
+    }
+
     const offerId = `ofr_${crypto.randomUUID().replace(/-/g, '')}`;
 
     db.prepare(
@@ -278,14 +320,24 @@ export function createCommerceRouter(db: Database.Database): Router {
     ).run(
       offerId,
       parsed.data.purchaseRequestId,
-      req.auth!.merchantId!,
+      merchantId,
       parsed.data.listingType,
       parsed.data.listingId,
       offeredPriceStroops,
       parsed.data.deliveryTerms
     );
 
-    return res.status(201).json({ offerId });
+    writeAuditLog(db, {
+      actorUserId: req.auth!.userId,
+      actorRole: req.auth!.role,
+      action: 'SELLER_OFFER_SUBMITTED',
+      entityType: 'seller_offer',
+      entityId: offerId,
+      natureOfChange: `Submitted seller offer of ${stroopsToPi(offeredPriceStroops)} Pi for purchase request ${parsed.data.purchaseRequestId}`,
+      ipAddress: req.ip,
+    });
+
+    return res.status(201).json({ offerId, offeredPriceStroops });
   });
 
   /**
@@ -478,19 +530,37 @@ export function createCommerceRouter(db: Database.Database): Router {
     const items = db.prepare('SELECT * FROM order_items WHERE order_id = ?').all(String(order.id));
     const payment = db.prepare('SELECT * FROM payments WHERE order_id = ? ORDER BY created_at DESC LIMIT 1').get(String(order.id)) as Record<string, unknown> | undefined;
 
+    const isAuthorizedDetailViewer =
+      Boolean(req.auth) &&
+      (req.auth!.role === UserRole.ADMIN ||
+        req.auth!.role === UserRole.SUPER_ADMIN ||
+        (req.auth!.merchantId && req.auth!.merchantId === String(order.merchant_id)) ||
+        (order.buyer_user_id && req.auth!.userId === String(order.buyer_user_id)) ||
+        String(order.buyer_email || '').toLowerCase() === req.auth!.email.toLowerCase());
+
+    const safeOrder = { ...order };
+    const safePayment = payment ? { ...payment } : null;
+    if (!isAuthorizedDetailViewer) {
+      delete safeOrder.buyer_email;
+      delete safeOrder.buyer_user_id;
+      if (safePayment) {
+        delete safePayment.payer_pi_uid;
+      }
+    }
+
     return res.json({
       order: {
-        ...order,
+        ...safeOrder,
         subtotalPi: stroopsToPi(Number(order.subtotal_stroops)),
         discountPi: stroopsToPi(Number(order.discount_stroops)),
         serviceFeePi: stroopsToPi(Number(order.service_fee_stroops)),
         totalPi: stroopsToPi(Number(order.total_stroops)),
       },
       items,
-      payment: payment
+      payment: safePayment
         ? {
-            ...payment,
-            amountPi: stroopsToPi(Number(payment.amount_stroops)),
+            ...safePayment,
+            amountPi: stroopsToPi(Number(payment!.amount_stroops)),
           }
         : null,
     });

@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
-import { isSafeWebhookUrl, signHmacPayload } from '../../../../packages/security/src/crypto.ts';
+import { decryptSecret, isSafeWebhookUrl, signHmacPayload } from '../../../../packages/security/src/crypto.ts';
 
 export interface WebhookDispatchResult {
   endpointId: string;
@@ -21,14 +21,14 @@ export async function dispatchMerchantWebhook(
     endpointIdFilter
       ? db
           .prepare(
-            `SELECT id, url, signing_secret_hash, events_json
+            `SELECT id, url, signing_secret_hash, signing_secret_enc, events_json
              FROM webhook_endpoints
              WHERE merchant_id = ? AND id = ? AND is_active = 1`
           )
           .all(merchantId, endpointIdFilter)
       : db
           .prepare(
-            `SELECT id, url, signing_secret_hash, events_json
+            `SELECT id, url, signing_secret_hash, signing_secret_enc, events_json
              FROM webhook_endpoints
              WHERE merchant_id = ? AND is_active = 1`
           )
@@ -37,10 +37,11 @@ export async function dispatchMerchantWebhook(
     id: string;
     url: string;
     signing_secret_hash: string;
+    signing_secret_enc?: string;
     events_json: string;
   }>;
 
-  const signingSecret = process.env.WEBHOOK_SIGNING_SECRET || 'ptc-dev-webhook-secret';
+  const fallbackSecret = process.env.WEBHOOK_SIGNING_SECRET || 'ptc-dev-webhook-secret';
   const bodyObj = {
     event: eventType,
     timestamp: new Date().toISOString(),
@@ -48,7 +49,6 @@ export async function dispatchMerchantWebhook(
   };
   const rawBody = JSON.stringify(bodyObj);
   const ts = Math.floor(Date.now() / 1000);
-  const signature = signHmacPayload(signingSecret, ts, rawBody);
   const allowLocalhost = process.env.NODE_ENV !== 'production';
   const results: WebhookDispatchResult[] = [];
 
@@ -67,6 +67,11 @@ export async function dispatchMerchantWebhook(
     ) {
       continue;
     }
+
+    const endpointSecret =
+      (endpoint.signing_secret_enc ? decryptSecret(endpoint.signing_secret_enc) : null) ||
+      fallbackSecret;
+    const signature = signHmacPayload(endpointSecret, ts, rawBody);
 
     const eventId = `whe_${crypto.randomUUID().replace(/-/g, '')}`;
     db.prepare(

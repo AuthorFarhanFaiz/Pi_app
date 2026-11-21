@@ -10,6 +10,7 @@
   $(document).on('click', '#ptc-start-pi-pay', function () {
     var $box = $('#ptc-pi-pay-box');
     var wcOrderId = $box.data('wc-order-id');
+    var orderKey = $box.data('order-key');
     var ptcOrderId = $box.data('ptc-order-id');
     var amountPi = parseFloat($box.data('amount-pi'));
     var returnUrl = $box.data('return-url');
@@ -49,9 +50,13 @@
                   action: 'ptc_approve_payment',
                   nonce: window.PTC_CHECKOUT_CFG.nonce,
                   wcOrderId: wcOrderId,
+                  orderKey: orderKey,
                   piPaymentId: paymentId
-                }).fail(function () {
-                  setStatus('Server approval failed. Please contact merchant support.', true);
+                }).fail(function (xhr) {
+                  var msg =
+                    (xhr && xhr.responseJSON && xhr.responseJSON.data && xhr.responseJSON.data.message) ||
+                    'Server approval failed. Please contact merchant support.';
+                  setStatus(msg, true);
                   $btn.prop('disabled', false);
                 });
               },
@@ -61,6 +66,7 @@
                   action: 'ptc_complete_payment',
                   nonce: window.PTC_CHECKOUT_CFG.nonce,
                   wcOrderId: wcOrderId,
+                  orderKey: orderKey,
                   piPaymentId: paymentId,
                   txid: txid
                 })
@@ -69,12 +75,18 @@
                       setStatus('Verified payment complete. Redirecting...', false);
                       window.location.href = res.data.redirectUrl || returnUrl;
                     } else {
-                      setStatus('Server verification did not confirm completion.', true);
+                      var errMsg =
+                        (res && res.data && res.data.message) ||
+                        'Server verification did not confirm completion.';
+                      setStatus(errMsg, true);
                       $btn.prop('disabled', false);
                     }
                   })
-                  .fail(function () {
-                    setStatus('Failed to finalize payment on server.', true);
+                  .fail(function (xhr) {
+                    var errMsg =
+                      (xhr && xhr.responseJSON && xhr.responseJSON.data && xhr.responseJSON.data.message) ||
+                      'Failed to finalize payment on server.';
+                    setStatus(errMsg, true);
                     $btn.prop('disabled', false);
                   });
               },

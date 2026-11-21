@@ -33,3 +33,8 @@ Open `http://localhost:3000`.
 - **WooCommerce Plugin**: Native PHP 8.1+ `WC_Payment_Gateway` + WordPress HTTP API (`integrations/woocommerce/`).
 
 See `docs/` for complete installation, Pi Network feasibility analysis, security controls, API reference, and deployment instructions.
+
+## License
+- **Core Platform, Frontend, & SDKs**: Apache License 2.0 (`LICENSE`)
+- **WooCommerce Plugin (`integrations/woocommerce/`)**: GPL-3.0-or-later (`integrations/woocommerce/LICENSE.txt`)
+

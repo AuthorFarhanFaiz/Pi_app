@@ -3,13 +3,13 @@
  * Plugin Name:       PI TRADE CONNECT — Pi Network Payment Gateway for WooCommerce
  * Plugin URI:        https://github.com/AuthorFarhanFaiz/pi-trade-connect
  * Description:       Accept authorized Pi Network payments in WooCommerce with server-side approval, blockchain verification, HPOS compatibility, and automated order synchronization.
- * Version:           1.0.0
+ * Version:           1.0.1
  * Requires at least: 6.2
  * Requires PHP:      8.1
  * Author:            PI TRADE CONNECT
  * Author URI:        https://github.com/AuthorFarhanFaiz/pi-trade-connect
- * License:           Apache-2.0
- * License URI:       https://www.apache.org/licenses/LICENSE-2.0
+ * License:           GPL-3.0-or-later
+ * License URI:       https://www.gnu.org/licenses/gpl-3.0.html
  * Text Domain:       pi-trade-connect
  * Domain Path:       /languages
  * WC requires at least: 8.0
@@ -20,7 +20,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'PTC_WC_VERSION', '1.0.0' );
+define( 'PTC_WC_VERSION', '1.0.1' );
 define( 'PTC_WC_PLUGIN_FILE', __FILE__ );
 define( 'PTC_WC_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'PTC_WC_PLUGIN_URL', plugin_dir_url( __FILE__ ) );

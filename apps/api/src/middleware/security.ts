@@ -100,8 +100,48 @@ export function createRateLimiter(options: { windowMs: number; maxRequests: numb
   };
 }
 
+export function getIdleSessionPolicy(db: Database.Database): {
+  timeoutSeconds: number;
+  warningSeconds: number;
+} {
+  let timeoutSeconds = 900;
+  let warningSeconds = 60;
+  try {
+    const rows = db
+      .prepare("SELECT key, value FROM system_settings WHERE key IN ('idle_session_timeout_seconds', 'idle_warning_seconds')")
+      .all() as Array<{ key: string; value: string }>;
+    for (const r of rows) {
+      if (r.key === 'idle_session_timeout_seconds') {
+        const parsed = Number(r.value);
+        if (Number.isFinite(parsed) && parsed >= 10 && parsed <= 86400) {
+          timeoutSeconds = Math.floor(parsed);
+        }
+      } else if (r.key === 'idle_warning_seconds') {
+        const parsed = Number(r.value);
+        if (Number.isFinite(parsed) && parsed >= 5 && parsed <= 600) {
+          warningSeconds = Math.floor(parsed);
+        }
+      }
+    }
+  } catch {
+    // fallback to defaults
+  }
+  if (warningSeconds >= timeoutSeconds) {
+    warningSeconds = Math.max(5, Math.floor(timeoutSeconds / 3));
+  }
+  return { timeoutSeconds, warningSeconds };
+}
+
+function parseSqliteUtcTimestampMs(ts: string | null | undefined): number {
+  if (!ts) return NaN;
+  if (ts.includes('T')) {
+    return new Date(ts).getTime();
+  }
+  return new Date(`${ts.replace(' ', 'T')}Z`).getTime();
+}
+
 export function attachAuthMiddleware(db: Database.Database) {
-  return (req: Request, _res: Response, next: NextFunction) => {
+  return (req: Request, res: Response, next: NextFunction) => {
     try {
       // 1. Check Bearer API key (for WooCommerce plugin & external merchant SDKs)
       const authHeader = req.headers.authorization;
@@ -149,6 +189,7 @@ export function attachAuthMiddleware(db: Database.Database) {
         const sessionRow = db
           .prepare(
             `SELECT s.id as session_id, s.csrf_token, s.expires_at,
+                    COALESCE(s.last_activity_at, s.created_at) as last_activity_at,
                     u.id as user_id, u.email, u.full_name, u.role, u.status,
                     m.id as merchant_id
              FROM sessions s
@@ -161,6 +202,7 @@ export function attachAuthMiddleware(db: Database.Database) {
               session_id: string;
               csrf_token: string;
               expires_at: string;
+              last_activity_at: string;
               user_id: string;
               email: string;
               full_name: string;
@@ -175,6 +217,32 @@ export function attachAuthMiddleware(db: Database.Database) {
           sessionRow.status === 'ACTIVE' &&
           new Date(sessionRow.expires_at).getTime() > Date.now()
         ) {
+          const { timeoutSeconds } = getIdleSessionPolicy(db);
+          const lastActivityMs = parseSqliteUtcTimestampMs(sessionRow.last_activity_at);
+          const isIdleExpired =
+            Number.isFinite(lastActivityMs) && Date.now() - lastActivityMs > timeoutSeconds * 1000;
+
+          if (isIdleExpired) {
+            db.prepare('DELETE FROM sessions WHERE id = ?').run(sessionRow.session_id);
+            writeAuditLog(db, {
+              actorUserId: sessionRow.user_id,
+              actorRole: sessionRow.role,
+              action: 'SESSION_IDLE_EXPIRED',
+              entityType: 'session',
+              entityId: sessionRow.session_id,
+              natureOfChange: `Session automatically revoked after ${timeoutSeconds}s of inactivity`,
+              ipAddress: req.ip,
+            });
+            res.clearCookie('ptc_session', { path: '/' });
+            return next();
+          }
+
+          if (req.headers['x-session-passive'] !== '1' && req.path !== '/api/v1/auth/logout') {
+            db.prepare("UPDATE sessions SET last_activity_at = datetime('now') WHERE id = ?").run(
+              sessionRow.session_id
+            );
+          }
+
           req.auth = {
             userId: sessionRow.user_id,
             role: sessionRow.role,

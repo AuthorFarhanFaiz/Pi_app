@@ -25,6 +25,7 @@ import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { startAuthentication } from '@simplewebauthn/browser';
 import { ApiError, apiRequest, type AuthUser, type PageRoute } from '../lib/api';
+import { PrivacyMask, PrivacyModeToggle } from '../lib/privacy';
 import { QrScannerModal } from '../components/QrScannerModal';
 import {
   extractIsoDate,
@@ -687,19 +688,19 @@ export function CheckoutPage({
           <div className="border-t border-white/10 pt-4 space-y-2 text-sm">
             <div className="flex justify-between text-[#A3ACBE]">
               <span>Subtotal</span>
-              <span className="font-mono tabular-nums">{order.subtotalPi} Pi</span>
+              <span className="font-mono tabular-nums"><PrivacyMask>{order.subtotalPi} Pi</PrivacyMask></span>
             </div>
             <div className="flex justify-between text-[#A3ACBE]">
               <span>Merchant Discount</span>
-              <span className="font-mono tabular-nums">-{order.discountPi} Pi</span>
+              <span className="font-mono tabular-nums">-<PrivacyMask>{order.discountPi} Pi</PrivacyMask></span>
             </div>
             <div className="flex justify-between text-[#A3ACBE]">
               <span>Platform Service Fee Disclosure ({(order.effectiveRateBps / 100).toFixed(2)}%)</span>
-              <span className="font-mono tabular-nums">{order.serviceFeePi} Pi</span>
+              <span className="font-mono tabular-nums"><PrivacyMask>{order.serviceFeePi} Pi</PrivacyMask></span>
             </div>
             <div className="flex justify-between border-t border-white/10 pt-3 text-base font-semibold text-[#F1F3F7]">
               <span>Total Pi Payable</span>
-              <span className="font-mono text-[#D4AF37] tabular-nums">{order.totalPi} Pi</span>
+              <span className="font-mono text-[#D4AF37] tabular-nums"><PrivacyMask>{order.totalPi} Pi</PrivacyMask></span>
             </div>
           </div>
 
@@ -820,23 +821,23 @@ export function ConfirmationPage({
           </div>
           <div className="flex justify-between py-2.5">
             <span className="text-[#9AA3B5]">Pi Payment ID</span>
-            <span className="font-mono text-[#F1F3F7]">{receipt.piPaymentId}</span>
+            <span className="font-mono text-[#F1F3F7]"><PrivacyMask>{receipt.piPaymentId}</PrivacyMask></span>
           </div>
           <div className="flex justify-between py-2.5">
             <span className="text-[#9AA3B5]">Blockchain TXID</span>
-            <span className="font-mono text-[#F1F3F7] truncate max-w-[260px]">{receipt.txid}</span>
+            <span className="font-mono text-[#F1F3F7] truncate max-w-[260px]"><PrivacyMask>{receipt.txid}</PrivacyMask></span>
           </div>
           <div className="flex justify-between py-2.5">
             <span className="text-[#9AA3B5]">Total Paid</span>
-            <span className="font-mono font-semibold text-[#D4AF37] tabular-nums">{receipt.grossPi} Pi</span>
+            <span className="font-mono font-semibold text-[#D4AF37] tabular-nums"><PrivacyMask>{receipt.grossPi} Pi</PrivacyMask></span>
           </div>
           <div className="flex justify-between py-2.5">
             <span className="text-[#9AA3B5]">Platform Service Fee</span>
-            <span className="font-mono text-[#F1F3F7] tabular-nums">{receipt.feePi} Pi</span>
+            <span className="font-mono text-[#F1F3F7] tabular-nums"><PrivacyMask>{receipt.feePi} Pi</PrivacyMask></span>
           </div>
           <div className="flex justify-between py-2.5">
             <span className="text-[#9AA3B5]">Seller Net Allocation</span>
-            <span className="font-mono text-[#F1F3F7] tabular-nums">{receipt.netSellerPi} Pi</span>
+            <span className="font-mono text-[#F1F3F7] tabular-nums"><PrivacyMask>{receipt.netSellerPi} Pi</PrivacyMask></span>
           </div>
         </div>
 
@@ -1498,10 +1499,10 @@ export function TransactionHistoryPage({
       <tr key={String(p.id)} className="hover:bg-white/[0.02]">
         <td className="px-4 py-3">
           <div className="font-mono text-[#F1F3F7] max-w-[180px] truncate" title={txDisplay}>
-            {txDisplay}
+            <PrivacyMask>{txDisplay}</PrivacyMask>
           </div>
           <div className="font-mono text-[11px] text-[#7E8799] whitespace-nowrap">
-            {String(p.order_reference)}
+            <PrivacyMask>{String(p.order_reference)}</PrivacyMask>
           </div>
         </td>
         <td className="px-4 py-3">
@@ -1509,7 +1510,7 @@ export function TransactionHistoryPage({
           {recipientAddr && (
             <div className="mt-0.5 flex items-center gap-2">
               <span className="font-mono text-[11px] text-[#7E8799] max-w-[175px] truncate" title={recipientAddr}>
-                {recipientAddr}
+                <PrivacyMask>{recipientAddr}</PrivacyMask>
               </span>
               <button
                 type="button"
@@ -1530,7 +1531,9 @@ export function TransactionHistoryPage({
           )}
         </td>
         <td className="px-4 py-3 font-mono text-[#9AA3B5] whitespace-nowrap">{String(p.network_environment)}</td>
-        <td className="px-4 py-3 text-right font-mono text-[#D4AF37] tabular-nums whitespace-nowrap">{String(p.amountPi)} Pi</td>
+        <td className="px-4 py-3 text-right font-mono text-[#D4AF37] tabular-nums whitespace-nowrap">
+          <PrivacyMask>{String(p.amountPi)} Pi</PrivacyMask>
+        </td>
         <td className="px-4 py-3 whitespace-nowrap">
           <span
             className={`inline-flex items-center rounded border px-2 py-0.5 font-mono text-[11px] font-medium tracking-wide whitespace-nowrap ${getTransactionStatusBadgeClass(String(p.status || ''))}`}
@@ -1612,6 +1615,7 @@ export function TransactionHistoryPage({
           <p className="text-sm text-[#A3ACBE]">Verified server-recorded Pi payments for {user.email}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <PrivacyModeToggle />
           <button
             type="button"
             onClick={() => openExportModal('CSV')}
@@ -1788,11 +1792,11 @@ export function TransactionHistoryPage({
                 <div className="space-y-0.5">
                   <div className="font-medium text-[#F1F3F7]">{inv.itemTitle}</div>
                   <div className="font-mono text-[11px] text-[#9AA3B5]">
-                    {inv.orderReference} · {inv.merchant.business_name} · {inv.sourcePlatform || 'INVOICE'}
+                    <PrivacyMask>{inv.orderReference}</PrivacyMask> · {inv.merchant.business_name} · {inv.sourcePlatform || 'INVOICE'}
                   </div>
                 </div>
                 <div className="flex items-center gap-3">
-                  <span className="font-mono font-semibold text-[#D4AF37] tabular-nums">{inv.totalPi} Pi</span>
+                  <span className="font-mono font-semibold text-[#D4AF37] tabular-nums"><PrivacyMask>{inv.totalPi} Pi</PrivacyMask></span>
                   {onStartCheckout && (
                     <button
                       type="button"
@@ -1859,7 +1863,7 @@ export function TransactionHistoryPage({
                     {group.items.length} transaction{group.items.length === 1 ? '' : 's'}
                   </span>
                   <span className="font-semibold text-[#D4AF37]">
-                    Subtotal: {group.totalPi.toFixed(2)} Pi
+                    Subtotal: <PrivacyMask>{group.totalPi.toFixed(2)} Pi</PrivacyMask>
                   </span>
                 </div>
               </div>

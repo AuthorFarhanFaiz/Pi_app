@@ -79,6 +79,16 @@ export function createApiApp(options?: AppBuildOptions): { app: Express; db: Dat
     })
   );
 
+  if (process.env.NODE_ENV === 'production') {
+    const missingProdSecrets = ['COOKIE_SECRET', 'WEBHOOK_SIGNING_SECRET'].filter((k) => !process.env[k]);
+    if (missingProdSecrets.length > 0) {
+      logStructured('warn', 'production_secret_defaults_active', {
+        missingEnvVars: missingProdSecrets,
+        message: 'Set explicit strong random secrets in production environment.',
+      });
+    }
+  }
+
   app.use(cookieParser(process.env.COOKIE_SECRET || 'ptc-dev-cookie-secret'));
   app.use(express.json({ limit: '512kb' }));
   app.use(attachAuthMiddleware(db));
@@ -89,6 +99,7 @@ export function createApiApp(options?: AppBuildOptions): { app: Express; db: Dat
   app.use('/api/v1/payments/create', paymentMutationLimiter);
   app.use('/api/v1/payments/approve', paymentMutationLimiter);
   app.use('/api/v1/payments/complete', paymentMutationLimiter);
+  app.use('/api/v1/payments/:piPaymentId/reconcile', paymentMutationLimiter);
   app.use('/api/v1/payments/disputes', paymentMutationLimiter);
   app.use('/api/v1/payments/refunds', paymentMutationLimiter);
 
@@ -101,7 +112,7 @@ export function createApiApp(options?: AppBuildOptions): { app: Express; db: Dat
     res.json({
       status: dbCheck.ok === 1 ? 'healthy' : 'degraded',
       service: 'pi-trade-connect-api',
-      version: '1.0.0',
+      version: '1.0.1',
       piNetworkMode: modeRow?.value || piClient.getMode(),
       sandboxHarnessActive: piClient.isSandboxHarnessActive(),
       highValuePaymentsEnabled: hvRow?.value === 'true',
@@ -114,7 +125,7 @@ export function createApiApp(options?: AppBuildOptions): { app: Express; db: Dat
     res.json({ plans: Object.values(SUBSCRIPTION_PLANS) });
   });
 
-  app.use('/api/v1/auth', createAuthRouter(db));
+  app.use('/api/v1/auth', createAuthRouter(db, piClient));
   app.use('/api/v1/merchants', createMerchantsRouter(db));
   app.use('/api/v1/commerce', createCommerceRouter(db));
   app.use('/api/v1/payments', createPaymentsRouter(db, piClient));

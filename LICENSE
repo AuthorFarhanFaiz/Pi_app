@@ -15,3 +15,12 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+
+Component Licensing Notice:
+- Core Platform, API (`apps/`), Domain Packages (`packages/`), Frontend (`src/`),
+  Database Migrations (`database/`), and Standalone SDKs (`integrations/sdk/`):
+  Licensed under the Apache License, Version 2.0 (above).
+- WordPress / WooCommerce Payment Gateway Plugin (`integrations/woocommerce/`):
+  Licensed under the GNU General Public License v3.0 or later (`GPL-3.0-or-later`),
+  consistent with WordPress ecosystem licensing requirements.
+

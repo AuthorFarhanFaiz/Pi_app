@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import {
+  encryptSecret,
   generateApiKeyPair,
   generateOpaqueToken,
   isSafeWebhookUrl,
@@ -380,7 +381,7 @@ export function createMerchantsRouter(db: Database.Database): Router {
     const storeId = `str_${crypto.randomUUID().replace(/-/g, '')}`;
     db.prepare(
       `INSERT INTO merchant_stores (id, merchant_id, store_name, platform, store_url, environment, integration_status, plugin_version)
-       VALUES (?, ?, ?, ?, ?, ?, 'CONNECTED', '1.0.0')`
+       VALUES (?, ?, ?, ?, ?, ?, 'CONNECTED', '1.0.1')`
     ).run(storeId, merchantId, parsed.data.storeName, parsed.data.platform, parsed.data.storeUrl, parsed.data.environment);
 
     writeAuditLog(db, {
@@ -487,11 +488,12 @@ export function createMerchantsRouter(db: Database.Database): Router {
     }
 
     const secret = `whsec_${generateOpaqueToken(20)}`;
+    const encryptedSecret = encryptSecret(secret);
     const id = `wh_${crypto.randomUUID().replace(/-/g, '')}`;
     db.prepare(
-      `INSERT INTO webhook_endpoints (id, merchant_id, url, signing_secret_hash, signing_secret_preview, events_json)
-       VALUES (?, ?, ?, ?, ?, ?)`
-    ).run(id, merchantId, parsed.data.url, sha256Hex(secret), secret.slice(0, 14), JSON.stringify(parsed.data.events));
+      `INSERT INTO webhook_endpoints (id, merchant_id, url, signing_secret_hash, signing_secret_enc, signing_secret_preview, events_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run(id, merchantId, parsed.data.url, sha256Hex(secret), encryptedSecret, secret.slice(0, 14), JSON.stringify(parsed.data.events));
 
     writeAuditLog(db, {
       actorUserId: req.auth!.userId,

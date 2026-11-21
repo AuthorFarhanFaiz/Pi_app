@@ -1,5 +1,5 @@
 /**
- * PI TRADE CONNECT — Official TypeScript / JavaScript Merchant SDK (v1.0.0)
+ * PI TRADE CONNECT — Official TypeScript / JavaScript Merchant SDK (v1.0.1)
  * Supports custom storefronts, Node.js backends, and browser Pi SDK orchestration.
  */
 

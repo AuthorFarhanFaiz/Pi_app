@@ -26,6 +26,8 @@ import {
   startRegistration,
 } from '@simplewebauthn/browser';
 import { ApiError, apiRequest, setCsrfToken, type AuthUser, type PageRoute } from '../lib/api';
+import { PrivacyMask, PrivacyModeToggle } from '../lib/privacy';
+import { IdleTimeoutPreferenceControl, type IdlePolicy } from '../components/IdleSessionManager';
 
 interface ActiveSessionItem {
   id: string;
@@ -118,10 +120,16 @@ export function AuthRegisterPage({
   user,
   onAuthChange,
   onNavigate,
+  idlePolicy = { timeoutSeconds: 900, warningSeconds: 60 },
+  sessionNotice = '',
+  onClearSessionNotice,
 }: {
   user: AuthUser | null;
   onAuthChange: (u: AuthUser | null) => void;
   onNavigate: (p: PageRoute) => void;
+  idlePolicy?: IdlePolicy;
+  sessionNotice?: string;
+  onClearSessionNotice?: () => void;
 }) {
   const [tab, setTab] = useState<'login' | 'register'>('register');
   const [email, setEmail] = useState('');
@@ -628,6 +636,8 @@ export function AuthRegisterPage({
             </div>
           )}
         </div>
+
+        <IdleTimeoutPreferenceControl serverPolicy={idlePolicy} onLockNow={handleLogout} />
       </div>
     );
   }
@@ -656,6 +666,23 @@ export function AuthRegisterPage({
         </div>
       </div>
 
+      {sessionNotice && (
+        <div className="flex items-start justify-between gap-3 rounded-md border border-amber-500/35 bg-amber-500/10 p-3.5 text-xs text-amber-200">
+          <div className="flex items-start gap-2">
+            <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5 text-amber-300" />
+            <span>{sessionNotice}</span>
+          </div>
+          {onClearSessionNotice && (
+            <button
+              type="button"
+              onClick={onClearSessionNotice}
+              className="text-[11px] text-amber-300 underline shrink-0 cursor-pointer"
+            >
+              Dismiss
+            </button>
+          )}
+        </div>
+      )}
       {error && <div className="rounded-md border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-200">{error}</div>}
       {message && <div className="rounded-md border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-200">{message}</div>}
 
@@ -749,10 +776,12 @@ export function MerchantDashboardPage({
   user,
   onAuthChange,
   onNavigate,
+  idlePolicy = { timeoutSeconds: 900, warningSeconds: 60 },
 }: {
   user: AuthUser | null;
   onAuthChange?: (u: AuthUser | null) => void;
   onNavigate: (p: PageRoute) => void;
+  idlePolicy?: IdlePolicy;
 }) {
   const [section, setSection] = useState<
     'overview' | 'stores' | 'catalog' | 'orders' | 'recurring' | 'quick-send' | 'developers' | 'kyb' | 'audit'
@@ -1526,8 +1555,11 @@ export function MerchantDashboardPage({
     <div className="mx-auto max-w-7xl px-6 py-10">
       <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
         <aside className="lg:col-span-3 space-y-2">
-          <div className="rounded-lg border border-white/10 bg-[#121620] p-4 space-y-1">
-            <div className="text-xs text-[#9AA3B5]">Merchant Workspace</div>
+          <div className="rounded-lg border border-white/10 bg-[#121620] p-4 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs text-[#9AA3B5]">Merchant Workspace</div>
+              <PrivacyModeToggle compact />
+            </div>
             <div className="font-display text-base font-semibold text-[#F1F3F7]">
               {String(merchant.business_name || user.businessName || user.fullName)}
             </div>
@@ -1575,15 +1607,21 @@ export function MerchantDashboardPage({
                 </div>
                 <div className="rounded-lg border border-white/10 bg-[#121620] p-4">
                   <div className="text-xs text-[#9AA3B5]">Gross Volume</div>
-                  <div className="mt-1 font-mono text-2xl font-semibold text-[#D4AF37] tabular-nums">{metrics.grossPi ?? '0'} Pi</div>
+                  <div className="mt-1 font-mono text-2xl font-semibold text-[#D4AF37] tabular-nums">
+                    <PrivacyMask>{metrics.grossPi ?? '0'} Pi</PrivacyMask>
+                  </div>
                 </div>
                 <div className="rounded-lg border border-white/10 bg-[#121620] p-4">
                   <div className="text-xs text-[#9AA3B5]">Service Fees</div>
-                  <div className="mt-1 font-mono text-2xl font-semibold text-[#F1F3F7] tabular-nums">{metrics.feesPi ?? '0'} Pi</div>
+                  <div className="mt-1 font-mono text-2xl font-semibold text-[#F1F3F7] tabular-nums">
+                    <PrivacyMask>{metrics.feesPi ?? '0'} Pi</PrivacyMask>
+                  </div>
                 </div>
                 <div className="rounded-lg border border-white/10 bg-[#121620] p-4">
                   <div className="text-xs text-[#9AA3B5]">Net Seller Allocation</div>
-                  <div className="mt-1 font-mono text-2xl font-semibold text-[#F1F3F7] tabular-nums">{metrics.netSellerPi ?? '0'} Pi</div>
+                  <div className="mt-1 font-mono text-2xl font-semibold text-[#F1F3F7] tabular-nums">
+                    <PrivacyMask>{metrics.netSellerPi ?? '0'} Pi</PrivacyMask>
+                  </div>
                 </div>
               </div>
 
@@ -1678,7 +1716,7 @@ export function MerchantDashboardPage({
                         <Star className="h-3 w-3 text-[#D4AF37] fill-current shrink-0" />
                         <span className="font-medium">{String(fw.label || fw.business_name || 'Saved Wallet')}</span>
                         <span className="font-mono text-[11px] text-[#9AA3B5] max-w-[140px] truncate">
-                          {String(fw.wallet_address)}
+                          <PrivacyMask>{String(fw.wallet_address)}</PrivacyMask>
                         </span>
                       </button>
                     ))}
@@ -1839,7 +1877,9 @@ export function MerchantDashboardPage({
                       <div key={String(fw.id)} className="flex flex-wrap items-center justify-between gap-3 py-2.5">
                         <div className="space-y-0.5 min-w-0">
                           <div className="font-medium text-[#F1F3F7]">{String(fw.label || fw.business_name || 'Saved Wallet')}</div>
-                          <div className="font-mono text-[11px] text-[#9AA3B5] truncate">{String(fw.wallet_address)}</div>
+                          <div className="font-mono text-[11px] text-[#9AA3B5] truncate">
+                            <PrivacyMask>{String(fw.wallet_address)}</PrivacyMask>
+                          </div>
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
                           <button
@@ -1887,12 +1927,18 @@ export function MerchantDashboardPage({
                       <tbody className="divide-y divide-white/5 font-mono">
                         {quickSends.map((q) => (
                           <tr key={String(q.id)}>
-                            <td className="py-2.5 pr-4 text-[#F1F3F7] whitespace-nowrap">{String(q.order_reference || q.id)}</td>
+                            <td className="py-2.5 pr-4 text-[#F1F3F7] whitespace-nowrap">
+                              <PrivacyMask>{String(q.order_reference || q.id)}</PrivacyMask>
+                            </td>
                             <td className="py-2.5 pr-4 font-sans text-[#D1D7E3]">
                               <div>{String(q.recipient_label || 'Recipient')}</div>
-                              <div className="font-mono text-[11px] text-[#7E8799] max-w-[200px] truncate">{String(q.recipient_address)}</div>
+                              <div className="font-mono text-[11px] text-[#7E8799] max-w-[200px] truncate">
+                                <PrivacyMask>{String(q.recipient_address)}</PrivacyMask>
+                              </div>
                             </td>
-                            <td className="py-2.5 pr-4 text-right text-[#D4AF37] tabular-nums whitespace-nowrap">{String(q.amountPi)} Pi</td>
+                            <td className="py-2.5 pr-4 text-right text-[#D4AF37] tabular-nums whitespace-nowrap">
+                              <PrivacyMask>{String(q.amountPi)} Pi</PrivacyMask>
+                            </td>
                             <td className="py-2.5 pr-4 text-[#9AA3B5] whitespace-nowrap">{String(q.mode)}</td>
                             <td className="py-2.5 pr-4 text-[#D1D7E3] whitespace-nowrap">{String(q.order_status || q.status)}</td>
                             <td className="py-2.5 text-[#7E8799] tabular-nums whitespace-nowrap">{String(q.created_at).slice(0, 16)}</td>
@@ -2131,10 +2177,14 @@ export function MerchantDashboardPage({
                       <tbody className="divide-y divide-white/5 font-mono">
                         {recurringInvoices.map((inv) => (
                           <tr key={String(inv.id)}>
-                            <td className="py-2.5 pr-4 text-[#F1F3F7] whitespace-nowrap">{String(inv.order_reference)}</td>
+                            <td className="py-2.5 pr-4 text-[#F1F3F7] whitespace-nowrap">
+                              <PrivacyMask>{String(inv.order_reference)}</PrivacyMask>
+                            </td>
                             <td className="py-2.5 pr-4 font-sans text-[#A3ACBE]">{String(inv.buyer_email)}</td>
                             <td className="py-2.5 pr-4 font-sans text-[#D1D7E3]">{String(inv.item_title || '-')}</td>
-                            <td className="py-2.5 pr-4 text-right text-[#D4AF37] tabular-nums whitespace-nowrap">{String(inv.totalPi)} Pi</td>
+                            <td className="py-2.5 pr-4 text-right text-[#D4AF37] tabular-nums whitespace-nowrap">
+                              <PrivacyMask>{String(inv.totalPi)} Pi</PrivacyMask>
+                            </td>
                             <td className="py-2.5 pr-4 text-[#D1D7E3] whitespace-nowrap">{String(inv.status)}</td>
                             <td className="py-2.5 text-[#9AA3B5] whitespace-nowrap">{String(inv.payment_status || 'AWAITING_CHECKOUT')}</td>
                           </tr>
@@ -2223,7 +2273,7 @@ export function MerchantDashboardPage({
                       <tbody className="divide-y divide-white/5 font-mono">
                         {recentOrders.map((o) => (
                           <tr key={String(o.id)}>
-                            <td className="py-2.5 text-[#F1F3F7]">{String(o.order_reference)}</td>
+                            <td className="py-2.5 text-[#F1F3F7]"><PrivacyMask>{String(o.order_reference)}</PrivacyMask></td>
                             <td className="py-2.5 font-sans text-[#A3ACBE]">{String(o.buyer_email)}</td>
                             <td className="py-2.5 text-[#D4AF37]">{String(o.status)}</td>
                             <td className="py-2.5 text-[#9AA3B5]">{String(o.payment_status || 'UNPAID')}</td>
@@ -2256,7 +2306,7 @@ export function MerchantDashboardPage({
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="space-y-0.5">
                               <div className="font-mono font-semibold text-[#F1F3F7]">
-                                {String(d.order_reference)} · {String(d.amountPi)} Pi · {String(d.reason_category)}
+                                <PrivacyMask>{String(d.order_reference)}</PrivacyMask> · <PrivacyMask>{String(d.amountPi)} Pi</PrivacyMask> · {String(d.reason_category)}
                               </div>
                               <div className="text-[#9AA3B5]">Buyer: {String(d.buyer_email)}</div>
                             </div>
@@ -2704,6 +2754,8 @@ export function MerchantDashboardPage({
                   </div>
                 </div>
               </div>
+
+              <IdleTimeoutPreferenceControl serverPolicy={idlePolicy} />
             </div>
           )}
 
@@ -2945,12 +2997,15 @@ export function AdminDashboardPage({
 
   return (
     <div className="mx-auto max-w-7xl space-y-8 px-6 py-12">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <div className="text-xs font-medium text-[#D4AF37]">RBAC Protected · Immutable Audit Trail</div>
           <h1 className="font-display text-3xl font-bold text-[#F1F3F7]">Admin Control Panel</h1>
         </div>
-        <Users className="h-6 w-6 text-[#9AA3B5]" />
+        <div className="flex items-center gap-3">
+          <PrivacyModeToggle />
+          <Users className="h-6 w-6 text-[#9AA3B5]" />
+        </div>
       </div>
 
       {err && <div className="rounded-md border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-200">{err}</div>}
@@ -2965,15 +3020,21 @@ export function AdminDashboardPage({
         </div>
         <div className="rounded-lg border border-white/10 bg-[#121620] p-4">
           <div className="text-xs text-[#9AA3B5]">Completed Volume</div>
-          <div className="mt-1 font-mono text-xl font-semibold text-[#D4AF37] tabular-nums">{overview.transactionVolumePi ?? '0'} Pi</div>
+          <div className="mt-1 font-mono text-xl font-semibold text-[#D4AF37] tabular-nums">
+            <PrivacyMask>{overview.transactionVolumePi ?? '0'} Pi</PrivacyMask>
+          </div>
         </div>
         <div className="rounded-lg border border-white/10 bg-[#121620] p-4">
           <div className="text-xs text-[#9AA3B5]">Commission Revenue</div>
-          <div className="mt-1 font-mono text-xl font-semibold text-[#F1F3F7] tabular-nums">{overview.commissionRevenuePi ?? '0'} Pi</div>
+          <div className="mt-1 font-mono text-xl font-semibold text-[#F1F3F7] tabular-nums">
+            <PrivacyMask>{overview.commissionRevenuePi ?? '0'} Pi</PrivacyMask>
+          </div>
         </div>
         <div className="rounded-lg border border-white/10 bg-[#121620] p-4">
           <div className="text-xs text-[#9AA3B5]">Active MRR</div>
-          <div className="mt-1 font-mono text-xl font-semibold text-[#F1F3F7] tabular-nums">${overview.subscriptionMrrUsd ?? '0.00'}</div>
+          <div className="mt-1 font-mono text-xl font-semibold text-[#F1F3F7] tabular-nums">
+            <PrivacyMask>${overview.subscriptionMrrUsd ?? '0.00'}</PrivacyMask>
+          </div>
         </div>
       </div>
 
@@ -3032,7 +3093,7 @@ export function AdminDashboardPage({
               <div key={String(d.id)} className="py-4 space-y-2.5 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="font-mono text-[#F1F3F7]">
-                    {String(d.order_reference)} · {String(d.business_name)} · {String(d.reason_category)}
+                    <PrivacyMask>{String(d.order_reference)}</PrivacyMask> · {String(d.business_name)} · {String(d.reason_category)}
                   </div>
                   <span className="rounded border border-[#D4AF37]/35 bg-[#D4AF37]/10 px-2 py-0.5 font-mono text-[11px] text-[#D4AF37]">
                     {String(d.status)}

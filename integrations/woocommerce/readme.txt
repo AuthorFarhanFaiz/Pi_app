@@ -4,9 +4,9 @@ Tags: pi network, woocommerce, payment gateway, ecommerce, hpos
 Requires at least: 6.2
 Tested up to: 6.7
 Requires PHP: 8.1
-Stable tag: 1.0.0
-License: Apache-2.0
-License URI: https://www.apache.org/licenses/LICENSE-2.0
+Stable tag: 1.0.1
+License: GPLv3 or later
+License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
 Connect your WooCommerce store to authorized Pi Network payments with server-verified approval, blockchain completion, HPOS support, and signed webhooks.
 

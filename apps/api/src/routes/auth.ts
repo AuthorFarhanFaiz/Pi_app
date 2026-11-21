@@ -16,6 +16,7 @@ import { UserRole } from '../../../../packages/shared/src/types.ts';
 import QRCode from 'qrcode';
 import {
   createRateLimiter,
+  getIdleSessionPolicy,
   requireAuth,
   writeAuditLog,
 } from '../middleware/security.ts';
@@ -40,10 +41,12 @@ const loginSchema = z.object({
   mfaCode: z.string().optional(),
 });
 
-export function createAuthRouter(db: Database.Database): Router {
+export function createAuthRouter(
+  db: Database.Database,
+  piClient: PiNetworkClient = new PiNetworkClient()
+): Router {
   const router = Router();
   const authLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, maxRequests: 40, keyPrefix: 'auth' });
-  const piClient = new PiNetworkClient();
 
   router.use('/webauthn', createWebAuthnRouter(db));
 
@@ -144,8 +147,8 @@ export function createAuthRouter(db: Database.Database): Router {
     const csrfToken = generateOpaqueToken(24);
     const sessionId = `ses_${crypto.randomUUID().replace(/-/g, '')}`;
     db.prepare(
-      `INSERT INTO sessions (id, user_id, token_hash, csrf_token, ip_address, user_agent, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, datetime('now', '+7 days'))`
+      `INSERT INTO sessions (id, user_id, token_hash, csrf_token, ip_address, user_agent, last_activity_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now', '+7 days'))`
     ).run(
       sessionId,
       userId,
@@ -155,10 +158,11 @@ export function createAuthRouter(db: Database.Database): Router {
       req.headers['user-agent'] || null
     );
 
+    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
     res.cookie('ptc_session', sessionToken, {
       httpOnly: true,
       sameSite: 'lax',
-      secure: process.env.NODE_ENV === 'production',
+      secure: process.env.NODE_ENV === 'production' && isHttps,
       path: '/',
       maxAge: 7 * 24 * 60 * 60 * 1000,
     });
@@ -175,6 +179,7 @@ export function createAuthRouter(db: Database.Database): Router {
         merchantId,
       },
       csrfToken,
+      idlePolicy: getIdleSessionPolicy(db),
       // Returned in non-SMTP local/Testnet mode so verification flow can be completed cleanly
       verificationTokenPreview:
         process.env.NODE_ENV !== 'production' ? verificationToken : undefined,
@@ -297,8 +302,8 @@ export function createAuthRouter(db: Database.Database): Router {
     const csrfToken = generateOpaqueToken(24);
     const sessionId = `ses_${crypto.randomUUID().replace(/-/g, '')}`;
     db.prepare(
-      `INSERT INTO sessions (id, user_id, token_hash, csrf_token, ip_address, user_agent, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, datetime('now', '+7 days'))`
+      `INSERT INTO sessions (id, user_id, token_hash, csrf_token, ip_address, user_agent, last_activity_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now', '+7 days'))`
     ).run(
       sessionId,
       user.id,
@@ -318,10 +323,11 @@ export function createAuthRouter(db: Database.Database): Router {
       ipAddress: req.ip,
     });
 
+    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
     res.cookie('ptc_session', sessionToken, {
       httpOnly: true,
       sameSite: 'lax',
-      secure: process.env.NODE_ENV === 'production',
+      secure: process.env.NODE_ENV === 'production' && isHttps,
       path: '/',
       maxAge: 7 * 24 * 60 * 60 * 1000,
     });
@@ -338,20 +344,52 @@ export function createAuthRouter(db: Database.Database): Router {
         merchantId: user.merchant_id || undefined,
       },
       csrfToken,
+      idlePolicy: getIdleSessionPolicy(db),
     });
   });
 
   router.post('/logout', requireAuth, (req, res) => {
+    const parsedReason = z
+      .object({ reason: z.enum(['MANUAL', 'IDLE_TIMEOUT']).optional() })
+      .safeParse(req.body || {});
+    const reason = parsedReason.success && parsedReason.data.reason === 'IDLE_TIMEOUT' ? 'IDLE_TIMEOUT' : 'MANUAL';
+
     if (req.auth?.sessionId) {
       db.prepare('DELETE FROM sessions WHERE id = ?').run(req.auth.sessionId);
     }
+
+    writeAuditLog(db, {
+      actorUserId: req.auth!.userId,
+      actorRole: req.auth!.role,
+      action: reason === 'IDLE_TIMEOUT' ? 'SESSION_IDLE_LOGOUT' : 'SESSION_LOGOUT',
+      entityType: 'session',
+      entityId: req.auth?.sessionId || req.auth!.userId,
+      natureOfChange:
+        reason === 'IDLE_TIMEOUT'
+          ? 'Automatic logout executed after user idle-session countdown expired'
+          : 'User manually signed out of session',
+      ipAddress: req.ip,
+    });
+
     res.clearCookie('ptc_session', { path: '/' });
-    return res.json({ loggedOut: true });
+    return res.json({ loggedOut: true, reason });
+  });
+
+  router.post('/session/keepalive', requireAuth, (req, res) => {
+    if (req.auth?.sessionId) {
+      db.prepare("UPDATE sessions SET last_activity_at = datetime('now') WHERE id = ?").run(
+        req.auth.sessionId
+      );
+    }
+    return res.json({
+      active: true,
+      idlePolicy: getIdleSessionPolicy(db),
+    });
   });
 
   router.get('/me', (req, res) => {
     if (!req.auth) {
-      return res.json({ authenticated: false, user: null });
+      return res.json({ authenticated: false, user: null, idlePolicy: getIdleSessionPolicy(db) });
     }
     const row = db
       .prepare(
@@ -364,12 +402,13 @@ export function createAuthRouter(db: Database.Database): Router {
       .get(req.auth.userId) as Record<string, unknown> | undefined;
 
     if (!row) {
-      return res.json({ authenticated: false, user: null });
+      return res.json({ authenticated: false, user: null, idlePolicy: getIdleSessionPolicy(db) });
     }
 
     return res.json({
       authenticated: true,
       csrfToken: req.auth.csrfToken,
+      idlePolicy: getIdleSessionPolicy(db),
       user: {
         id: row.id,
         email: row.email,

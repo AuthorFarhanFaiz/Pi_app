@@ -1,5 +1,6 @@
 import { Menu, X } from 'lucide-react';
 import { useState } from 'react';
+import { PrivacyModeToggle } from '../lib/privacy';
 import type { AuthUser, PageRoute } from '../lib/api';
 
 interface NavbarProps {
@@ -69,6 +70,7 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
         </nav>
 
         <div className="flex items-center gap-3 shrink-0">
+          {user && <PrivacyModeToggle compact />}
           <button
             type="button"
             onClick={() => handleNav(primaryActionPage)}
@@ -100,6 +102,11 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
               {item.label}
             </button>
           ))}
+          {user && (
+            <div className="pt-1">
+              <PrivacyModeToggle />
+            </div>
+          )}
           <button
             type="button"
             onClick={() => handleNav(primaryActionPage)}

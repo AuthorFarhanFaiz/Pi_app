@@ -56,7 +56,7 @@ final class PiTradeConnectClient
             return false;
         }
         $expected = hash_hmac('sha256', $timestampHeader . '.' . $rawBody, $secret);
-        $actual   = str_replace('sha256=', '', trim($signatureHeader));
+        $actual   = preg_replace('/^sha256=/i', '', trim($signatureHeader)) ?? '';
         return hash_equals($expected, $actual);
     }
 

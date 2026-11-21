@@ -59,6 +59,38 @@ export class PiNetworkClient {
     return this.config.apiKey;
   }
 
+  private async fetchWithRetry(
+    url: string,
+    init: RequestInit,
+    timeoutMs: number,
+    maxAttempts = 3
+  ): Promise<Response> {
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const res = await fetch(url, {
+          ...init,
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        // Retry only on 429 or transient 5xx responses
+        if ((res.status === 429 || res.status >= 500) && attempt < maxAttempts) {
+          const backoffMs = Math.min(2000, 150 * Math.pow(2, attempt - 1)) + Math.floor(Math.random() * 75);
+          await new Promise((r) => setTimeout(r, backoffMs));
+          continue;
+        }
+        return res;
+      } catch (err) {
+        lastError = err;
+        if (attempt < maxAttempts) {
+          const backoffMs = Math.min(2000, 150 * Math.pow(2, attempt - 1)) + Math.floor(Math.random() * 75);
+          await new Promise((r) => setTimeout(r, backoffMs));
+          continue;
+        }
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error('Pi Network API request failed after retries');
+  }
+
   public async verifyUserAccessToken(accessToken: string): Promise<PiUserMeResponse> {
     if (!accessToken || accessToken.length < 10) {
       throw new Error('Invalid Pi access token');
@@ -73,14 +105,17 @@ export class PiNetworkClient {
       };
     }
 
-    const res = await fetch(`${this.config.apiBaseUrl}/me`, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        Accept: 'application/json',
+    const res = await this.fetchWithRetry(
+      `${this.config.apiBaseUrl}/me`,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          Accept: 'application/json',
+        },
       },
-      signal: AbortSignal.timeout(10_000),
-    });
+      10_000
+    );
 
     if (!res.ok) {
       const body = await res.text();
@@ -100,14 +135,17 @@ export class PiNetworkClient {
     }
 
     const apiKey = this.assertLiveCredentials();
-    const res = await fetch(`${this.config.apiBaseUrl}/payments/${encodeURIComponent(paymentId)}`, {
-      method: 'GET',
-      headers: {
-        Authorization: `Key ${apiKey}`,
-        Accept: 'application/json',
+    const res = await this.fetchWithRetry(
+      `${this.config.apiBaseUrl}/payments/${encodeURIComponent(paymentId)}`,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Key ${apiKey}`,
+          Accept: 'application/json',
+        },
       },
-      signal: AbortSignal.timeout(10_000),
-    });
+      10_000
+    );
 
     if (!res.ok) {
       const body = await res.text();
@@ -131,7 +169,7 @@ export class PiNetworkClient {
     }
 
     const apiKey = this.assertLiveCredentials();
-    const res = await fetch(
+    const res = await this.fetchWithRetry(
       `${this.config.apiBaseUrl}/payments/${encodeURIComponent(paymentId)}/approve`,
       {
         method: 'POST',
@@ -140,8 +178,8 @@ export class PiNetworkClient {
           'Content-Type': 'application/json',
           Accept: 'application/json',
         },
-        signal: AbortSignal.timeout(15_000),
-      }
+      },
+      15_000
     );
 
     if (!res.ok) {
@@ -170,7 +208,7 @@ export class PiNetworkClient {
     }
 
     const apiKey = this.assertLiveCredentials();
-    const res = await fetch(
+    const res = await this.fetchWithRetry(
       `${this.config.apiBaseUrl}/payments/${encodeURIComponent(paymentId)}/complete`,
       {
         method: 'POST',
@@ -180,8 +218,8 @@ export class PiNetworkClient {
           Accept: 'application/json',
         },
         body: JSON.stringify({ txid }),
-        signal: AbortSignal.timeout(15_000),
-      }
+      },
+      15_000
     );
 
     if (!res.ok) {
@@ -203,7 +241,7 @@ export class PiNetworkClient {
     }
 
     const apiKey = this.assertLiveCredentials();
-    const res = await fetch(
+    const res = await this.fetchWithRetry(
       `${this.config.apiBaseUrl}/payments/${encodeURIComponent(paymentId)}/cancel`,
       {
         method: 'POST',
@@ -212,8 +250,8 @@ export class PiNetworkClient {
           'Content-Type': 'application/json',
           Accept: 'application/json',
         },
-        signal: AbortSignal.timeout(10_000),
-      }
+      },
+      10_000
     );
 
     if (!res.ok) {

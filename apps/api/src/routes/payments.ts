@@ -38,6 +38,67 @@ export function createPaymentsRouter(
     };
   }
 
+  function hasApiKeyMerchantMismatch(req: Express.Request, targetMerchantId: string): boolean {
+    return (
+      Boolean(req.auth) &&
+      req.auth!.authType === 'API_KEY' &&
+      Boolean(req.auth!.merchantId) &&
+      req.auth!.merchantId !== targetMerchantId
+    );
+  }
+
+  function hasBuyerSessionOrderMismatch(req: Express.Request, order: Record<string, unknown>): boolean {
+    if (!req.auth || req.auth.authType !== 'SESSION' || req.auth.role !== 'BUYER') {
+      return false;
+    }
+    if (order.buyer_user_id && String(order.buyer_user_id) !== req.auth.userId) {
+      return true;
+    }
+    if (
+      !order.buyer_user_id &&
+      order.buyer_email &&
+      String(order.buyer_email).toLowerCase() !== req.auth.email.toLowerCase()
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function validateLivePiPaymentDto(
+    piDto: {
+      identifier?: string;
+      amount?: number;
+      network?: string;
+      transaction?: { txid?: string; verified?: boolean } | null;
+    },
+    expectedPaymentId: string,
+    expectedAmountStroops: number,
+    expectedTxid?: string
+  ) {
+    if (piClient.isSandboxHarnessActive()) return;
+    if (piDto.identifier && piDto.identifier !== expectedPaymentId) {
+      throw new Error(`Pi payment identifier mismatch: expected ${expectedPaymentId}, got ${piDto.identifier}`);
+    }
+    if (typeof piDto.amount === 'number' && piDto.amount > 0) {
+      const expectedPi = Number(stroopsToPi(expectedAmountStroops));
+      if (Math.abs(piDto.amount - expectedPi) > 0.0000001) {
+        throw new Error(`Pi amount mismatch: expected ${expectedPi}, got ${piDto.amount}`);
+      }
+    }
+    if (expectedTxid && piDto.transaction?.txid && piDto.transaction.txid !== expectedTxid) {
+      throw new Error(`Pi blockchain txid mismatch: expected ${expectedTxid}, got ${piDto.transaction.txid}`);
+    }
+    const mode = piClient.getMode();
+    if (piDto.network) {
+      if (mode === 'mainnet' && piDto.network !== 'Pi Network') {
+        throw new Error(`Pi network mismatch: Mainnet expected "Pi Network", got "${piDto.network}"`);
+      }
+      if ((mode === 'testnet_sandbox' || mode === 'testnet_live') && piDto.network !== 'Pi Testnet') {
+        throw new Error(`Pi network mismatch: Testnet expected "Pi Testnet", got "${piDto.network}"`);
+      }
+    }
+  }
+
   /**
    * Step 1: Create/register a Pi payment attempt bound to a server-verified order.
    * Never trusts browser-supplied amount.
@@ -76,6 +137,12 @@ export function createPaymentsRouter(
       .get(orderId, orderId) as Record<string, unknown> | undefined;
 
     if (!order) return res.status(404).json({ error: 'ORDER_NOT_FOUND' });
+    if (hasApiKeyMerchantMismatch(req, String(order.merchant_id))) {
+      return res.status(403).json({ error: 'MERCHANT_SCOPE_MISMATCH', message: 'API key is not authorized for another merchant order.' });
+    }
+    if (hasBuyerSessionOrderMismatch(req, order)) {
+      return res.status(403).json({ error: 'FORBIDDEN', message: 'Order belongs to another buyer account.' });
+    }
     if (order.status === 'PAID' || order.status === 'FULFILLED') {
       return res.status(409).json({ error: 'ORDER_ALREADY_PAID', message: 'Order has already been paid' });
     }
@@ -230,6 +297,9 @@ export function createPaymentsRouter(
       .get(parsed.data.piPaymentId) as Record<string, unknown> | undefined;
 
     if (!payment) return res.status(404).json({ error: 'PAYMENT_NOT_FOUND' });
+    if (hasApiKeyMerchantMismatch(req, String(payment.merchant_id))) {
+      return res.status(403).json({ error: 'MERCHANT_SCOPE_MISMATCH' });
+    }
 
     // Idempotent if already approved
     if (payment.status === PaymentStatus.APPROVED) {
@@ -244,14 +314,7 @@ export function createPaymentsRouter(
     try {
       assertValidPaymentTransition(payment.status as PaymentStatus, PaymentStatus.APPROVED);
       const piDto = await piClient.approvePayment(String(payment.pi_payment_id));
-
-      // Verify amount if Pi server returned a live amount > 0 (never allow substitution)
-      if (!piClient.isSandboxHarnessActive() && piDto.amount > 0) {
-        const expectedPi = Number(stroopsToPi(Number(payment.amount_stroops)));
-        if (Math.abs(piDto.amount - expectedPi) > 0.0000001) {
-          throw new Error(`Pi amount mismatch: expected ${expectedPi}, got ${piDto.amount}`);
-        }
-      }
+      validateLivePiPaymentDto(piDto, String(payment.pi_payment_id), Number(payment.amount_stroops));
 
       const tx = db.transaction(() => {
         db.prepare(
@@ -313,6 +376,9 @@ export function createPaymentsRouter(
       .get(piPaymentId) as Record<string, unknown> | undefined;
 
     if (!payment) return res.status(404).json({ error: 'PAYMENT_NOT_FOUND' });
+    if (hasApiKeyMerchantMismatch(req, String(payment.merchant_id))) {
+      return res.status(403).json({ error: 'MERCHANT_SCOPE_MISMATCH' });
+    }
 
     // Prevent txid substitution / reuse across different payments
     const existingTxid = db
@@ -340,6 +406,7 @@ export function createPaymentsRouter(
     try {
       assertValidPaymentTransition(payment.status as PaymentStatus, PaymentStatus.COMPLETED);
       const piDto = await piClient.completePayment(piPaymentId, txid);
+      validateLivePiPaymentDto(piDto, piPaymentId, Number(payment.amount_stroops), txid);
 
       if (!piDto.status.developer_completed || !piDto.status.transaction_verified) {
         throw new Error('Pi Platform did not verify completion and blockchain transaction');
@@ -352,10 +419,19 @@ export function createPaymentsRouter(
         .prepare('SELECT * FROM merchants WHERE id = ?')
         .get(String(payment.merchant_id)) as Record<string, unknown>;
 
+      const monthlyVolRow = db
+        .prepare(
+          `SELECT COALESCE(SUM(amount_stroops), 0) as vol
+           FROM payments
+           WHERE merchant_id = ? AND status = 'COMPLETED' AND completed_at >= datetime('now', '-30 days')`
+        )
+        .get(String(merchant.id)) as { vol: number };
+
       const settings = getComplianceSettings();
       const commission = calculateCommission({
         grossStroops: Number(payment.amount_stroops),
         planTier: String(merchant.plan_tier) as PlanTier,
+        merchantMonthlyVolumeStroops: monthlyVolRow?.vol ?? 0,
         merchantOverride: merchant.custom_fee_bps
           ? { feePercentageBps: Number(merchant.custom_fee_bps) }
           : undefined,
@@ -498,6 +574,9 @@ export function createPaymentsRouter(
 
     const payment = db.prepare('SELECT * FROM payments WHERE pi_payment_id = ?').get(parsed.data.piPaymentId) as Record<string, unknown> | undefined;
     if (!payment) return res.status(404).json({ error: 'PAYMENT_NOT_FOUND' });
+    if (hasApiKeyMerchantMismatch(req, String(payment.merchant_id))) {
+      return res.status(403).json({ error: 'MERCHANT_SCOPE_MISMATCH' });
+    }
 
     try {
       assertValidPaymentTransition(payment.status as PaymentStatus, PaymentStatus.CANCELLED);
@@ -510,11 +589,123 @@ export function createPaymentsRouter(
           `INSERT INTO payment_events (id, payment_id, previous_status, new_status, event_source, payload_json)
            VALUES (?, ?, ?, 'CANCELLED', 'CLIENT_OR_MERCHANT_CANCEL', ?)`
         ).run(`pev_${crypto.randomUUID().replace(/-/g, '')}`, String(payment.id), String(payment.status), JSON.stringify({ reason: parsed.data.reason || 'Cancelled' }));
+
+        writeAuditLog(db, {
+          actorUserId: req.auth?.userId,
+          actorRole: req.auth?.role,
+          action: 'PAYMENT_CANCELLED',
+          entityType: 'payment',
+          entityId: String(payment.id),
+          natureOfChange: `Cancelled Pi payment ${parsed.data.piPaymentId}`,
+          metadata: { reason: parsed.data.reason || 'Cancelled' },
+          ipAddress: req.ip,
+        });
       })();
 
       return res.json({ cancelled: true, status: PaymentStatus.CANCELLED });
     } catch (err) {
       return res.status(400).json({ error: 'CANCEL_FAILED', message: err instanceof Error ? err.message : 'Cannot cancel' });
+    }
+  });
+
+  /**
+   * Reconciles a stalled PENDING/APPROVED Pi payment directly against Pi Platform GET /v2/payments/{id}.
+   */
+  router.post('/:piPaymentId/reconcile', requireAuth, async (req, res) => {
+    const payment = db
+      .prepare('SELECT * FROM payments WHERE pi_payment_id = ? OR id = ?')
+      .get(req.params.piPaymentId, req.params.piPaymentId) as Record<string, unknown> | undefined;
+
+    if (!payment) return res.status(404).json({ error: 'PAYMENT_NOT_FOUND' });
+
+    if (hasApiKeyMerchantMismatch(req, String(payment.merchant_id))) {
+      return res.status(403).json({ error: 'MERCHANT_SCOPE_MISMATCH' });
+    }
+    const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(String(payment.order_id)) as Record<string, unknown>;
+    const canReconcile =
+      req.auth!.role === 'ADMIN' ||
+      req.auth!.role === 'SUPER_ADMIN' ||
+      (req.auth!.merchantId && req.auth!.merchantId === String(payment.merchant_id)) ||
+      (order.buyer_user_id && String(order.buyer_user_id) === req.auth!.userId) ||
+      String(order.buyer_email || '').toLowerCase() === req.auth!.email.toLowerCase();
+
+    if (!canReconcile) {
+      return res.status(403).json({ error: 'FORBIDDEN' });
+    }
+
+    try {
+      const piDto = await piClient.getPayment(String(payment.pi_payment_id));
+      validateLivePiPaymentDto(piDto, String(payment.pi_payment_id), Number(payment.amount_stroops));
+
+      let reconciledStatus = String(payment.status);
+      let actionTaken = 'NO_CHANGE';
+
+      if (
+        (piDto.status.cancelled || piDto.status.user_cancelled) &&
+        (payment.status === PaymentStatus.PENDING || payment.status === PaymentStatus.APPROVED)
+      ) {
+        db.transaction(() => {
+          db.prepare("UPDATE payments SET status = 'CANCELLED', updated_at = datetime('now') WHERE id = ?").run(String(payment.id));
+          db.prepare("UPDATE orders SET status = 'CANCELLED', updated_at = datetime('now') WHERE id = ?").run(String(payment.order_id));
+          db.prepare(
+            `INSERT INTO payment_events (id, payment_id, previous_status, new_status, event_source, payload_json)
+             VALUES (?, ?, ?, 'CANCELLED', 'PI_RECONCILE', ?)`
+          ).run(
+            `pev_${crypto.randomUUID().replace(/-/g, '')}`,
+            String(payment.id),
+            String(payment.status),
+            JSON.stringify({ userCancelled: piDto.status.user_cancelled, cancelled: piDto.status.cancelled })
+          );
+          writeAuditLog(db, {
+            actorUserId: req.auth!.userId,
+            actorRole: req.auth!.role,
+            action: 'PAYMENT_RECONCILED_CANCELLED',
+            entityType: 'payment',
+            entityId: String(payment.id),
+            natureOfChange: `Reconciled payment ${String(payment.pi_payment_id)} as CANCELLED from Pi API`,
+            ipAddress: req.ip,
+          });
+        })();
+        reconciledStatus = PaymentStatus.CANCELLED;
+        actionTaken = 'MARKED_CANCELLED';
+      } else if (piDto.status.developer_approved && payment.status === PaymentStatus.PENDING) {
+        db.transaction(() => {
+          db.prepare("UPDATE payments SET status = 'APPROVED', approved_at = COALESCE(approved_at, datetime('now')), updated_at = datetime('now') WHERE id = ?").run(String(payment.id));
+          db.prepare(
+            `INSERT INTO payment_events (id, payment_id, previous_status, new_status, event_source, payload_json)
+             VALUES (?, ?, 'PENDING', 'APPROVED', 'PI_RECONCILE', ?)`
+          ).run(
+            `pev_${crypto.randomUUID().replace(/-/g, '')}`,
+            String(payment.id),
+            JSON.stringify({ developerApproved: true })
+          );
+          writeAuditLog(db, {
+            actorUserId: req.auth!.userId,
+            actorRole: req.auth!.role,
+            action: 'PAYMENT_RECONCILED_APPROVED',
+            entityType: 'payment',
+            entityId: String(payment.id),
+            natureOfChange: `Reconciled payment ${String(payment.pi_payment_id)} as APPROVED from Pi API`,
+            ipAddress: req.ip,
+          });
+        })();
+        reconciledStatus = PaymentStatus.APPROVED;
+        actionTaken = 'MARKED_APPROVED';
+      }
+
+      return res.json({
+        reconciled: true,
+        actionTaken,
+        localStatus: reconciledStatus,
+        piStatus: piDto.status,
+        txid: piDto.transaction?.txid ?? payment.pi_txid ?? null,
+        transactionVerified: Boolean(piDto.status.transaction_verified),
+      });
+    } catch (err) {
+      return res.status(400).json({
+        error: 'RECONCILE_FAILED',
+        message: err instanceof Error ? err.message : 'Unable to reconcile with Pi API',
+      });
     }
   });
 
@@ -722,7 +913,7 @@ export function createPaymentsRouter(
   router.get('/:piPaymentId', (req, res) => {
     const payment = db
       .prepare(
-        `SELECT p.*, o.order_reference, o.external_order_id, o.status as order_status, m.business_name
+        `SELECT p.*, o.order_reference, o.external_order_id, o.status as order_status, o.buyer_user_id, o.buyer_email, m.business_name
          FROM payments p
          JOIN orders o ON o.id = p.order_id
          JOIN merchants m ON m.id = p.merchant_id
@@ -731,14 +922,32 @@ export function createPaymentsRouter(
       .get(req.params.piPaymentId, req.params.piPaymentId) as Record<string, unknown> | undefined;
 
     if (!payment) return res.status(404).json({ error: 'PAYMENT_NOT_FOUND' });
+    if (hasApiKeyMerchantMismatch(req, String(payment.merchant_id))) {
+      return res.status(403).json({ error: 'MERCHANT_SCOPE_MISMATCH' });
+    }
 
     const events = db
       .prepare('SELECT * FROM payment_events WHERE payment_id = ? ORDER BY created_at ASC')
       .all(String(payment.id));
 
+    const isPrivilegedViewer =
+      Boolean(req.auth) &&
+      (req.auth!.role === 'ADMIN' ||
+        req.auth!.role === 'SUPER_ADMIN' ||
+        (req.auth!.merchantId && req.auth!.merchantId === String(payment.merchant_id)) ||
+        (payment.buyer_user_id && req.auth!.userId === String(payment.buyer_user_id)) ||
+        String(payment.buyer_email || '').toLowerCase() === req.auth!.email.toLowerCase());
+
+    const safePayment = { ...payment };
+    delete safePayment.buyer_user_id;
+    delete safePayment.buyer_email;
+    if (!isPrivilegedViewer) {
+      delete safePayment.payer_pi_uid;
+    }
+
     return res.json({
       payment: {
-        ...payment,
+        ...safePayment,
         amountPi: stroopsToPi(Number(payment.amount_stroops)),
       },
       events,
@@ -994,6 +1203,26 @@ export function createPaymentsRouter(
       });
     }
 
+    const isOrderBuyer =
+      (order.buyer_user_id && String(order.buyer_user_id) === req.auth!.userId) ||
+      String(order.buyer_email || '').toLowerCase() === req.auth!.email.toLowerCase();
+    if (!isOrderBuyer) {
+      return res.status(403).json({
+        error: 'FORBIDDEN',
+        message: 'Only the verified buyer on this order may submit a review.',
+      });
+    }
+
+    const existingReview = db
+      .prepare('SELECT id FROM reviews WHERE order_id = ?')
+      .get(String(order.id));
+    if (existingReview) {
+      return res.status(409).json({
+        error: 'REVIEW_ALREADY_SUBMITTED',
+        message: 'A verified review has already been recorded for this order.',
+      });
+    }
+
     const reviewId = `rev_${crypto.randomUUID().replace(/-/g, '')}`;
     db.transaction(() => {
       db.prepare(
@@ -1009,6 +1238,16 @@ export function createPaymentsRouter(
         Math.round((avg.avg_rating || 0) * 100),
         String(order.merchant_id)
       );
+
+      writeAuditLog(db, {
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+        action: 'VERIFIED_REVIEW_CREATED',
+        entityType: 'review',
+        entityId: reviewId,
+        natureOfChange: `Verified buyer submitted ${parsed.data.rating}/5 review for merchant ${String(order.merchant_id)}`,
+        ipAddress: req.ip,
+      });
     })();
 
     return res.status(201).json({ reviewId, verifiedPurchase: true });

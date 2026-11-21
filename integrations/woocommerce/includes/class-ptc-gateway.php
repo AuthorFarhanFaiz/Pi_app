@@ -28,7 +28,7 @@ class PTC_WC_Payment_Gateway extends WC_Payment_Gateway {
 		$this->description      = (string) $this->get_option( 'description', __( 'Complete your order using your verified Pi Wallet inside the Pi Browser.', 'pi-trade-connect' ) );
 		$this->enabled          = (string) $this->get_option( 'enabled', 'no' );
 		$this->environment_mode = (string) $this->get_option( 'environment_mode', 'TESTNET' );
-		$this->api_base_url     = (string) $this->get_option( 'api_base_url', 'https://api.pitradeconnect.example' );
+		$this->api_base_url     = untrailingslashit( trim( (string) $this->get_option( 'api_base_url', '' ) ) );
 		$this->store_id         = (string) $this->get_option( 'store_id', '' );
 		$this->merchant_api_key = (string) $this->get_option( 'merchant_api_key', '' );
 		$this->webhook_secret   = (string) $this->get_option( 'webhook_secret', '' );
@@ -36,6 +36,7 @@ class PTC_WC_Payment_Gateway extends WC_Payment_Gateway {
 		$this->debug_logging    = 'yes' === $this->get_option( 'debug_logging', 'no' );
 
 		add_action( 'woocommerce_update_options_payment_gateways_' . $this->id, array( $this, 'process_admin_options' ) );
+		add_action( 'admin_notices', array( $this, 'maybe_render_config_notice' ) );
 		add_action( 'wp_enqueue_scripts', array( $this, 'enqueue_checkout_scripts' ) );
 		add_action( 'woocommerce_receipt_' . $this->id, array( $this, 'render_receipt_payment_page' ) );
 
@@ -83,8 +84,9 @@ class PTC_WC_Payment_Gateway extends WC_Payment_Gateway {
 			'api_base_url'     => array(
 				'title'       => __( 'PI TRADE CONNECT API Base URL', 'pi-trade-connect' ),
 				'type'        => 'url',
-				'description' => __( 'HTTPS base URL of your PI TRADE CONNECT backend API.', 'pi-trade-connect' ),
-				'default'     => 'http://localhost:3000',
+				'description' => __( 'HTTPS base URL of your deployed PI TRADE CONNECT backend API (e.g., https://api.your-domain.com). Local HTTP is permitted only in Testnet development.', 'pi-trade-connect' ),
+				'default'     => '',
+				'placeholder' => 'https://api.your-domain.com',
 			),
 			'store_id'         => array(
 				'title'       => __( 'Merchant Store ID', 'pi-trade-connect' ),
@@ -120,6 +122,56 @@ class PTC_WC_Payment_Gateway extends WC_Payment_Gateway {
 		);
 	}
 
+	public function maybe_render_config_notice(): void {
+		if ( ! is_admin() || 'yes' !== $this->enabled ) {
+			return;
+		}
+		if ( ! current_user_can( 'manage_woocommerce' ) ) {
+			return;
+		}
+		$missing = array();
+		if ( empty( $this->api_base_url ) ) {
+			$missing[] = __( 'API Base URL', 'pi-trade-connect' );
+		}
+		if ( empty( $this->merchant_api_key ) ) {
+			$missing[] = __( 'Merchant API Key', 'pi-trade-connect' );
+		}
+		if ( empty( $this->webhook_secret ) ) {
+			$missing[] = __( 'Webhook Signing Secret', 'pi-trade-connect' );
+		}
+		if ( ! empty( $missing ) ) {
+			echo '<div class="notice notice-warning"><p>';
+			echo esc_html(
+				sprintf(
+					/* translators: %s: comma-separated missing settings */
+					__( 'PI TRADE CONNECT gateway is enabled but missing required configuration: %s.', 'pi-trade-connect' ),
+					implode( ', ', $missing )
+				)
+			);
+			echo '</p></div>';
+		}
+	}
+
+	public function validate_api_base_url_field( string $key, string $value ): string {
+		$cleaned = untrailingslashit( trim( sanitize_text_field( $value ) ) );
+		if ( '' === $cleaned ) {
+			return '';
+		}
+		if ( false === filter_var( $cleaned, FILTER_VALIDATE_URL ) ) {
+			WC_Admin_Settings::add_error( __( 'PI TRADE CONNECT API Base URL must be a valid URL.', 'pi-trade-connect' ) );
+			return $this->api_base_url;
+		}
+		$scheme = wp_parse_url( $cleaned, PHP_URL_SCHEME );
+		$mode   = isset( $_POST['woocommerce_pi_trade_connect_environment_mode'] )
+			? sanitize_text_field( wp_unslash( $_POST['woocommerce_pi_trade_connect_environment_mode'] ) )
+			: $this->environment_mode;
+		if ( 'MAINNET' === $mode && 'https' !== strtolower( (string) $scheme ) ) {
+			WC_Admin_Settings::add_error( __( 'Pi Mainnet mode requires an HTTPS API Base URL.', 'pi-trade-connect' ) );
+			return $this->api_base_url;
+		}
+		return $cleaned;
+	}
+
 	public function payment_fields(): void {
 		if ( ! empty( $this->description ) ) {
 			echo '<p>' . esc_html( $this->description ) . '</p>';
@@ -152,6 +204,11 @@ class PTC_WC_Payment_Gateway extends WC_Payment_Gateway {
 		$order = wc_get_order( $order_id );
 		if ( ! $order ) {
 			wc_add_notice( __( 'Order could not be loaded.', 'pi-trade-connect' ), 'error' );
+			return array( 'result' => 'failure' );
+		}
+
+		if ( empty( $this->api_base_url ) || empty( $this->merchant_api_key ) ) {
+			wc_add_notice( __( 'PI TRADE CONNECT gateway is not fully configured by the store administrator.', 'pi-trade-connect' ), 'error' );
 			return array( 'result' => 'failure' );
 		}
 
@@ -199,6 +256,7 @@ class PTC_WC_Payment_Gateway extends WC_Payment_Gateway {
 		?>
 		<div id="ptc-pi-pay-box" class="ptc-pay-panel" role="region" aria-live="polite"
 			data-wc-order-id="<?php echo esc_attr( (string) $order_id ); ?>"
+			data-order-key="<?php echo esc_attr( $order->get_order_key() ); ?>"
 			data-ptc-order-id="<?php echo esc_attr( $ptc_order_id ); ?>"
 			data-amount-pi="<?php echo esc_attr( $total_pi ?: (string) $order->get_total() ); ?>"
 			data-return-url="<?php echo esc_url( $this->get_return_url( $order ) ); ?>">
@@ -212,14 +270,32 @@ class PTC_WC_Payment_Gateway extends WC_Payment_Gateway {
 		<?php
 	}
 
+	private function load_authorized_order( int $wc_order_id, string $order_key ): WC_Order {
+		$order = wc_get_order( $wc_order_id );
+		if ( ! $order ) {
+			wp_send_json_error( array( 'message' => __( 'Order not found.', 'pi-trade-connect' ) ), 404 );
+		}
+		if ( empty( $order_key ) || ! hash_equals( $order->get_order_key(), $order_key ) ) {
+			wp_send_json_error( array( 'message' => __( 'Invalid order authorization key.', 'pi-trade-connect' ) ), 403 );
+		}
+		if ( $order->is_paid() || ! $order->needs_payment() ) {
+			wp_send_json_error( array( 'message' => __( 'This order has already been paid or cannot accept payment.', 'pi-trade-connect' ) ), 409 );
+		}
+		if ( empty( $this->api_base_url ) || empty( $this->merchant_api_key ) ) {
+			wp_send_json_error( array( 'message' => __( 'Gateway configuration incomplete.', 'pi-trade-connect' ) ), 500 );
+		}
+		return $order;
+	}
+
 	public function ajax_register_payment(): void {
 		check_ajax_referer( 'ptc_pi_checkout', 'nonce' );
 		$wc_order_id   = isset( $_POST['wcOrderId'] ) ? absint( $_POST['wcOrderId'] ) : 0;
+		$order_key     = isset( $_POST['orderKey'] ) ? sanitize_text_field( wp_unslash( $_POST['orderKey'] ) ) : '';
 		$pi_payment_id = isset( $_POST['piPaymentId'] ) ? sanitize_text_field( wp_unslash( $_POST['piPaymentId'] ) ) : '';
-		$order         = wc_get_order( $wc_order_id );
-		if ( ! $order ) {
-			wp_send_json_error( array( 'message' => 'Order not found' ), 404 );
+		if ( strlen( $pi_payment_id ) < 6 ) {
+			wp_send_json_error( array( 'message' => __( 'Invalid Pi payment identifier.', 'pi-trade-connect' ) ), 400 );
 		}
+		$order        = $this->load_authorized_order( $wc_order_id, $order_key );
 		$ptc_order_id = (string) $order->get_meta( '_ptc_order_id' );
 		$client       = new PTC_API_Client( $this->api_base_url, $this->merchant_api_key, $this->debug_logging );
 		$res          = $client->create_payment(
@@ -239,43 +315,55 @@ class PTC_WC_Payment_Gateway extends WC_Payment_Gateway {
 		check_ajax_referer( 'ptc_pi_checkout', 'nonce' );
 		$pi_payment_id = isset( $_POST['piPaymentId'] ) ? sanitize_text_field( wp_unslash( $_POST['piPaymentId'] ) ) : '';
 		$wc_order_id   = isset( $_POST['wcOrderId'] ) ? absint( $_POST['wcOrderId'] ) : 0;
-		$order         = wc_get_order( $wc_order_id );
-		if ( ! $order ) {
-			wp_send_json_error( array( 'message' => 'Order not found' ), 404 );
+		$order_key     = isset( $_POST['orderKey'] ) ? sanitize_text_field( wp_unslash( $_POST['orderKey'] ) ) : '';
+		if ( strlen( $pi_payment_id ) < 6 ) {
+			wp_send_json_error( array( 'message' => __( 'Invalid Pi payment identifier.', 'pi-trade-connect' ) ), 400 );
 		}
+		$order = $this->load_authorized_order( $wc_order_id, $order_key );
 
-		$client = new PTC_API_Client( $this->api_base_url, $this->merchant_api_key, $this->debug_logging );
-		// Ensure payment record exists, then approve server-side
-		$client->create_payment(
+		$client       = new PTC_API_Client( $this->api_base_url, $this->merchant_api_key, $this->debug_logging );
+		$ptc_order_id = (string) $order->get_meta( '_ptc_order_id' );
+		$create_res   = $client->create_payment(
 			array(
-				'orderId'     => (string) $order->get_meta( '_ptc_order_id' ),
+				'orderId'     => $ptc_order_id,
 				'piPaymentId' => $pi_payment_id,
 			),
 			'wc_pay_' . $wc_order_id . '_' . $pi_payment_id
 		);
+		if ( empty( $create_res['ok'] ) && 409 !== (int) ( $create_res['status'] ?? 0 ) ) {
+			wp_send_json_error( $create_res['data'] ?? array( 'message' => 'Payment initialization failed' ), 400 );
+		}
 		$res = $client->approve_payment( $pi_payment_id );
 		if ( empty( $res['ok'] ) ) {
 			wp_send_json_error( $res['data'] ?? array( 'message' => 'Approval failed' ), 400 );
 		}
+		$order->update_meta_data( '_ptc_pi_payment_id', $pi_payment_id );
+		$order->save();
 		wp_send_json_success( $res['data'] );
 	}
 
 	public function ajax_complete_payment(): void {
 		check_ajax_referer( 'ptc_pi_checkout', 'nonce' );
 		$wc_order_id   = isset( $_POST['wcOrderId'] ) ? absint( $_POST['wcOrderId'] ) : 0;
+		$order_key     = isset( $_POST['orderKey'] ) ? sanitize_text_field( wp_unslash( $_POST['orderKey'] ) ) : '';
 		$pi_payment_id = isset( $_POST['piPaymentId'] ) ? sanitize_text_field( wp_unslash( $_POST['piPaymentId'] ) ) : '';
 		$txid          = isset( $_POST['txid'] ) ? sanitize_text_field( wp_unslash( $_POST['txid'] ) ) : '';
-
-		$order = wc_get_order( $wc_order_id );
-		if ( ! $order ) {
-			wp_send_json_error( array( 'message' => 'Order not found' ), 404 );
+		if ( strlen( $pi_payment_id ) < 6 || strlen( $txid ) < 12 ) {
+			wp_send_json_error( array( 'message' => __( 'Valid Pi payment ID and blockchain TXID are required.', 'pi-trade-connect' ) ), 400 );
 		}
+
+		$order = $this->load_authorized_order( $wc_order_id, $order_key );
 
 		$client = new PTC_API_Client( $this->api_base_url, $this->merchant_api_key, $this->debug_logging );
 		$res    = $client->complete_payment( $pi_payment_id, $txid );
 
 		if ( empty( $res['ok'] ) || empty( $res['data']['completed'] ) ) {
 			wp_send_json_error( $res['data'] ?? array( 'message' => 'Server completion verification failed' ), 400 );
+		}
+
+		$expected_ptc_order_id = (string) $order->get_meta( '_ptc_order_id' );
+		if ( ! empty( $expected_ptc_order_id ) && ! empty( $res['data']['orderId'] ) && $expected_ptc_order_id !== (string) $res['data']['orderId'] ) {
+			wp_send_json_error( array( 'message' => __( 'Completed payment order mismatch rejected.', 'pi-trade-connect' ) ), 409 );
 		}
 
 		if ( ! $order->is_paid() ) {
@@ -286,7 +374,9 @@ class PTC_WC_Payment_Gateway extends WC_Payment_Gateway {
 			$order->save();
 		}
 
-		WC()->cart->empty_cart();
+		if ( function_exists( 'WC' ) && WC()->cart ) {
+			WC()->cart->empty_cart();
+		}
 		wp_send_json_success( array( 'completed' => true, 'redirectUrl' => $this->get_return_url( $order ) ) );
 	}
 

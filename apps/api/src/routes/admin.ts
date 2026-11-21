@@ -281,19 +281,67 @@ export function createAdminRouter(db: Database.Database): Router {
         'high_value_threshold_stroops',
         'custodial_a2u_payouts_enabled',
         'pi_network_mode',
+        'idle_session_timeout_seconds',
+        'idle_warning_seconds',
       ]),
-      value: z.string().min(1).max(120),
-      reason: z.string().min(5).max(300),
+      value: z.string().trim().min(1).max(120),
+      reason: z.string().trim().min(5).max(300),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'VALIDATION_ERROR' });
 
-    const prev = db.prepare('SELECT value FROM system_settings WHERE key = ?').get(parsed.data.key) as { value: string } | undefined;
+    const { key, value } = parsed.data;
+    if (
+      (key === 'high_value_payments_enabled' || key === 'custodial_a2u_payouts_enabled') &&
+      value !== 'true' &&
+      value !== 'false'
+    ) {
+      return res.status(400).json({
+        error: 'INVALID_SETTING_VALUE',
+        message: `${key} must be "true" or "false".`,
+      });
+    }
+    if (key === 'pi_network_mode' && !['testnet_sandbox', 'testnet_live', 'mainnet'].includes(value)) {
+      return res.status(400).json({
+        error: 'INVALID_SETTING_VALUE',
+        message: 'pi_network_mode must be testnet_sandbox, testnet_live, or mainnet.',
+      });
+    }
+    if (key === 'high_value_threshold_stroops') {
+      const n = Number(value);
+      if (!Number.isSafeInteger(n) || n < 10_000_000 || n > 500_000_000_000) {
+        return res.status(400).json({
+          error: 'INVALID_SETTING_VALUE',
+          message: 'high_value_threshold_stroops must be an integer between 10000000 (1 Pi) and 500000000000 (50,000 Pi).',
+        });
+      }
+    }
+    if (key === 'idle_session_timeout_seconds') {
+      const n = Number(value);
+      if (!Number.isSafeInteger(n) || n < 10 || n > 86400) {
+        return res.status(400).json({
+          error: 'INVALID_SETTING_VALUE',
+          message: 'idle_session_timeout_seconds must be an integer between 10 and 86400.',
+        });
+      }
+    }
+    if (key === 'idle_warning_seconds') {
+      const n = Number(value);
+      if (!Number.isSafeInteger(n) || n < 5 || n > 600) {
+        return res.status(400).json({
+          error: 'INVALID_SETTING_VALUE',
+          message: 'idle_warning_seconds must be an integer between 5 and 600.',
+        });
+      }
+    }
+
+    const prev = db.prepare('SELECT value FROM system_settings WHERE key = ?').get(key) as { value: string } | undefined;
 
     db.transaction(() => {
       db.prepare(
-        "UPDATE system_settings SET value = ?, updated_at = datetime('now') WHERE key = ?"
-      ).run(parsed.data.value, parsed.data.key);
+        `INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, datetime('now'))
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
+      ).run(value, key);
 
       db.prepare(
         `INSERT INTO admin_actions (id, admin_user_id, action_type, target_type, target_id, reason, previous_state_json, new_state_json)

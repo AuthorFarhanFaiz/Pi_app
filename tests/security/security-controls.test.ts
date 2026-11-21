@@ -620,6 +620,392 @@ describe('Security Controls & Attack Prevention', () => {
     expect(merchAuditJson.logs.some((l) => l.action === 'MFA_ENABLED')).toBe(true);
     expect(merchAuditJson.logs.some((l) => l.action === 'API_KEY_CREATED')).toBe(true);
   });
+
+  it('enforces idle-session timeout, keepalive extension, and idle logout audit records', async () => {
+    const regRes = await fetch(`${baseUrl}/api/v1/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'idle-test@example.com',
+        password: 'IdlePassword123!',
+        fullName: 'Idle Tester',
+        accountType: 'BUYER',
+      }),
+    });
+    expect(regRes.status).toBe(201);
+    const cookie1 = regRes.headers.get('set-cookie')!;
+    const regJson = (await regRes.json()) as {
+      csrfToken: string;
+      user: { id: string };
+      idlePolicy: { timeoutSeconds: number; warningSeconds: number };
+    };
+    expect(regJson.idlePolicy.timeoutSeconds).toBe(900);
+    expect(regJson.idlePolicy.warningSeconds).toBe(60);
+
+    // Keepalive works while active
+    const keepaliveRes = await fetch(`${baseUrl}/api/v1/auth/session/keepalive`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookie1,
+        'X-CSRF-Token': regJson.csrfToken,
+      },
+      body: JSON.stringify({}),
+    });
+    expect(keepaliveRes.status).toBe(200);
+    const kaBody = (await keepaliveRes.json()) as { active: boolean };
+    expect(kaBody.active).toBe(true);
+
+    // Simulate server-side idle session expiry (20 minutes inactive > 15m default)
+    db.prepare("UPDATE sessions SET last_activity_at = datetime('now', '-20 minutes') WHERE user_id = ?").run(
+      regJson.user.id
+    );
+
+    const expiredMe = await fetch(`${baseUrl}/api/v1/auth/me`, {
+      headers: { Cookie: cookie1 },
+    });
+    expect(expiredMe.status).toBe(200);
+    const expiredMeJson = (await expiredMe.json()) as { authenticated: boolean; user: unknown };
+    expect(expiredMeJson.authenticated).toBe(false);
+    expect(expiredMeJson.user).toBeNull();
+
+    const idleExpiredAudit = db
+      .prepare("SELECT action FROM audit_logs WHERE actor_user_id = ? AND action = 'SESSION_IDLE_EXPIRED'")
+      .get(regJson.user.id) as { action: string } | undefined;
+    expect(idleExpiredAudit?.action).toBe('SESSION_IDLE_EXPIRED');
+
+    // Re-authenticate and test explicit client IDLE_TIMEOUT countdown logout
+    const loginRes = await fetch(`${baseUrl}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'idle-test@example.com',
+        password: 'IdlePassword123!',
+      }),
+    });
+    expect(loginRes.status).toBe(200);
+    const cookie2 = loginRes.headers.get('set-cookie')!;
+    const loginJson = (await loginRes.json()) as { csrfToken: string };
+
+    const idleLogoutRes = await fetch(`${baseUrl}/api/v1/auth/logout`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookie2,
+        'X-CSRF-Token': loginJson.csrfToken,
+      },
+      body: JSON.stringify({ reason: 'IDLE_TIMEOUT' }),
+    });
+    expect(idleLogoutRes.status).toBe(200);
+    const idleLogoutJson = (await idleLogoutRes.json()) as { loggedOut: boolean; reason: string };
+    expect(idleLogoutJson.loggedOut).toBe(true);
+    expect(idleLogoutJson.reason).toBe('IDLE_TIMEOUT');
+
+    const afterIdleSess = await fetch(`${baseUrl}/api/v1/auth/sessions`, {
+      headers: { Cookie: cookie2 },
+    });
+    expect(afterIdleSess.status).toBe(401);
+
+    const idleLogoutAudit = db
+      .prepare("SELECT action FROM audit_logs WHERE actor_user_id = ? AND action = 'SESSION_IDLE_LOGOUT'")
+      .get(regJson.user.id) as { action: string } | undefined;
+    expect(idleLogoutAudit?.action).toBe('SESSION_IDLE_LOGOUT');
+  });
+
+  it('blocks review IDOR, seller-offer IDOR, suspended merchant payments, invalid admin settings, cross-merchant API keys, and signs webhooks with per-endpoint secret', async () => {
+    // Setup Merchant A, Merchant B, Buyer Owner, Attacker Buyer, and Admin
+    const regMerchantA = await fetch(`${baseUrl}/api/v1/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'audit-merch-a@example.com',
+        password: 'MerchPassword123!',
+        fullName: 'Merchant A',
+        accountType: 'MERCHANT',
+        businessName: 'Store Alpha',
+      }),
+    });
+    expect(regMerchantA.status).toBe(201);
+    const cookieA = regMerchantA.headers.get('set-cookie')!;
+    const jsonA = (await regMerchantA.json()) as { csrfToken: string; user: { merchantId: string } };
+
+    const regMerchantB = await fetch(`${baseUrl}/api/v1/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'audit-merch-b@example.com',
+        password: 'MerchPassword123!',
+        fullName: 'Merchant B',
+        accountType: 'MERCHANT',
+        businessName: 'Store Beta',
+      }),
+    });
+    expect(regMerchantB.status).toBe(201);
+    const cookieB = regMerchantB.headers.get('set-cookie')!;
+    const jsonB = (await regMerchantB.json()) as { csrfToken: string };
+
+    const keyBRes = await fetch(`${baseUrl}/api/v1/merchants/api-keys`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieB, 'X-CSRF-Token': jsonB.csrfToken },
+      body: JSON.stringify({ label: 'Key B', environment: 'TESTNET' }),
+    });
+    const { apiKey: apiKeyB } = (await keyBRes.json()) as { apiKey: string };
+
+    const regOwnerBuyer = await fetch(`${baseUrl}/api/v1/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'review-owner@example.com',
+        password: 'BuyerPassword123!',
+        fullName: 'Review Owner',
+        accountType: 'BUYER',
+      }),
+    });
+    const ownerCookie = regOwnerBuyer.headers.get('set-cookie')!;
+    const ownerJson = (await regOwnerBuyer.json()) as { csrfToken: string };
+
+    const regAttackerBuyer = await fetch(`${baseUrl}/api/v1/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'review-attacker@example.com',
+        password: 'BuyerPassword123!',
+        fullName: 'Review Attacker',
+        accountType: 'BUYER',
+      }),
+    });
+    const attackerCookie = regAttackerBuyer.headers.get('set-cookie')!;
+    const attackerJson = (await regAttackerBuyer.json()) as { csrfToken: string };
+
+    // Merchant A creates a product & Buyer purchases + pays it
+    const prodARes = await fetch(`${baseUrl}/api/v1/merchants/products`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieA, 'X-CSRF-Token': jsonA.csrfToken },
+      body: JSON.stringify({
+        sku: 'ALPHA-100',
+        title: 'Alpha Security Widget',
+        description: 'Hardware component for security verification flow',
+        categoryId: 'cat_electronics',
+        pricePi: '10',
+        stock: 5,
+      }),
+    });
+    const { productId: prodAId } = (await prodARes.json()) as { productId: string };
+
+    const ordRes = await fetch(`${baseUrl}/api/v1/commerce/orders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: ownerCookie, 'X-CSRF-Token': ownerJson.csrfToken },
+      body: JSON.stringify({
+        listingType: 'PRODUCT',
+        listingId: prodAId,
+        quantity: 1,
+        buyerEmail: 'review-owner@example.com',
+      }),
+    });
+    expect(ordRes.status).toBe(201);
+    const { order } = (await ordRes.json()) as { order: { id: string } };
+
+    // Cross-merchant API key B must be blocked from creating a payment on Merchant A's order
+    const crossCreateRes = await fetch(`${baseUrl}/api/v1/payments/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKeyB}` },
+      body: JSON.stringify({ orderId: order.id, piPaymentId: `pi_cross_${crypto.randomBytes(4).toString('hex')}` }),
+    });
+    expect(crossCreateRes.status).toBe(403);
+
+    const piPid = `pi_sec_${crypto.randomBytes(5).toString('hex')}`;
+    expect(
+      (
+        await fetch(`${baseUrl}/api/v1/payments/create`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: order.id, piPaymentId: piPid }),
+        })
+      ).status
+    ).toBe(201);
+
+    // Cross-merchant API key B must be blocked on approve
+    const crossApproveRes = await fetch(`${baseUrl}/api/v1/payments/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKeyB}` },
+      body: JSON.stringify({ piPaymentId: piPid }),
+    });
+    expect(crossApproveRes.status).toBe(403);
+
+    expect(
+      (
+        await fetch(`${baseUrl}/api/v1/payments/approve`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ piPaymentId: piPid }),
+        })
+      ).status
+    ).toBe(200);
+    expect(
+      (
+        await fetch(`${baseUrl}/api/v1/payments/complete`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ piPaymentId: piPid, txid: `tx_sec_${crypto.randomBytes(10).toString('hex')}` }),
+        })
+      ).status
+    ).toBe(200);
+
+    // 1. Review IDOR blocked for attacker buyer, allowed once for owner, 409 on duplicate
+    const attackerReviewRes = await fetch(`${baseUrl}/api/v1/payments/reviews`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: attackerCookie, 'X-CSRF-Token': attackerJson.csrfToken },
+      body: JSON.stringify({ orderId: order.id, rating: 1, comment: 'Fake review from attacker' }),
+    });
+    expect(attackerReviewRes.status).toBe(403);
+
+    const ownerReviewRes = await fetch(`${baseUrl}/api/v1/payments/reviews`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: ownerCookie, 'X-CSRF-Token': ownerJson.csrfToken },
+      body: JSON.stringify({ orderId: order.id, rating: 5, comment: 'Authentic verified buyer review!' }),
+    });
+    expect(ownerReviewRes.status).toBe(201);
+
+    const dupReviewRes = await fetch(`${baseUrl}/api/v1/payments/reviews`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: ownerCookie, 'X-CSRF-Token': ownerJson.csrfToken },
+      body: JSON.stringify({ orderId: order.id, rating: 4, comment: 'Second review should conflict' }),
+    });
+    expect(dupReviewRes.status).toBe(409);
+
+    // 2. Seller-offer IDOR: Merchant B cannot submit an offer referencing Merchant A's listing
+    const prRes = await fetch(`${baseUrl}/api/v1/commerce/purchase-requests`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: ownerCookie, 'X-CSRF-Token': ownerJson.csrfToken },
+      body: JSON.stringify({
+        categoryId: 'cat_electronics',
+        title: 'Need security hardware batch',
+        specifications: 'Looking for verified suppliers of widget A',
+        maxPricePi: '20',
+        quantity: 2,
+        deliveryRegion: 'GLOBAL',
+      }),
+    });
+    const { requestId } = (await prRes.json()) as { requestId: string };
+
+    const offerIdorRes = await fetch(`${baseUrl}/api/v1/commerce/seller-offers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieB, 'X-CSRF-Token': jsonB.csrfToken },
+      body: JSON.stringify({
+        purchaseRequestId: requestId,
+        listingType: 'PRODUCT',
+        listingId: prodAId,
+        offeredPricePi: '15',
+        deliveryTerms: 'Attempting to hijack Merchant A listing ID',
+      }),
+    });
+    expect(offerIdorRes.status).toBe(403);
+
+    // 3. Per-endpoint encrypted webhook secret matches outbound HMAC signature header
+    let receivedHeaders: Record<string, string | string[] | undefined> = {};
+    let receivedRawBody = '';
+    const webhookReceiver = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        receivedHeaders = req.headers;
+        receivedRawBody = Buffer.concat(chunks).toString('utf8');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+    await new Promise<void>((resolve) => webhookReceiver.listen(0, '127.0.0.1', () => resolve()));
+    try {
+      const hookPort = (webhookReceiver.address() as { port: number }).port;
+      const createHookRes = await fetch(`${baseUrl}/api/v1/merchants/webhooks`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookieA, 'X-CSRF-Token': jsonA.csrfToken },
+        body: JSON.stringify({
+          url: `http://127.0.0.1:${hookPort}/wc-hook`,
+          events: ['webhook.test'],
+        }),
+      });
+      expect(createHookRes.status).toBe(201);
+      const { id: hookId, signingSecret } = (await createHookRes.json()) as {
+        id: string;
+        signingSecret: string;
+      };
+      expect(signingSecret.startsWith('whsec_')).toBe(true);
+
+      const triggerRes = await fetch(`${baseUrl}/api/v1/merchants/webhooks/${hookId}/test`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookieA, 'X-CSRF-Token': jsonA.csrfToken },
+        body: JSON.stringify({}),
+      });
+      expect(triggerRes.status).toBe(200);
+      const triggerJson = (await triggerRes.json()) as { delivery: { status: string } };
+      expect(triggerJson.delivery.status).toBe('DELIVERED');
+
+      const tsHeader = String(receivedHeaders['x-ptc-timestamp'] || '');
+      const sigHeader = String(receivedHeaders['x-ptc-signature'] || '');
+      const expectedHmac = `sha256=${crypto
+        .createHmac('sha256', signingSecret)
+        .update(`${tsHeader}.${receivedRawBody}`, 'utf8')
+        .digest('hex')}`;
+      expect(sigHeader).toBe(expectedHmac);
+    } finally {
+      await new Promise<void>((resolve) => webhookReceiver.close(() => resolve()));
+    }
+
+    // 4. Admin setting validation & suspended merchant risk blocking
+    const adminReg = await fetch(`${baseUrl}/api/v1/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'sec-admin-settings@example.com',
+        password: 'AdminPassword123!',
+        fullName: 'Settings Admin',
+        accountType: 'BUYER',
+      }),
+    });
+    const adminCookie = adminReg.headers.get('set-cookie')!;
+    const adminJson = (await adminReg.json()) as { csrfToken: string; user: { id: string } };
+    db.prepare("UPDATE users SET role = 'SUPER_ADMIN' WHERE id = ?").run(adminJson.user.id);
+
+    const invalidSettingRes = await fetch(`${baseUrl}/api/v1/admin/settings`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie, 'X-CSRF-Token': adminJson.csrfToken },
+      body: JSON.stringify({
+        key: 'pi_network_mode',
+        value: 'invalid_mode',
+        reason: 'Testing strict validation rejection',
+      }),
+    });
+    expect(invalidSettingRes.status).toBe(400);
+
+    // Suspend Merchant A and confirm payment creation is blocked immediately by risk engine
+    const suspRes = await fetch(`${baseUrl}/api/v1/admin/merchants/${jsonA.user.merchantId}/review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie, 'X-CSRF-Token': adminJson.csrfToken },
+      body: JSON.stringify({ decision: 'SUSPENDED', notes: 'Compliance hold test' }),
+    });
+    expect(suspRes.status).toBe(200);
+
+    const ord2Res = await fetch(`${baseUrl}/api/v1/commerce/orders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: ownerCookie, 'X-CSRF-Token': ownerJson.csrfToken },
+      body: JSON.stringify({
+        listingType: 'PRODUCT',
+        listingId: prodAId,
+        quantity: 1,
+        buyerEmail: 'review-owner@example.com',
+      }),
+    });
+    const { order: ord2 } = (await ord2Res.json()) as { order: { id: string } };
+
+    const blockedSuspendedPay = await fetch(`${baseUrl}/api/v1/payments/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ orderId: ord2.id, piPaymentId: `pi_susp_${crypto.randomBytes(4).toString('hex')}` }),
+    });
+    expect(blockedSuspendedPay.status).toBe(403);
+    const blockedBody = (await blockedSuspendedPay.json()) as { error: string; riskLevel: string };
+    expect(blockedBody.error).toBe('RISK_OR_COMPLIANCE_BLOCKED');
+    expect(blockedBody.riskLevel).toBe('BLOCKED');
+  });
 });
-
-
