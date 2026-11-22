@@ -1,17 +1,6 @@
+
 # ==============================================================================
 # PI TRADE CONNECT — FULL-STACK CLOUDFLARE WORKERS CONFIGURATION
-# Architecture:
-#   - Edge API Backend  : Cloudflare Workers + Hono + TypeScript (apps/worker/src/index.ts)
-#   - Database          : Cloudflare D1 (binding: DB, migrations: database/d1/migrations)
-#   - Static Frontend   : Cloudflare Workers Static Assets (./dist + public/validation-key.txt)
-#   - Optional KV Cache : Cloudflare KV (KV_STORE — edge rate limits & metrics cache)
-#   - Optional Storage  : Cloudflare R2 (STORAGE_BUCKET — archive downloads & KYB files)
-#   - Background Jobs   : Cloudflare Cron Triggers (*/15 * * * *)
-#   - Optional Queues   : Cloudflare Queues (WEBHOOK_QUEUE — Workers Paid only)
-#
-# NEVER place secrets (PI_API_KEY, SESSION_SECRET, COOKIE_SECRET,
-# WEBHOOK_SIGNING_SECRET, CREDENTIAL_ENCRYPTION_KEY) in [vars].
-# Set all secrets via: npx wrangler secret put <SECRET_NAME>
 # ==============================================================================
 
 name = "pi-app"
@@ -29,11 +18,10 @@ run_worker_first = ["/api/*", "/downloads/*"]
 crons = ["*/15 * * * *"]
 
 # Primary Cloudflare D1 Database
-# Replace database_id after running: npx wrangler d1 create pi-trade-connect-db
 [[d1_databases]]
 binding = "DB"
 database_name = "pi-trade-connect-db"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "58608f7e-4d97-40e6-89cc-cc107160110f"
 migrations_dir = "database/d1/migrations"
 
 # Public, non-secret runtime configuration variables
@@ -53,20 +41,17 @@ SINGLE_TX_MAX_STROOPS = "50000000000"
 REQUIRE_MANUAL_REVIEW_ABOVE_STROOPS = "5000000000"
 VITE_API_BASE_URL = ""
 
-# Optional: Cloudflare KV Namespace (Free Tier included)
-# Provision with: npx wrangler kv namespace create KV_STORE
+# Optional KV — disabled until separately provisioned
 # [[kv_namespaces]]
 # binding = "KV_STORE"
 # id = "<your-kv-namespace-id>"
 
-# Optional: Cloudflare R2 Bucket (10GB free tier; requires card on file in Cloudflare Dashboard)
-# Provision with: npx wrangler r2 bucket create pi-trade-connect-storage
+# Optional R2 — disabled until separately provisioned
 # [[r2_buckets]]
 # binding = "STORAGE_BUCKET"
 # bucket_name = "pi-trade-connect-storage"
 
-# Optional: Cloudflare Queues for async webhook fan-out (Requires Workers Paid $5/month)
-# Provision with: npx wrangler queues create pi-trade-connect-webhooks
+# Optional Queues — disabled; requires Workers Paid plan
 # [[queues.producers]]
 # binding = "WEBHOOK_QUEUE"
 # queue = "pi-trade-connect-webhooks"
