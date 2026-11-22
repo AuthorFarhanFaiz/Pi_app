@@ -1,10 +1,13 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
+import { AiContextDrawer } from './components/AiContextDrawer';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { Footer } from './components/Footer';
 import { IdleSessionManager, type IdlePolicy } from './components/IdleSessionManager';
+import { MobileBottomNav } from './components/MobileBottomNav';
 import { Navbar } from './components/Navbar';
 import { LoadingGrid } from './components/ui';
 import { apiRequest, setCsrfToken, type AuthUser, type PageRoute } from './lib/api';
+import { AiAssistantProvider } from './lib/ai-assistant';
 import { PrivacyProvider } from './lib/privacy';
 import { getRouteTitle, parsePathToRoute, routeToPath } from './lib/router';
 import {
@@ -45,6 +48,9 @@ const MerchantDashboardPage = lazy(() =>
 const AdminDashboardPage = lazy(() =>
   import('./pages/PortalPages').then((m) => ({ default: m.AdminDashboardPage }))
 );
+const AiAssistantPage = lazy(() =>
+  import('./pages/AiAssistantPage').then((m) => ({ default: m.AiAssistantPage }))
+);
 
 function RouteLoadingFallback() {
   return (
@@ -65,6 +71,9 @@ export default function App() {
       : { page: 'home' as PageRoute };
 
   const [currentPage, setCurrentPage] = useState<PageRoute>(initialRoute.page);
+  const [lastVisitedRoute, setLastVisitedRoute] = useState<PageRoute>(
+    initialRoute.page === 'ai' ? 'home' : initialRoute.page
+  );
   const [routeSubTab, setRouteSubTab] = useState<string | undefined>(initialRoute.subTab);
   const [user, setUser] = useState<AuthUser | null>(null);
   const [activeOrder, setActiveOrder] = useState<ActiveOrderState | null>(null);
@@ -105,7 +114,14 @@ export default function App() {
   }, []);
 
   const navigate = useCallback((page: PageRoute, subTab?: string) => {
-    setCurrentPage(page);
+    setCurrentPage((prev) => {
+      if (page === 'ai' && prev !== 'ai') {
+        setLastVisitedRoute(prev);
+      } else if (page !== 'ai') {
+        setLastVisitedRoute(page);
+      }
+      return page;
+    });
     setRouteSubTab(subTab);
     if (typeof window !== 'undefined') {
       const targetUrl = routeToPath(page, subTab);
@@ -141,8 +157,9 @@ export default function App() {
 
   return (
     <PrivacyProvider>
-      <div className="flex min-h-screen flex-col bg-[#0B0D12] text-[#F1F3F7]">
-        <Navbar currentPage={currentPage} onNavigate={navigate} user={user} />
+      <AiAssistantProvider user={user} currentPage={currentPage}>
+        <div className="flex min-h-screen flex-col bg-[#0B0D12] text-[#F1F3F7]">
+          <Navbar currentPage={currentPage} onNavigate={navigate} user={user} />
 
         <IdleSessionManager
           user={user}
@@ -218,13 +235,24 @@ export default function App() {
               {currentPage === 'admin' && (
                 <AdminDashboardPage user={user} onNavigate={navigate} />
               )}
+              {currentPage === 'ai' && (
+                <AiAssistantPage
+                  user={user}
+                  onNavigate={navigate}
+                  initialSubTab={routeSubTab}
+                  lastVisitedRoute={lastVisitedRoute}
+                />
+              )}
               {currentPage === 'not-found' && <NotFoundPage onNavigate={navigate} />}
             </Suspense>
           </ErrorBoundary>
         </main>
 
-        <Footer onNavigate={navigate} />
-      </div>
+          <Footer onNavigate={navigate} />
+          <AiContextDrawer currentPage={currentPage} user={user} onNavigate={navigate} />
+          <MobileBottomNav currentPage={currentPage} user={user} onNavigate={navigate} />
+        </div>
+      </AiAssistantProvider>
     </PrivacyProvider>
   );
 }

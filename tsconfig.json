@@ -29,6 +29,7 @@
     "SOURCE-CODE",
     "DOCUMENTATION",
     "apps/worker",
-    "tests/integration/worker-d1.test.ts"
+    "tests/integration/worker-d1.test.ts",
+    "tests/integration/ai-assistant.test.ts"
   ]
 }

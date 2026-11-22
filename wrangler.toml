@@ -40,6 +40,9 @@ HIGH_VALUE_THRESHOLD_STROOPS = "10000000000"
 SINGLE_TX_MAX_STROOPS = "50000000000"
 REQUIRE_MANUAL_REVIEW_ABOVE_STROOPS = "5000000000"
 VITE_API_BASE_URL = ""
+# TRADE CONNECT AI Gateway (secret key pushed via: npx wrangler secret put GEMINI_API_KEY)
+AI_PROVIDER = "gemini"
+AI_MODEL = "gemini-4-hydrogen"
 
 # Optional KV — disabled until separately provisioned
 # [[kv_namespaces]]

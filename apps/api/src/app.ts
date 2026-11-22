@@ -21,11 +21,16 @@ import { createMerchantsRouter } from './routes/merchants.ts';
 import { createCommerceRouter } from './routes/commerce.ts';
 import { createPaymentsRouter } from './routes/payments.ts';
 import { createAdminRouter } from './routes/admin.ts';
+import { createAiRouter } from './routes/ai.ts';
+import type { AiProviderAdapter } from '../../../packages/ai-core/src/providers.ts';
 import { buildConfigDiagnostics, buildPublicClientConfig, loadRuntimeConfig } from './config/env.ts';
 
 export interface AppBuildOptions {
   db?: Database.Database;
   piClient?: PiNetworkClient;
+  aiAdapter?: AiProviderAdapter;
+  apiRateLimitMax?: number;
+  aiChatRateLimitMax?: number;
 }
 
 export function createApiApp(options?: AppBuildOptions): { app: Express; db: Database.Database } {
@@ -98,15 +103,39 @@ export function createApiApp(options?: AppBuildOptions): { app: Express; db: Dat
   app.use(express.json({ limit: '512kb' }));
   app.use(attachAuthMiddleware(db));
 
-  const apiLimiter = createRateLimiter({ windowMs: 60 * 1000, maxRequests: 180, keyPrefix: 'api' });
-  const paymentMutationLimiter = createRateLimiter({ windowMs: 60 * 1000, maxRequests: 60, keyPrefix: 'pay_mut' });
-  app.use('/api', apiNoStoreMiddleware, apiLimiter);
+  const apiLimiter = createRateLimiter({
+    windowMs: 60 * 1000,
+    maxRequests: options?.apiRateLimitMax ?? 180,
+    keyPrefix: 'api',
+  });
+  const paymentMutationLimiter = createRateLimiter({
+    windowMs: 60 * 1000,
+    maxRequests: 60,
+    keyPrefix: 'pay_mut',
+  });
+  const aiChatLimiter = createRateLimiter({
+    windowMs: 60 * 1000,
+    maxRequests: options?.aiChatRateLimitMax ?? 30,
+    keyPrefix: 'ai_chat',
+  });
+
+  // Apply general API rate limiter to /api/* EXCEPT /api/v1/ai/chat, which uses its own dedicated fair-usage limiter
+  app.use('/api', apiNoStoreMiddleware, (req, res, next) => {
+    if (req.path === '/v1/ai/chat') {
+      return next();
+    }
+    return apiLimiter(req, res, next);
+  });
   app.use('/api/v1/payments/create', paymentMutationLimiter);
   app.use('/api/v1/payments/approve', paymentMutationLimiter);
   app.use('/api/v1/payments/complete', paymentMutationLimiter);
   app.use('/api/v1/payments/:piPaymentId/reconcile', paymentMutationLimiter);
   app.use('/api/v1/payments/disputes', paymentMutationLimiter);
   app.use('/api/v1/payments/refunds', paymentMutationLimiter);
+  app.use('/api/v1/ai/chat', (req, res, next) => {
+    res.setHeader('X-RateLimit-Scope', 'ai-chat');
+    return aiChatLimiter(req, res, next);
+  });
 
   app.get('/api/v1/config/public', (_req, res) => {
     const cfg = loadRuntimeConfig();
@@ -145,6 +174,7 @@ export function createApiApp(options?: AppBuildOptions): { app: Express; db: Dat
   app.use('/api/v1/commerce', createCommerceRouter(db));
   app.use('/api/v1/payments', createPaymentsRouter(db, piClient));
   app.use('/api/v1/admin', createAdminRouter(db, piClient));
+  app.use('/api/v1/ai', createAiRouter(db, options?.aiAdapter));
 
   // Direct verified ZIP archive downloads
   app.get('/downloads/:filename', (req, res) => {

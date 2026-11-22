@@ -26,6 +26,11 @@ export interface WorkerEnv {
   REQUIRE_MANUAL_REVIEW_ABOVE_STROOPS?: string;
   VITE_API_BASE_URL?: string;
 
+  // AI Intelligence Gateway Configuration
+  AI_PROVIDER?: string;
+  AI_MODEL?: string;
+  AI_BASE_URL?: string;
+
   // Encrypted Cloudflare Worker Secrets (`wrangler secret put`)
   SESSION_SECRET?: string;
   COOKIE_SECRET?: string;
@@ -33,6 +38,8 @@ export interface WorkerEnv {
   CREDENTIAL_ENCRYPTION_KEY?: string;
   CREDENTIAL_ENCRYPTION_LEGACY_KEYS?: string;
   PI_API_KEY?: string;
+  GEMINI_API_KEY?: string;
+  AI_API_KEY?: string;
 
   [key: string]: unknown;
 }

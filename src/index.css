@@ -1,41 +1,41 @@
 @import "tailwindcss";
 
 @theme {
-  --font-display: "Outfit", ui-sans-serif, system-ui, sans-serif;
-  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-display: "Outfit", system-ui, -apple-system, sans-serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 
-  --color-canvas: #0b0d12;
+  --color-canvas: #0B0D12;
   --color-surface: #121620;
-  --color-well: #080a0e;
-  --color-gold: #d4af37;
-  --color-gold-hover: #e5c158;
-  --color-ink: #f1f3f7;
-  --color-ink-muted: #a3acbe;
-  --color-ink-subtle: #7e8799;
+  --color-surface-elevated: #171C28;
+  --color-gold: #D4AF37;
+  --color-gold-hover: #E5C158;
+  --color-ink-primary: #F1F3F7;
+  --color-ink-secondary: #A3ACBE;
+  --color-ink-muted: #7E8799;
 }
 
 @layer base {
   html {
-    font-family: var(--font-sans);
-    background-color: #0b0d12;
-    color: #f1f3f7;
+    background-color: #0B0D12;
+    color: #F1F3F7;
     scroll-behavior: smooth;
-    -webkit-text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
   }
 
   body {
-    background-color: #0b0d12;
-    color: #f1f3f7;
-    overflow-x: clip;
+    font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+    background-color: #0B0D12;
+    color: #F1F3F7;
+    min-height: 100dvh;
+    overflow-x: hidden;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
   }
 
   h1, h2, h3, h4, .font-display {
-    font-family: var(--font-display);
-  }
-
-  .tabular-nums {
-    font-variant-numeric: tabular-nums;
+    font-family: "Outfit", system-ui, -apple-system, sans-serif;
+    letter-spacing: -0.02em;
   }
 
   button:focus-visible,
@@ -43,16 +43,15 @@
   input:focus-visible,
   select:focus-visible,
   textarea:focus-visible {
-    outline: 2px solid #d4af37;
+    outline: 2px solid #D4AF37;
     outline-offset: 2px;
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-    scroll-behavior: auto !important;
-  }
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }

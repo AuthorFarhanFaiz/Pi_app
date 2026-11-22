@@ -1,0 +1,1183 @@
+import { useEffect, useState } from 'react';
+import {
+  CheckCircle2,
+  Download,
+  KeyRound,
+  RefreshCw,
+  Search,
+  Shield,
+  ShieldAlert,
+  ShieldCheck,
+} from 'lucide-react';
+import { PrivacyMask, PrivacyModeToggle } from '../lib/privacy';
+import {
+  AlertBanner,
+  Button,
+  Card,
+  ConfirmDialog,
+  EmptyState,
+  InputField,
+  LoadingGrid,
+  PageHeader,
+  SegmentedTabs,
+  SelectField,
+  StatusText,
+} from '../components/ui';
+import { apiRequest, asArray, type AuthUser, type PageRoute } from '../lib/api';
+import { formatUserError } from '../lib/errors';
+import {
+  formatDateTime,
+  formatInteger,
+  formatPi,
+  humanizeNetworkMode,
+  humanizeRole,
+  humanizeStatus,
+} from '../lib/format';
+import {
+  downloadAuditCsv,
+  type AuditLogEntry,
+  type ChainVerificationResult,
+} from '../lib/portal-types';
+
+type AdminTab = 'kyb' | 'disputes' | 'compliance' | 'environment' | 'audit';
+
+interface ConfigDiagnostics {
+  overallReady: boolean;
+  nodeEnv: string;
+  runtime: { architecture: string; cloudflareWorkersNote: string };
+  piNetwork: {
+    effectiveMode: string;
+    piSdkSandboxMode: boolean;
+    sandboxHarnessActive: boolean;
+    appIdConfigured: boolean;
+    appId: string;
+    serverApiKeyConfigured: boolean;
+    apiBaseUrl: string;
+  };
+  complianceGates: {
+    highValuePaymentsEnabled: boolean;
+    custodialA2uPayoutsEnabled: boolean;
+    mainnetCommercialReady: boolean;
+  };
+  errors: string[];
+  warnings: string[];
+  variables: Array<{
+    name: string;
+    category: string;
+    scope: string;
+    requiredInProduction: boolean;
+    configured: boolean;
+    valid: boolean;
+    status: string;
+    source: string;
+    note: string;
+  }>;
+}
+
+interface ConnectivityResult {
+  reachable: boolean;
+  httpStatus?: number;
+  apiBaseUrl: string;
+  checkedAt: string;
+  note?: string;
+  error?: string;
+}
+
+function statusTone(status: string): 'good' | 'gold' | 'warn' | 'bad' | 'neutral' {
+  const s = status.toUpperCase();
+  if (['VERIFIED', 'RESOLVED_BUYER', 'RESOLVED_MERCHANT', 'COMPLETED', 'CONFIGURED', 'DERIVED'].includes(s)) {
+    return 'good';
+  }
+  if (['PENDING', 'PENDING_REVIEW', 'UNDER_ADMIN_REVIEW', 'OPEN', 'WARNING'].includes(s)) {
+    return 'warn';
+  }
+  if (['REJECTED', 'SUSPENDED', 'HIGH', 'CRITICAL', 'MISSING', 'INVALID'].includes(s)) {
+    return 'bad';
+  }
+  if (['CLOSED', 'DEFAULT'].includes(s)) {
+    return 'neutral';
+  }
+  return 'gold';
+}
+
+export function AdminDashboardPage({
+  user,
+  onNavigate,
+  initialTab,
+}: {
+  user: AuthUser | null;
+  onNavigate: (p: PageRoute, subTab?: string) => void;
+  initialTab?: string;
+}) {
+  const normalizedInitialTab: AdminTab =
+    initialTab === 'disputes' ||
+    initialTab === 'compliance' ||
+    initialTab === 'environment' ||
+    initialTab === 'audit'
+      ? initialTab
+      : 'kyb';
+
+  const [activeTab, setActiveTab] = useState<AdminTab>(normalizedInitialTab);
+  const [data, setData] = useState<Record<string, unknown> | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [err, setErr] = useState('');
+  const [msg, setMsg] = useState('');
+  const [disputeNote, setDisputeNote] = useState<Record<string, string>>({});
+  const [settingReason, setSettingReason] = useState('Routine compliance governance update');
+  const [auditLogsState, setAuditLogsState] = useState<AuditLogEntry[]>([]);
+  const [chainStatus, setChainStatus] = useState<ChainVerificationResult | null>(null);
+  const [auditQuery, setAuditQuery] = useState('');
+  const [auditRoleFilter, setAuditRoleFilter] = useState('');
+  const [auditActionFilter, setAuditActionFilter] = useState('');
+  const [configDiag, setConfigDiag] = useState<ConfigDiagnostics | null>(null);
+  const [connectivityResult, setConnectivityResult] = useState<ConnectivityResult | null>(null);
+  const [probingPi, setProbingPi] = useState(false);
+  const [confirmState, setConfirmState] = useState<{
+    open: boolean;
+    title: string;
+    message: string;
+    confirmLabel: string;
+    danger?: boolean;
+    action: () => Promise<void>;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+
+  const loadOverview = async () => {
+    setErr('');
+    setLoading(true);
+    try {
+      const [r, diagRes] = await Promise.all([
+        apiRequest<Record<string, unknown>>('/api/v1/admin/overview'),
+        apiRequest<ConfigDiagnostics>('/api/v1/admin/config-status').catch(() => null),
+      ]);
+      setData(r);
+      setAuditLogsState(asArray<AuditLogEntry>(r.auditLogs));
+      if (r.chainVerification && typeof r.chainVerification === 'object') {
+        setChainStatus(r.chainVerification as ChainVerificationResult);
+      }
+      if (diagRes) {
+        setConfigDiag(diagRes);
+      }
+    } catch (e) {
+      setErr(formatUserError(e, 'Unable to load the administration overview right now.'));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleProbePiApi = async () => {
+    setErr('');
+    setProbingPi(true);
+    try {
+      const res = await apiRequest<ConnectivityResult>('/api/v1/admin/pi-connectivity-check', {
+        method: 'POST',
+      });
+      setConnectivityResult(res);
+    } catch (e) {
+      setErr(formatUserError(e, 'Unable to reach the Pi Network API check endpoint.'));
+    } finally {
+      setProbingPi(false);
+    }
+  };
+
+  const loadFilteredAuditLogs = async (
+    nextQ = auditQuery,
+    nextRole = auditRoleFilter,
+    nextAction = auditActionFilter
+  ) => {
+    try {
+      const params = new URLSearchParams();
+      if (nextQ.trim()) params.set('q', nextQ.trim());
+      if (nextRole) params.set('actorRole', nextRole);
+      if (nextAction) params.set('action', nextAction);
+      const res = await apiRequest<{
+        logs?: AuditLogEntry[];
+        chainVerification?: ChainVerificationResult;
+      }>(`/api/v1/admin/audit-logs?${params.toString()}`);
+      setAuditLogsState(asArray<AuditLogEntry>(res.logs));
+      if (res.chainVerification) setChainStatus(res.chainVerification);
+    } catch (e) {
+      setErr(formatUserError(e));
+    }
+  };
+
+  useEffect(() => {
+    if (user && (user.role === 'ADMIN' || user.role === 'SUPER_ADMIN')) {
+      void loadOverview();
+    }
+  }, [user]);
+
+  useEffect(() => {
+    if (
+      initialTab === 'kyb' ||
+      initialTab === 'disputes' ||
+      initialTab === 'compliance' ||
+      initialTab === 'environment' ||
+      initialTab === 'audit'
+    ) {
+      setActiveTab(initialTab);
+    }
+  }, [initialTab]);
+
+  if (!user || (user.role !== 'ADMIN' && user.role !== 'SUPER_ADMIN')) {
+    return (
+      <div className="mx-auto max-w-2xl px-4 sm:px-6 py-20 text-center space-y-4">
+        <Shield className="mx-auto h-8 w-8 text-[#7E8799]" />
+        <h1 className="font-display text-2xl font-bold text-[#F1F3F7]">
+          Administrator Access Restricted
+        </h1>
+        <p className="text-sm text-[#A3ACBE]">
+          Only signed-in administrators or super admins can inspect merchant approvals, disputes,
+          risk alerts, and compliance logs.
+        </p>
+        <Button type="button" onClick={() => onNavigate('register', 'login')}>
+          Sign In as Administrator
+        </Button>
+      </div>
+    );
+  }
+
+  const overview = (
+    data?.overview && typeof data.overview === 'object' ? data.overview : {}
+  ) as Record<string, string | number>;
+  const merchants = asArray<Record<string, unknown>>(data?.merchants);
+  const riskAlerts = asArray<Record<string, unknown>>(data?.riskAlerts);
+  const disputes = asArray<Record<string, unknown>>(data?.disputes);
+  const auditLogs =
+    auditLogsState.length > 0 ? auditLogsState : asArray<AuditLogEntry>(data?.auditLogs);
+  const settings = asArray<Record<string, unknown>>(data?.systemSettings);
+
+  const pendingMerchantsCount = merchants.filter(
+    (m) => String(m.verification_status || '').toUpperCase() === 'PENDING_REVIEW'
+  ).length;
+  const openDisputesCount = disputes.filter(
+    (d) => !String(d.status || '').startsWith('RESOLVED') && String(d.status || '') !== 'CLOSED'
+  ).length;
+  const openRiskCount = riskAlerts.filter((r) => !r.resolved).length;
+
+  const handleReviewMerchant = async (
+    id: string,
+    decision: 'VERIFIED' | 'REJECTED' | 'SUSPENDED'
+  ) => {
+    setErr('');
+    setMsg('');
+    try {
+      await apiRequest(`/api/v1/admin/merchants/${id}/review`, {
+        method: 'POST',
+        body: JSON.stringify({ decision, notes: `Admin ${decision} via Admin Console` }),
+      });
+      setMsg(`Merchant application updated to ${humanizeStatus(decision)}.`);
+      await loadOverview();
+    } catch (e) {
+      setErr(formatUserError(e));
+    }
+  };
+
+  const handleResolveDispute = async (
+    id: string,
+    status: 'UNDER_ADMIN_REVIEW' | 'RESOLVED_BUYER' | 'RESOLVED_MERCHANT' | 'CLOSED'
+  ) => {
+    const notes = (disputeNote[id] || `Admin updated dispute to ${status}`).trim();
+    if (notes.length < 5) {
+      setErr('Please enter at least 5 characters of arbitration notes before saving.');
+      return;
+    }
+    setErr('');
+    setMsg('');
+    try {
+      await apiRequest(`/api/v1/admin/disputes/${encodeURIComponent(id)}/resolve`, {
+        method: 'POST',
+        body: JSON.stringify({ status, resolutionNotes: notes }),
+      });
+      setMsg(`Dispute ${id} updated to ${humanizeStatus(status)}.`);
+      await loadOverview();
+    } catch (e) {
+      setErr(formatUserError(e));
+    }
+  };
+
+  const handleResolveRisk = async (id: string) => {
+    setErr('');
+    setMsg('');
+    try {
+      await apiRequest(`/api/v1/admin/risk-events/${encodeURIComponent(id)}/resolve`, {
+        method: 'POST',
+        body: JSON.stringify({ notes: 'Reviewed and cleared via Admin Risk Console' }),
+      });
+      setMsg(`Risk alert ${id} marked resolved.`);
+      await loadOverview();
+    } catch (e) {
+      setErr(formatUserError(e));
+    }
+  };
+
+  const handleToggleSetting = async (
+    key: string,
+    currentValue: string,
+    explicitNextValue?: string
+  ) => {
+    setErr('');
+    setMsg('');
+    let nextValue = explicitNextValue ?? currentValue;
+    if (!explicitNextValue) {
+      if (currentValue === 'true' || currentValue === 'false') {
+        nextValue = currentValue === 'true' ? 'false' : 'true';
+      } else if (key === 'pi_network_mode') {
+        nextValue = currentValue === 'testnet_sandbox' ? 'testnet_live' : 'testnet_sandbox';
+      } else {
+        return;
+      }
+    }
+
+    try {
+      await apiRequest('/api/v1/admin/settings', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          key,
+          value: nextValue,
+          reason:
+            settingReason.trim().length >= 5
+              ? settingReason.trim()
+              : 'Admin Console governance change',
+        }),
+      });
+      setMsg(`Updated setting "${key}" to "${nextValue}".`);
+      await loadOverview();
+    } catch (e) {
+      setErr(formatUserError(e));
+    }
+  };
+
+  return (
+    <div className="mx-auto max-w-7xl space-y-6 px-4 sm:px-6 py-8 sm:py-12">
+      <PageHeader
+        eyebrow="Platform Governance & Audit"
+        title="Admin Control Panel"
+        subtitle="Verify business applications, arbitrate buyer–merchant disputes, audit payment safety settings, and inspect the cryptographic audit trail."
+        breadcrumbs={[
+          { label: 'Home', page: 'home' },
+          { label: 'Admin Console' },
+        ]}
+        onNavigate={onNavigate}
+        actions={
+          <div className="flex items-center gap-2">
+            <PrivacyModeToggle />
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={loading}
+              onClick={() => void loadOverview()}
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+              Refresh
+            </Button>
+          </div>
+        }
+      />
+
+      {err && (
+        <AlertBanner
+          variant="error"
+          message={err}
+          onRetry={loadOverview}
+          onDismiss={() => setErr('')}
+        />
+      )}
+      {msg && <AlertBanner variant="success" message={msg} onDismiss={() => setMsg('')} />}
+
+      <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
+        <Card>
+          <div className="text-xs text-[#9AA3B5]">Verified Merchants</div>
+          <div className="mt-1 font-mono text-xl font-semibold text-[#F1F3F7] tabular-nums">
+            {formatInteger(overview.verifiedMerchants ?? 0)} /{' '}
+            {formatInteger(overview.totalMerchants ?? 0)}
+          </div>
+        </Card>
+        <Card>
+          <div className="text-xs text-[#9AA3B5]">Completed Volume</div>
+          <div className="mt-1 font-mono text-xl font-semibold text-[#D4AF37] tabular-nums">
+            <PrivacyMask>{formatPi(overview.transactionVolumePi ?? 0)}</PrivacyMask>
+          </div>
+        </Card>
+        <Card>
+          <div className="text-xs text-[#9AA3B5]">Platform Fees Earned</div>
+          <div className="mt-1 font-mono text-xl font-semibold text-[#F1F3F7] tabular-nums">
+            <PrivacyMask>{formatPi(overview.commissionRevenuePi ?? 0)}</PrivacyMask>
+          </div>
+        </Card>
+        <Card>
+          <div className="text-xs text-[#9AA3B5]">Monthly Recurring Plan Value</div>
+          <div className="mt-1 font-mono text-xl font-semibold text-[#F1F3F7] tabular-nums">
+            <PrivacyMask>${overview.subscriptionMrrUsd ?? '0.00'}</PrivacyMask>
+          </div>
+        </Card>
+      </div>
+
+      <SegmentedTabs
+        ariaLabel="Admin governance sections"
+        activeId={activeTab}
+        onChange={(id) => setActiveTab(id as AdminTab)}
+        tabs={[
+          {
+            id: 'kyb',
+            label: 'Merchant Approvals',
+            count: pendingMerchantsCount > 0 ? pendingMerchantsCount : merchants.length,
+          },
+          { id: 'disputes', label: 'Disputes', count: openDisputesCount },
+          { id: 'compliance', label: 'Safety & Risk', count: openRiskCount },
+          { id: 'environment', label: 'Pi & Env Status' },
+          { id: 'audit', label: 'Audit Trail', count: auditLogs.length },
+        ]}
+      />
+
+      {loading && !data ? (
+        <LoadingGrid rows={3} />
+      ) : (
+        <>
+          {activeTab === 'kyb' && (
+            <Card className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">
+                    Merchant Verification Queue
+                  </h2>
+                  <p className="text-xs text-[#9AA3B5]">
+                    Approve legitimate businesses or suspend accounts that violate marketplace rules.
+                  </p>
+                </div>
+                <StatusText tone="neutral">
+                  {formatInteger(merchants.length)} registered merchants
+                </StatusText>
+              </div>
+
+              {merchants.length === 0 ? (
+                <EmptyState
+                  title="No merchants registered yet"
+                  description="New business signups and verification submissions will appear here for review."
+                />
+              ) : (
+                <>
+                  {/* Mobile cards */}
+                  <div className="space-y-3 md:hidden">
+                    {merchants.map((m) => {
+                      const status = String(m.verification_status || '');
+                      return (
+                        <div
+                          key={String(m.id)}
+                          className="rounded-lg border border-white/10 bg-[#0B0D12] p-4 space-y-3 text-xs"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <div className="font-semibold text-[#F1F3F7]">
+                                {String(m.business_name)}
+                              </div>
+                              <div className="text-[#9AA3B5]">{String(m.country)}</div>
+                            </div>
+                            <StatusText tone={statusTone(status)}>
+                              {humanizeStatus(status)}
+                            </StatusText>
+                          </div>
+                          <div className="font-mono text-[11px] text-[#7E8799]">
+                            Doc Ref: {String(m.latest_kyb_doc || 'Not submitted')}
+                          </div>
+                          <div className="grid grid-cols-3 gap-2 pt-1">
+                            <Button
+                              type="button"
+                              size="sm"
+                              onClick={() => handleReviewMerchant(String(m.id), 'VERIFIED')}
+                            >
+                              Approve
+                            </Button>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="danger"
+                              onClick={() =>
+                                setConfirmState({
+                                  open: true,
+                                  title: 'Decline Merchant Verification',
+                                  message: `Decline verification for ${String(m.business_name)}?`,
+                                  confirmLabel: 'Decline',
+                                  danger: true,
+                                  action: () => handleReviewMerchant(String(m.id), 'REJECTED'),
+                                })
+                              }
+                            >
+                              Decline
+                            </Button>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="secondary"
+                              onClick={() =>
+                                setConfirmState({
+                                  open: true,
+                                  title: 'Suspend Merchant Account',
+                                  message: `Suspend ${String(m.business_name)}? Storefront checkouts and API keys will pause until reinstated.`,
+                                  confirmLabel: 'Suspend',
+                                  danger: true,
+                                  action: () => handleReviewMerchant(String(m.id), 'SUSPENDED'),
+                                })
+                              }
+                            >
+                              Suspend
+                            </Button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Desktop table */}
+                  <div className="hidden md:block overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="border-b border-white/10 text-[#9AA3B5]">
+                        <tr>
+                          <th className="py-2.5 pr-4">Business</th>
+                          <th className="py-2.5 pr-4">Country</th>
+                          <th className="py-2.5 pr-4">Verification Status</th>
+                          <th className="py-2.5 pr-4">Verification Reference</th>
+                          <th className="py-2.5 text-right">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/5">
+                        {merchants.map((m) => {
+                          const status = String(m.verification_status || '');
+                          return (
+                            <tr key={String(m.id)}>
+                              <td className="py-3 pr-4 font-medium text-[#F1F3F7]">
+                                {String(m.business_name)}
+                              </td>
+                              <td className="py-3 pr-4 text-[#9AA3B5]">{String(m.country)}</td>
+                              <td className="py-3 pr-4">
+                                <StatusText tone={statusTone(status)}>
+                                  {humanizeStatus(status)}
+                                </StatusText>
+                              </td>
+                              <td className="py-3 pr-4 font-mono text-[#9AA3B5]">
+                                {String(m.latest_kyb_doc || '—')}
+                              </td>
+                              <td className="py-3 text-right space-x-3 whitespace-nowrap">
+                                <button
+                                  type="button"
+                                  onClick={() => handleReviewMerchant(String(m.id), 'VERIFIED')}
+                                  className="text-emerald-300 hover:underline cursor-pointer font-medium"
+                                >
+                                  Approve
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setConfirmState({
+                                      open: true,
+                                      title: 'Decline Merchant Verification',
+                                      message: `Decline verification for ${String(m.business_name)}?`,
+                                      confirmLabel: 'Decline',
+                                      danger: true,
+                                      action: () =>
+                                        handleReviewMerchant(String(m.id), 'REJECTED'),
+                                    })
+                                  }
+                                  className="text-red-300 hover:underline cursor-pointer font-medium"
+                                >
+                                  Decline
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setConfirmState({
+                                      open: true,
+                                      title: 'Suspend Merchant Account',
+                                      message: `Suspend ${String(m.business_name)}? Storefront checkouts and API keys will pause until reinstated.`,
+                                      confirmLabel: 'Suspend Merchant',
+                                      danger: true,
+                                      action: () =>
+                                        handleReviewMerchant(String(m.id), 'SUSPENDED'),
+                                    })
+                                  }
+                                  className="text-amber-300 hover:underline cursor-pointer font-medium"
+                                >
+                                  Suspend
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )}
+            </Card>
+          )}
+
+          {activeTab === 'disputes' && (
+            <Card className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">
+                    Buyer &amp; Merchant Dispute Arbitration
+                  </h2>
+                  <p className="text-xs text-[#9AA3B5]">
+                    Inspect buyer claims and seller responses, record arbitration notes, and issue a
+                    final resolution.
+                  </p>
+                </div>
+                <StatusText tone="neutral">{formatInteger(disputes.length)} total disputes</StatusText>
+              </div>
+
+              {disputes.length === 0 ? (
+                <EmptyState
+                  icon={<CheckCircle2 className="h-7 w-7 text-emerald-300" />}
+                  title="No disputes on record"
+                  description="When a shopper opens an order dispute, it appears here for arbitration."
+                />
+              ) : (
+                <div className="divide-y divide-white/10">
+                  {disputes.map((d) => {
+                    const status = String(d.status || '');
+                    const id = String(d.id);
+                    return (
+                      <div key={id} className="py-4 space-y-3 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="font-mono text-[#F1F3F7]">
+                            <PrivacyMask>{String(d.order_reference)}</PrivacyMask> ·{' '}
+                            {String(d.business_name)} · {humanizeStatus(d.reason_category)}
+                          </div>
+                          <StatusText tone={statusTone(status)}>
+                            {humanizeStatus(status)}
+                          </StatusText>
+                        </div>
+                        <div className="text-sm text-[#D1D7E3] leading-relaxed">
+                          {String(d.description)}
+                        </div>
+                        {Boolean(d.merchant_response) && (
+                          <div className="rounded-md border border-emerald-500/25 bg-[#0B0D12] p-3 text-emerald-200">
+                            <span className="font-semibold">Merchant response:</span>{' '}
+                            {String(d.merchant_response)}
+                          </div>
+                        )}
+                        <div className="flex flex-col gap-2 sm:flex-row sm:items-center pt-1">
+                          <input
+                            aria-label={`Arbitration notes for ${String(d.order_reference)}`}
+                            placeholder="Write admin arbitration notes (min 5 characters)..."
+                            value={disputeNote[id] || ''}
+                            onChange={(e) =>
+                              setDisputeNote((prev) => ({
+                                ...prev,
+                                [id]: e.target.value,
+                              }))
+                            }
+                            className="flex-1 min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7]"
+                          />
+                          <div className="flex flex-wrap gap-2">
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="secondary"
+                              onClick={() => handleResolveDispute(id, 'UNDER_ADMIN_REVIEW')}
+                            >
+                              Mark In Review
+                            </Button>
+                            <Button
+                              type="button"
+                              size="sm"
+                              onClick={() => handleResolveDispute(id, 'RESOLVED_BUYER')}
+                            >
+                              Favor Buyer
+                            </Button>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="secondary"
+                              onClick={() => handleResolveDispute(id, 'RESOLVED_MERCHANT')}
+                            >
+                              Favor Merchant
+                            </Button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </Card>
+          )}
+
+          {activeTab === 'compliance' && (
+            <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+              <Card className="space-y-4">
+                <div>
+                  <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">
+                    System Safety &amp; Network Controls
+                  </h2>
+                  <p className="text-xs text-[#9AA3B5]">
+                    Every governance change requires a documented reason and is appended to the
+                    immutable audit chain.
+                  </p>
+                </div>
+
+                <InputField
+                  label="Audit Reason for Setting Change"
+                  placeholder="Explain why this setting is changing"
+                  value={settingReason}
+                  onChange={(e) => setSettingReason(e.target.value)}
+                />
+
+                <div className="divide-y divide-white/5 text-xs">
+                  {settings.map((s) => {
+                    const k = String(s.key);
+                    const v = String(s.value);
+                    const toggleable = v === 'true' || v === 'false';
+                    return (
+                      <div key={k} className="flex items-center justify-between py-3 gap-3">
+                        <div className="min-w-0">
+                          <div className="font-mono text-[#F1F3F7] truncate">{k}</div>
+                          {k === 'pi_network_mode' && (
+                            <div className="text-[11px] text-[#7E8799]">
+                              {humanizeNetworkMode(v)}
+                            </div>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {k === 'pi_network_mode' ? (
+                            <select
+                              aria-label="Pi network mode"
+                              value={v}
+                              onChange={(e) => {
+                                const targetMode = e.target.value;
+                                setConfirmState({
+                                  open: true,
+                                  title: `Switch Network Mode to ${humanizeNetworkMode(targetMode)}`,
+                                  message: `Switch pi_network_mode from "${v}" to "${targetMode}"? Live Testnet and Mainnet modes require valid server PI_API_KEY configuration and turn off sandbox checkout helpers.`,
+                                  confirmLabel: `Switch to ${targetMode}`,
+                                  danger: targetMode === 'mainnet',
+                                  action: () => handleToggleSetting(k, v, targetMode),
+                                });
+                              }}
+                              className="min-h-[38px] rounded-md border border-white/15 bg-[#0B0D12] px-2.5 py-1.5 font-mono text-xs text-[#D4AF37]"
+                            >
+                              <option value="testnet_sandbox">testnet_sandbox</option>
+                              <option value="testnet_live">testnet_live</option>
+                              <option value="mainnet">mainnet</option>
+                            </select>
+                          ) : (
+                            <>
+                              <StatusText tone={v === 'true' ? 'good' : 'neutral'}>
+                                {v === 'true' ? 'Enabled' : v === 'false' ? 'Locked / Off' : v}
+                              </StatusText>
+                              {toggleable && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="secondary"
+                                  onClick={() =>
+                                    setConfirmState({
+                                      open: true,
+                                      title: `Change Compliance Control: ${k}`,
+                                      message: `Toggle system compliance setting "${k}" from "${v}"? This action is recorded in the immutable SHA-256 admin audit log.`,
+                                      confirmLabel: 'Apply Governance Change',
+                                      danger: v === 'false',
+                                      action: () => handleToggleSetting(k, v),
+                                    })
+                                  }
+                                >
+                                  Toggle
+                                </Button>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </Card>
+
+              <Card className="space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <ShieldAlert className="h-4 w-4 text-amber-300" />
+                    <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">
+                      Transaction Risk Alerts
+                    </h2>
+                  </div>
+                  <StatusText tone={openRiskCount > 0 ? 'warn' : 'good'}>
+                    {openRiskCount} active alerts
+                  </StatusText>
+                </div>
+
+                {riskAlerts.length === 0 ? (
+                  <EmptyState
+                    icon={<ShieldCheck className="h-7 w-7 text-emerald-300" />}
+                    title="No flagged risk events"
+                    description="Automated checks review order velocity, amounts, and account signals in real time."
+                  />
+                ) : (
+                  <div className="divide-y divide-white/5 text-xs max-h-96 overflow-y-auto">
+                    {riskAlerts.map((r) => (
+                      <div key={String(r.id)} className="flex items-center justify-between gap-3 py-3">
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex items-center gap-2 font-mono text-[#F1F3F7]">
+                            <StatusText tone={statusTone(String(r.risk_level))}>
+                              {humanizeStatus(r.risk_level)}
+                            </StatusText>
+                            <span className="text-[#9AA3B5]">Score {String(r.risk_score)}</span>
+                          </div>
+                          <div className="text-[11px] text-[#9AA3B5] break-words">
+                            {String(r.reasons_json)}
+                          </div>
+                        </div>
+                        {r.resolved ? (
+                          <StatusText tone="good">Resolved</StatusText>
+                        ) : (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="secondary"
+                            onClick={() => handleResolveRisk(String(r.id))}
+                          >
+                            Mark Resolved
+                          </Button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </Card>
+            </div>
+          )}
+
+          {activeTab === 'environment' && configDiag && (
+            <Card className="space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <KeyRound className="h-4 w-4 text-[#D4AF37]" />
+                    <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">
+                      Production Environment &amp; Live Pi Configuration Audit
+                    </h2>
+                  </div>
+                  <p className="text-xs text-[#9AA3B5]">
+                    Server-side secret-free status across {configDiag.variables.length} environment
+                    variables. No secret values are ever sent to browsers.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-3">
+                  <StatusText tone={configDiag.overallReady ? 'good' : 'warn'}>
+                    {configDiag.overallReady
+                      ? 'Configuration Validated'
+                      : `${configDiag.errors.length} Action Required`}
+                  </StatusText>
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={probingPi}
+                    onClick={handleProbePiApi}
+                  >
+                    {probingPi ? 'Checking...' : 'Check Pi API Host'}
+                  </Button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs">
+                <div className="rounded-lg border border-white/10 bg-[#0B0D12] p-3.5">
+                  <div className="text-[#9AA3B5]">Pi Network Mode</div>
+                  <div className="mt-1 font-medium text-[#D4AF37]">
+                    {humanizeNetworkMode(configDiag.piNetwork.effectiveMode)}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-white/10 bg-[#0B0D12] p-3.5">
+                  <div className="text-[#9AA3B5]">Pi App ID</div>
+                  <div className="mt-1 font-mono text-[#F1F3F7] truncate">
+                    {configDiag.piNetwork.appIdConfigured
+                      ? configDiag.piNetwork.appId
+                      : 'Not configured'}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-white/10 bg-[#0B0D12] p-3.5">
+                  <div className="text-[#9AA3B5]">Pi Server API Key</div>
+                  <div className="mt-1">
+                    <StatusText
+                      tone={configDiag.piNetwork.serverApiKeyConfigured ? 'good' : 'warn'}
+                    >
+                      {configDiag.piNetwork.serverApiKeyConfigured
+                        ? 'Configured (Server Only)'
+                        : 'Not Configured'}
+                    </StatusText>
+                  </div>
+                </div>
+                <div className="rounded-lg border border-white/10 bg-[#0B0D12] p-3.5">
+                  <div className="text-[#9AA3B5]">Mainnet Gate</div>
+                  <div className="mt-1">
+                    <StatusText
+                      tone={configDiag.complianceGates.mainnetCommercialReady ? 'good' : 'neutral'}
+                    >
+                      {configDiag.complianceGates.mainnetCommercialReady
+                        ? 'Enabled'
+                        : 'Safely Gated (Testnet)'}
+                    </StatusText>
+                  </div>
+                </div>
+              </div>
+
+              {connectivityResult && (
+                <AlertBanner
+                  variant={connectivityResult.reachable ? 'success' : 'error'}
+                  message={
+                    connectivityResult.reachable
+                      ? `Live Pi API reachable (${connectivityResult.apiBaseUrl} -> HTTP ${connectivityResult.httpStatus}): ${connectivityResult.note || 'Connected'}`
+                      : `Probe failed (${connectivityResult.apiBaseUrl}): ${connectivityResult.error}`
+                  }
+                />
+              )}
+
+              <div className="rounded-lg border border-white/10 bg-[#0B0D12] p-3.5 text-xs text-[#A3ACBE]">
+                <strong className="text-[#F1F3F7]">Deployment Architecture:</strong>{' '}
+                {configDiag.runtime.cloudflareWorkersNote}
+              </div>
+
+              {(configDiag.errors.length > 0 || configDiag.warnings.length > 0) && (
+                <div className="space-y-2">
+                  {configDiag.errors.map((er) => (
+                    <AlertBanner key={er} variant="error" message={er} />
+                  ))}
+                  {configDiag.warnings.map((w) => (
+                    <AlertBanner key={w} variant="warning" message={w} />
+                  ))}
+                </div>
+              )}
+
+              <div className="overflow-x-auto max-h-80 overflow-y-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-white/10 text-[#9AA3B5]">
+                    <tr>
+                      <th className="py-2 pr-3">Variable</th>
+                      <th className="py-2 pr-3">Scope</th>
+                      <th className="py-2 pr-3">Status</th>
+                      <th className="py-2 pr-3">Source</th>
+                      <th className="py-2">Usage &amp; Validation</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/5">
+                    {configDiag.variables.map((v) => (
+                      <tr key={v.name}>
+                        <td className="py-2.5 pr-3 font-mono text-[#F1F3F7] whitespace-nowrap">
+                          {v.name}
+                        </td>
+                        <td className="py-2.5 pr-3 font-mono text-[11px] text-[#9AA3B5] whitespace-nowrap">
+                          {v.scope}
+                        </td>
+                        <td className="py-2.5 pr-3 whitespace-nowrap">
+                          <StatusText tone={statusTone(v.status)}>{v.status}</StatusText>
+                        </td>
+                        <td className="py-2.5 pr-3 font-mono text-[11px] text-[#9AA3B5] whitespace-nowrap">
+                          {v.source}
+                        </td>
+                        <td className="py-2.5 text-[#D1D7E3]">{v.note}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </Card>
+          )}
+
+          {activeTab === 'environment' && !configDiag && (
+            <EmptyState
+              title="Environment diagnostics unavailable"
+              description="Click Refresh above to re-fetch server configuration diagnostics."
+              actionLabel="Retry Audit Check"
+              onAction={() => void loadOverview()}
+            />
+          )}
+
+          {activeTab === 'audit' && (
+            <Card className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <ShieldCheck className="h-4 w-4 text-[#D4AF37]" />
+                    <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">
+                      Immutable Platform Audit Trail
+                    </h2>
+                  </div>
+                  {chainStatus && (
+                    <StatusText tone={chainStatus.valid ? 'good' : 'bad'}>
+                      {chainStatus.valid
+                        ? `SHA-256 hash chain verified · ${chainStatus.verifiedEntries}/${chainStatus.totalEntries} entries intact`
+                        : `Integrity warning: broken hash chain at ${chainStatus.brokenEntryId}`}
+                    </StatusText>
+                  )}
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => downloadAuditCsv('platform-immutable-audit-trail.csv', auditLogs)}
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Export Audit CSV
+                </Button>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-4 items-end">
+                <div className="sm:col-span-2 relative">
+                  <label className="block space-y-1.5">
+                    <span className="block text-xs font-medium text-[#A3ACBE]">
+                      Search Logs
+                    </span>
+                    <div className="relative">
+                      <Search className="pointer-events-none absolute left-3 top-3.5 h-4 w-4 text-[#7E8799]" />
+                      <input
+                        placeholder="Search user ID, IP address, or change description..."
+                        value={auditQuery}
+                        onChange={(e) => {
+                          setAuditQuery(e.target.value);
+                          void loadFilteredAuditLogs(
+                            e.target.value,
+                            auditRoleFilter,
+                            auditActionFilter
+                          );
+                        }}
+                        className="w-full min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] pl-9 pr-3 py-2 text-sm text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
+                      />
+                    </div>
+                  </label>
+                </div>
+
+                <SelectField
+                  label="Actor Role"
+                  value={auditRoleFilter}
+                  onChange={(e) => {
+                    setAuditRoleFilter(e.target.value);
+                    void loadFilteredAuditLogs(auditQuery, e.target.value, auditActionFilter);
+                  }}
+                >
+                  <option value="">All Roles</option>
+                  <option value="SUPER_ADMIN">Super Admin</option>
+                  <option value="ADMIN">Administrator</option>
+                  <option value="MERCHANT">Merchant</option>
+                  <option value="BUYER">Shopper</option>
+                </SelectField>
+
+                <SelectField
+                  label="Action Type"
+                  value={auditActionFilter}
+                  onChange={(e) => {
+                    setAuditActionFilter(e.target.value);
+                    void loadFilteredAuditLogs(auditQuery, auditRoleFilter, e.target.value);
+                  }}
+                >
+                  <option value="">All Actions</option>
+                  {Array.from(new Set(auditLogs.map((l) => String(l.action)))).map((act) => (
+                    <option key={act} value={act}>
+                      {act}
+                    </option>
+                  ))}
+                </SelectField>
+              </div>
+
+              {/* Mobile cards */}
+              <div className="space-y-3 md:hidden">
+                {auditLogs.map((log) => (
+                  <div
+                    key={String(log.id)}
+                    className="rounded-lg border border-white/10 bg-[#0B0D12] p-3.5 space-y-1.5 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-[#D4AF37]">{String(log.action)}</span>
+                      <span className="text-[11px] text-[#7E8799]">
+                        {formatDateTime(log.created_at)}
+                      </span>
+                    </div>
+                    <div className="text-[#D1D7E3]">
+                      {String(log.nature_of_change || `${log.entity_type}:${log.entity_id}`)}
+                    </div>
+                    <div className="flex flex-wrap gap-x-3 text-[11px] text-[#9AA3B5]">
+                      <span>{humanizeRole(log.actor_role)}</span>
+                      <span>IP: {String(log.ip_address || '—')}</span>
+                      {log.entry_hash && (
+                        <span className="font-mono text-emerald-300">
+                          Hash: {String(log.entry_hash).slice(0, 10)}...
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Desktop table */}
+              <div className="hidden md:block overflow-x-auto max-h-96 overflow-y-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-white/10 text-[#9AA3B5]">
+                    <tr>
+                      <th className="py-2.5 pr-3">Timestamp</th>
+                      <th className="py-2.5 pr-3">Actor</th>
+                      <th className="py-2.5 pr-3">IP Address</th>
+                      <th className="py-2.5 pr-3">Action</th>
+                      <th className="py-2.5 pr-3">Details</th>
+                      <th className="py-2.5">Hash Proof</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/5">
+                    {auditLogs.map((log) => (
+                      <tr key={String(log.id)}>
+                        <td className="py-2.5 pr-3 font-mono text-[11px] text-[#7E8799] whitespace-nowrap">
+                          {formatDateTime(log.created_at)}
+                        </td>
+                        <td className="py-2.5 pr-3 whitespace-nowrap">
+                          <div className="text-[#F1F3F7]">
+                            {humanizeRole(log.actor_role || 'SYSTEM')}
+                          </div>
+                          <div className="font-mono text-[10px] text-[#7E8799]">
+                            {String(log.actor_user_id || 'SYSTEM').slice(0, 16)}
+                          </div>
+                        </td>
+                        <td className="py-2.5 pr-3 font-mono text-[#9AA3B5] whitespace-nowrap">
+                          {String(log.ip_address || '—')}
+                        </td>
+                        <td className="py-2.5 pr-3 font-mono text-[#D4AF37] whitespace-nowrap">
+                          {String(log.action)}
+                        </td>
+                        <td className="py-2.5 pr-3 text-[#D1D7E3]">
+                          <div>
+                            {String(log.nature_of_change || `${log.entity_type}:${log.entity_id}`)}
+                          </div>
+                          <div className="font-mono text-[10px] text-[#7E8799]">
+                            {String(log.entity_type)}:{String(log.entity_id).slice(0, 18)}
+                          </div>
+                        </td>
+                        <td className="py-2.5 font-mono text-[10px] text-emerald-300 whitespace-nowrap">
+                          {log.entry_hash ? `${String(log.entry_hash).slice(0, 12)}...` : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </Card>
+          )}
+        </>
+      )}
+
+      <ConfirmDialog
+        open={Boolean(confirmState?.open)}
+        title={confirmState?.title || ''}
+        message={confirmState?.message || ''}
+        confirmLabel={confirmState?.confirmLabel}
+        danger={confirmState?.danger}
+        busy={confirmBusy}
+        onCancel={() => setConfirmState(null)}
+        onConfirm={() => {
+          if (!confirmState) return;
+          setConfirmBusy(true);
+          void confirmState.action().finally(() => {
+            setConfirmBusy(false);
+            setConfirmState(null);
+          });
+        }}
+      />
+    </div>
+  );
+}

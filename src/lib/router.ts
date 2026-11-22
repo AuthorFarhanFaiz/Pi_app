@@ -6,25 +6,26 @@ export interface RouteMatch {
 }
 
 const ROUTE_TITLES: Record<PageRoute, string> = {
-  home: 'PI TRADE CONNECT — Global Commerce & Pi Payment Integration Network',
-  explore: 'Explore Ecosystems — PI TRADE CONNECT',
-  'how-it-works': 'How It Works — PI TRADE CONNECT',
-  listings: 'Marketplace & Live Catalog — PI TRADE CONNECT',
-  woocommerce: 'WooCommerce Plugin — PI TRADE CONNECT',
-  'api-docs': 'Developers & REST SDK Reference — PI TRADE CONNECT',
-  pricing: 'Merchant Plans & Fee Calculator — PI TRADE CONNECT',
-  register: 'Account & Merchant Access — PI TRADE CONNECT',
-  checkout: 'Pi Payment Checkout — PI TRADE CONNECT',
-  confirmation: 'Payment Confirmation Receipt — PI TRADE CONNECT',
-  transactions: 'Transactions, Disputes & Invoices — PI TRADE CONNECT',
-  'merchant-dashboard': 'Merchant Portal — PI TRADE CONNECT',
-  admin: 'Admin Control Panel — PI TRADE CONNECT',
-  security: 'Security & Risk Governance — PI TRADE CONNECT',
-  help: 'Help Center & Operational FAQ — PI TRADE CONNECT',
-  privacy: 'Privacy Policy — PI TRADE CONNECT',
-  terms: 'Terms of Service — PI TRADE CONNECT',
-  contact: 'Contact & Integration Support — PI TRADE CONNECT',
-  'not-found': 'Page Not Found — PI TRADE CONNECT',
+  home: 'TRADE CONNECT PI — Buy, Sell & Connect Stores with Pi',
+  ai: 'TRADE CONNECT AI — Intelligent Commerce Assistant — TRADE CONNECT PI',
+  explore: 'Explore Categories & Store Integrations — TRADE CONNECT PI',
+  'how-it-works': 'How It Works — TRADE CONNECT PI',
+  listings: 'Marketplace & Buyer Requests — TRADE CONNECT PI',
+  woocommerce: 'WooCommerce Pi Payment Plugin — TRADE CONNECT PI',
+  'api-docs': 'Developers & REST SDK Reference — TRADE CONNECT PI',
+  pricing: 'Merchant Plans & Fee Calculator — TRADE CONNECT PI',
+  register: 'Account & Sign In — TRADE CONNECT PI',
+  checkout: 'Pi Payment Checkout — TRADE CONNECT PI',
+  confirmation: 'Payment Receipt — TRADE CONNECT PI',
+  transactions: 'Orders, Receipts, Disputes & Invoices — TRADE CONNECT PI',
+  'merchant-dashboard': 'Merchant Portal — TRADE CONNECT PI',
+  admin: 'Admin Control Panel — TRADE CONNECT PI',
+  security: 'Security & Buyer Protection — TRADE CONNECT PI',
+  help: 'Help Center & Guides — TRADE CONNECT PI',
+  privacy: 'Privacy Policy — TRADE CONNECT PI',
+  terms: 'Terms of Service — TRADE CONNECT PI',
+  contact: 'Contact & Support — TRADE CONNECT PI',
+  'not-found': 'Page Not Found — TRADE CONNECT PI',
 };
 
 export function getRouteTitle(page: PageRoute): string {
@@ -35,19 +36,31 @@ export function parsePathToRoute(pathname: string, search = ''): RouteMatch {
   const clean = pathname.replace(/\/+$/, '') || '/';
   const params = new URLSearchParams(search);
   const tabParam = params.get('tab') || undefined;
+  const catParam = params.get('cat') || undefined;
 
   switch (clean) {
     case '/':
     case '/home':
       return { page: 'home' };
+    case '/ai':
+    case '/assistant':
+    case '/ai-assistant':
+      return { page: 'ai', subTab: tabParam };
     case '/explore':
-      return { page: 'explore' };
+    case '/categories':
+      return { page: 'explore', subTab: clean === '/categories' ? 'categories' : undefined };
     case '/how-it-works':
       return { page: 'how-it-works' };
     case '/marketplace':
     case '/live-catalog':
     case '/catalog':
-      return { page: 'listings', subTab: tabParam === 'matching' ? 'matching' : 'catalog' };
+      if (tabParam === 'matching') {
+        return { page: 'listings', subTab: 'matching' };
+      }
+      if (catParam) {
+        return { page: 'listings', subTab: `cat:${catParam}` };
+      }
+      return { page: 'listings', subTab: 'catalog' };
     case '/matching':
     case '/requests':
       return { page: 'listings', subTab: 'matching' };
@@ -80,16 +93,19 @@ export function parsePathToRoute(pathname: string, search = ''): RouteMatch {
       return { page: 'transactions', subTab: 'disputes' };
     case '/transactions/favorites':
     case '/favorites':
+    case '/wallet':
       return { page: 'transactions', subTab: 'favorites' };
     case '/transactions/invoices':
     case '/invoices':
       return { page: 'transactions', subTab: 'invoices' };
     case '/merchant-dashboard':
     case '/merchant':
+    case '/business':
+    case '/sell':
       return { page: 'merchant-dashboard', subTab: tabParam };
     case '/admin':
     case '/admin-console':
-      return { page: 'admin' };
+      return { page: 'admin', subTab: tabParam };
     case '/security':
     case '/compliance':
       return { page: 'security' };
@@ -112,12 +128,18 @@ export function routeToPath(page: PageRoute, subTab?: string): string {
   switch (page) {
     case 'home':
       return '/';
+    case 'ai':
+      return subTab ? `/ai?tab=${encodeURIComponent(subTab)}` : '/ai';
     case 'explore':
       return '/explore';
     case 'how-it-works':
       return '/how-it-works';
     case 'listings':
-      return subTab === 'matching' ? '/marketplace?tab=matching' : '/marketplace';
+      if (subTab === 'matching') return '/marketplace?tab=matching';
+      if (subTab && subTab.startsWith('cat:')) {
+        return `/marketplace?cat=${encodeURIComponent(subTab.slice(4))}`;
+      }
+      return '/marketplace';
     case 'woocommerce':
       return '/woocommerce';
     case 'api-docs':
@@ -138,7 +160,7 @@ export function routeToPath(page: PageRoute, subTab?: string): string {
     case 'merchant-dashboard':
       return subTab ? `/merchant-dashboard?tab=${encodeURIComponent(subTab)}` : '/merchant-dashboard';
     case 'admin':
-      return '/admin';
+      return subTab ? `/admin?tab=${encodeURIComponent(subTab)}` : '/admin';
     case 'security':
       return '/security';
     case 'help':

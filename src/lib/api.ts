@@ -169,6 +169,7 @@ export interface AuthUser {
 
 export type PageRoute =
   | 'home'
+  | 'ai'
   | 'explore'
   | 'how-it-works'
   | 'register'

@@ -18,8 +18,10 @@
     "packages/payment-core/src/state-machine.ts",
     "packages/matching-engine/src/matcher.ts",
     "packages/security/src/risk-engine.ts",
+    "packages/ai-core/src/**/*.ts",
     "packages/shared/src/**/*.ts",
-    "tests/integration/worker-d1.test.ts"
+    "tests/integration/worker-d1.test.ts",
+    "tests/integration/ai-assistant.test.ts"
   ],
   "exclude": ["dist", "node_modules", "SOURCE-CODE", "DOCUMENTATION"]
 }

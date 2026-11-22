@@ -18,15 +18,18 @@ import {
   requestIdMiddleware,
 } from './security.ts';
 import { createAdminRoutes } from './routes/admin.ts';
+import { createAiRoutes } from './routes/ai.ts';
 import { createAuthRoutes } from './routes/auth.ts';
 import { createCommerceRoutes } from './routes/commerce.ts';
 import { createMerchantsRoutes } from './routes/merchants.ts';
 import { createPaymentsRoutes } from './routes/payments.ts';
+import type { AiProviderAdapter } from '../../../packages/ai-core/src/providers.ts';
 import type { WebhookQueueMessage, WorkerEnv, WorkerVariables } from './types.ts';
 import { deliverSingleWebhook, dispatchMerchantWebhook } from './webhook-dispatcher.ts';
 
 export interface CreateWorkerAppOptions {
   piClient?: WorkerPiNetworkClient;
+  aiAdapter?: AiProviderAdapter;
 }
 
 export function createWorkerApp(options?: CreateWorkerAppOptions) {
@@ -91,13 +94,19 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
 
   const apiLimiter = createRateLimiter({ windowMs: 60 * 1000, maxRequests: 180, keyPrefix: 'api' });
   const paymentMutationLimiter = createRateLimiter({ windowMs: 60 * 1000, maxRequests: 60, keyPrefix: 'pay_mut' });
+  const aiChatLimiter = createRateLimiter({ windowMs: 60 * 1000, maxRequests: 30, keyPrefix: 'ai_chat' });
 
   app.use('/api/*', async (c, next) => {
     await next();
     applyNoStoreHeaders(c.res.headers);
   });
   app.use('/api/*', attachAuthMiddleware);
-  app.use('/api/*', apiLimiter);
+  app.use('/api/*', async (c, next) => {
+    if (c.req.path === '/api/v1/ai/chat') {
+      return next();
+    }
+    return apiLimiter(c, next);
+  });
 
   app.use('/api/v1/payments/create', paymentMutationLimiter);
   app.use('/api/v1/payments/approve', paymentMutationLimiter);
@@ -105,6 +114,11 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
   app.use('/api/v1/payments/:piPaymentId/reconcile', paymentMutationLimiter);
   app.use('/api/v1/payments/disputes', paymentMutationLimiter);
   app.use('/api/v1/payments/refunds', paymentMutationLimiter);
+  app.use('/api/v1/ai/chat', async (c, next) => {
+    const res = await aiChatLimiter(c, next);
+    c.res.headers.set('X-RateLimit-Scope', 'ai-chat');
+    return res;
+  });
 
   app.get('/api/v1/config/public', async (c) => {
     const cfg = c.get('runtimeConfig');
@@ -162,6 +176,7 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
   app.route('/api/v1/commerce', createCommerceRoutes());
   app.route('/api/v1/payments', createPaymentsRoutes(resolvePiClient));
   app.route('/api/v1/admin', createAdminRoutes(resolvePiClient));
+  app.route('/api/v1/ai', createAiRoutes(options?.aiAdapter));
 
   // Cloudflare R2 archive download handler
   app.get('/downloads/:filename', async (c) => {

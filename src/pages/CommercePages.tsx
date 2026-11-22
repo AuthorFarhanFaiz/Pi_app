@@ -7,13 +7,16 @@ import {
   Calendar,
   CheckCircle2,
   Download,
+  Eye,
   FileText,
   Fingerprint,
   Layers,
+  MessageSquarePlus,
   Package,
   Printer,
   QrCode,
   Search,
+  Send,
   ShieldAlert,
   ShoppingBag,
   Star,
@@ -25,11 +28,23 @@ import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { startAuthentication } from '@simplewebauthn/browser';
 import { ApiError, apiRequest, asArray, type AuthUser, type PageRoute } from '../lib/api';
+import { formatUserError } from '../lib/errors';
+import { formatDateTime, formatInteger, formatPi, humanizeNetworkMode, humanizeStatus } from '../lib/format';
 import { ensurePiSdkInitialized, fetchPublicPiConfig, getWindowPi, type PublicPiConfig } from '../lib/pi-sdk';
 import { PrivacyMask, PrivacyModeToggle } from '../lib/privacy';
-import { QrScannerModal } from '../components/QrScannerModal';
 import { ErrorBoundary } from '../components/ErrorBoundary';
-import { AlertBanner, PageHeader } from '../components/ui';
+import { GuidanceBanner } from '../components/GuidanceBanner';
+import { QrScannerModal } from '../components/QrScannerModal';
+import {
+  AlertBanner,
+  Button,
+  EmptyState,
+  LoadingGrid,
+  Modal,
+  PageHeader,
+  SegmentedTabs,
+  StatusText,
+} from '../components/ui';
 import {
   extractIsoDate,
   filterPaymentsByTimeRange,
@@ -47,6 +62,7 @@ interface CategoryItem {
 
 interface ListingItem {
   id: string;
+  merchant_id?: string;
   listingType: 'PRODUCT' | 'SERVICE';
   title: string;
   description: string;
@@ -59,6 +75,9 @@ interface ListingItem {
   quantity_available?: number;
   billing_unit?: string;
   delivery_days?: number;
+  discount_bps?: number;
+  delivery_regions_json?: string;
+  reputation_avg_x100?: number;
   image_url?: string | null;
 }
 
@@ -122,6 +141,16 @@ export interface ReceiptState {
   verifiedByPiApi: boolean;
 }
 
+function parseRegions(jsonStr: unknown): string {
+  try {
+    const arr = JSON.parse(String(jsonStr || '["GLOBAL"]'));
+    if (Array.isArray(arr) && arr.length > 0) return arr.join(', ');
+  } catch {
+    // ignore
+  }
+  return 'GLOBAL';
+}
+
 export function ListingsAndMatchingPage({
   user,
   onNavigate,
@@ -134,7 +163,11 @@ export function ListingsAndMatchingPage({
   initialTab?: string;
 }) {
   const [categories, setCategories] = useState<CategoryItem[]>([]);
-  const [selectedCat, setSelectedCat] = useState('');
+  const [selectedCat, setSelectedCat] = useState(() =>
+    initialTab?.startsWith('cat:') ? initialTab.slice(4) : ''
+  );
+  const [typeFilter, setTypeFilter] = useState<'ALL' | 'PRODUCT' | 'SERVICE'>('ALL');
+  const [sortBy, setSortBy] = useState<'DEFAULT' | 'PRICE_ASC' | 'PRICE_DESC'>('DEFAULT');
   const [query, setQuery] = useState('');
   const [products, setProducts] = useState<ListingItem[]>([]);
   const [services, setServices] = useState<ListingItem[]>([]);
@@ -146,6 +179,10 @@ export function ListingsAndMatchingPage({
   const [error, setError] = useState('');
   const [orderingId, setOrderingId] = useState<string | null>(null);
 
+  // Item Inspection Modal
+  const [inspectItem, setInspectItem] = useState<ListingItem | null>(null);
+  const [orderQty, setOrderQty] = useState(1);
+
   // Purchase request form
   const [reqCat, setReqCat] = useState('cat_electronics');
   const [reqTitle, setReqTitle] = useState('');
@@ -155,11 +192,28 @@ export function ListingsAndMatchingPage({
   const [reqRegion, setReqRegion] = useState('GLOBAL');
   const [reqMsg, setReqMsg] = useState('');
 
+  // Merchant Seller Offer Modal (on Purchase Requests)
+  const [merchantOwnListings, setMerchantOwnListings] = useState<ListingItem[]>([]);
+  const [offerModalReq, setOfferModalReq] = useState<PurchaseRequestItem | null>(null);
+  const [offerListingId, setOfferListingId] = useState('');
+  const [offerPricePi, setOfferPricePi] = useState('');
+  const [offerTerms, setOfferTerms] = useState('Verified delivery within 5-7 business days via Pi Trade Connect');
+  const [offerBusy, setOfferBusy] = useState(false);
+
   const [buyerEmail, setBuyerEmail] = useState(user?.email || '');
+
+  useEffect(() => {
+    if (user?.email && !buyerEmail) {
+      setBuyerEmail(user.email);
+    }
+  }, [user?.email]);
 
   useEffect(() => {
     if (initialTab === 'matching' || initialTab === 'catalog') {
       setActiveTab(initialTab);
+    } else if (initialTab?.startsWith('cat:')) {
+      setActiveTab('catalog');
+      setSelectedCat(initialTab.slice(4));
     }
   }, [initialTab]);
 
@@ -174,12 +228,16 @@ export function ListingsAndMatchingPage({
         ),
         apiRequest<{ purchaseRequests?: PurchaseRequestItem[] }>('/api/v1/commerce/purchase-requests'),
       ]);
-      setCategories(asArray<CategoryItem>(catRes.categories));
+      const loadedCats = asArray<CategoryItem>(catRes.categories);
+      setCategories(loadedCats);
+      if (loadedCats.length > 0 && !loadedCats.some((c) => c.id === reqCat)) {
+        setReqCat(loadedCats[0].id);
+      }
       setProducts(asArray<ListingItem>(listRes.products));
       setServices(asArray<ListingItem>(listRes.services));
       setRequests(asArray<PurchaseRequestItem>(reqRes.purchaseRequests));
     } catch (e) {
-      setError((e as Error).message || 'Unable to load catalog data.');
+      setError(formatUserError(e, 'Unable to load catalog data right now.'));
       setCategories([]);
       setProducts([]);
       setServices([]);
@@ -193,17 +251,38 @@ export function ListingsAndMatchingPage({
     void loadData();
   }, [selectedCat]);
 
+  useEffect(() => {
+    if (user?.role === 'MERCHANT') {
+      Promise.all([
+        apiRequest<{ merchant?: { id?: string } }>('/api/v1/merchants/dashboard').catch(() => null),
+        apiRequest<{ products?: ListingItem[]; services?: ListingItem[] }>('/api/v1/commerce/listings').catch(() => null),
+      ]).then(([dash, all]) => {
+        const myId = dash?.merchant?.id;
+        if (!myId || !all) return;
+        const own = [...asArray<ListingItem>(all.products), ...asArray<ListingItem>(all.services)].filter(
+          (l) => l.merchant_id === myId
+        );
+        setMerchantOwnListings(own);
+        if (own.length > 0 && !offerListingId) {
+          setOfferListingId(own[0].id);
+        }
+      });
+    } else {
+      setMerchantOwnListings([]);
+    }
+  }, [user?.id, user?.role]);
+
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     void loadData();
   };
 
-  const handleOrderListing = async (item: ListingItem) => {
+  const handleOrderListing = async (item: ListingItem, qty = 1) => {
     if (orderingId) return;
     setError('');
     const emailToUse = buyerEmail.trim() || user?.email || '';
     if (!emailToUse || !emailToUse.includes('@')) {
-      setError('Enter your buyer receipt email above before initiating checkout.');
+      setError('Please enter your email address for order receipts before starting checkout.');
       return;
     }
     setOrderingId(item.id);
@@ -213,15 +292,16 @@ export function ListingsAndMatchingPage({
         body: JSON.stringify({
           listingType: item.listingType,
           listingId: item.id,
-          quantity: 1,
+          quantity: Math.max(1, qty),
           buyerEmail: emailToUse,
           sourcePlatform: 'DIRECT_WEB',
         }),
       });
+      setInspectItem(null);
       onStartCheckout(res.order);
       onNavigate('checkout');
     } catch (e) {
-      setError((e as Error).message);
+      setError(formatUserError(e));
     } finally {
       setOrderingId(null);
     }
@@ -246,50 +326,106 @@ export function ListingsAndMatchingPage({
           }),
         }
       );
-      setReqMsg(`Purchase request submitted (${res.matchesFound} genuine merchant match(es) found).`);
+      setReqMsg(`Request published. Found ${res.matchesFound} matching merchant listing(s).`);
       setReqTitle('');
       setReqSpecs('');
       await loadData();
     } catch (e) {
-      setError((e as Error).message);
+      setError(formatUserError(e));
     }
   };
 
-  const allListings = [...products, ...services];
+  const handleSubmitSellerOffer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!offerModalReq) return;
+    const selectedListing = merchantOwnListings.find((l) => l.id === offerListingId);
+    if (!selectedListing) {
+      setError('Select one of your active products or services to attach to this quote.');
+      return;
+    }
+    setOfferBusy(true);
+    setError('');
+    setReqMsg('');
+    try {
+      await apiRequest('/api/v1/commerce/seller-offers', {
+        method: 'POST',
+        body: JSON.stringify({
+          purchaseRequestId: offerModalReq.id,
+          listingType: selectedListing.listingType,
+          listingId: selectedListing.id,
+          offeredPricePi: offerPricePi,
+          deliveryTerms: offerTerms.trim(),
+        }),
+      });
+      setReqMsg(`Offer of ${formatPi(offerPricePi)} submitted for "${offerModalReq.title}".`);
+      setOfferModalReq(null);
+      await loadData();
+    } catch (e) {
+      setError(formatUserError(e));
+    } finally {
+      setOfferBusy(false);
+    }
+  };
+
+  const displayedListings = useMemo(() => {
+    const merged = [
+      ...(typeFilter === 'SERVICE' ? [] : products),
+      ...(typeFilter === 'PRODUCT' ? [] : services),
+    ];
+    if (sortBy === 'PRICE_ASC') {
+      return [...merged].sort((a, b) => Number(a.pricePi) - Number(b.pricePi));
+    }
+    if (sortBy === 'PRICE_DESC') {
+      return [...merged].sort((a, b) => Number(b.pricePi) - Number(a.pricePi));
+    }
+    return merged;
+  }, [products, services, typeFilter, sortBy]);
 
   return (
-    <div className="mx-auto max-w-7xl space-y-8 px-4 sm:px-6 py-10 sm:py-12">
+    <div className="mx-auto max-w-7xl space-y-6 px-4 sm:px-6 py-8 sm:py-12">
       <PageHeader
-        eyebrow="Verified Merchant Catalog & Matching Engine"
-        title="Products, Services & Purchase Requests"
-        subtitle="Every listing below is published directly by registered merchants. No simulated stores or synthetic inventory are ever injected."
+        eyebrow="Global Pi Marketplace"
+        title="Shop Products, Services & Custom Quotes"
+        subtitle="Every item below is published by a registered seller on TRADE CONNECT PI. View item details, verify seller credentials, and pay directly through Pi Checkout."
         breadcrumbs={[
           { label: 'Home', page: 'home' },
           { label: 'Marketplace' },
         ]}
         onNavigate={onNavigate}
         actions={
-          <div className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#121620] p-1 shrink-0">
-            <button
-              type="button"
-              onClick={() => setActiveTab('catalog')}
-              className={`rounded-md px-3.5 py-2 text-xs font-medium whitespace-nowrap cursor-pointer ${
-                activeTab === 'catalog' ? 'bg-[#D4AF37] text-[#0B0D12]' : 'text-[#A3ACBE] hover:text-white'
-              }`}
-            >
-              Merchant Listings ({allListings.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('matching')}
-              className={`rounded-md px-3.5 py-2 text-xs font-medium whitespace-nowrap cursor-pointer ${
-                activeTab === 'matching' ? 'bg-[#D4AF37] text-[#0B0D12]' : 'text-[#A3ACBE] hover:text-white'
-              }`}
-            >
-              Buyer Matching ({requests.length})
-            </button>
-          </div>
+          <SegmentedTabs
+            ariaLabel="Marketplace views"
+            activeId={activeTab}
+            onChange={(id) => setActiveTab(id as 'catalog' | 'matching')}
+            tabs={[
+              { id: 'catalog', label: 'Listings', count: products.length + services.length },
+              { id: 'matching', label: 'Request Quotes', count: requests.length },
+            ]}
+          />
         }
+      />
+
+      <GuidanceBanner
+        storageKey="buyer_marketplace"
+        title="Buying safely with Pi"
+        description="Three simple steps from discovery to verified receipt."
+        onNavigate={onNavigate}
+        steps={[
+          {
+            title: 'Inspect seller details',
+            detail: 'Check verification status, delivery regions, and stock availability before creating an order.',
+          },
+          {
+            title: 'Authorize in Pi Wallet',
+            detail: 'Totals are locked on the server and confirmed directly against the Pi blockchain.',
+          },
+          {
+            title: 'Track orders & receipts',
+            detail: 'Download CSV or PDF statements, leave verified reviews, or raise a dispute anytime.',
+            page: 'transactions',
+            actionLabel: 'Open My Orders',
+          },
+        ]}
       />
 
       {error && (
@@ -301,86 +437,142 @@ export function ListingsAndMatchingPage({
         />
       )}
 
+      {reqMsg && (
+        <AlertBanner
+          variant="success"
+          message={reqMsg}
+          onDismiss={() => setReqMsg('')}
+        />
+      )}
+
       {activeTab === 'catalog' ? (
         <div className="space-y-6">
-          <div className="flex flex-col gap-3 rounded-lg border border-white/10 bg-[#121620] p-4 md:flex-row md:items-center">
-            <form onSubmit={handleSearchSubmit} className="flex flex-1 gap-2">
-              <input
-                type="search"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="Search merchant products or services..."
-                className="flex-1 rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-sm text-[#F1F3F7]"
-              />
-              <button type="submit" className="inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-[#191F2E] px-4 py-2 text-xs font-medium text-[#F1F3F7] cursor-pointer">
-                <Search className="h-3.5 w-3.5" />
-                Search
-              </button>
-            </form>
+          <div className="flex flex-col gap-3 rounded-lg border border-white/10 bg-[#121620] p-4">
+            <div className="flex flex-col gap-3 lg:flex-row lg:items-center">
+              <form onSubmit={handleSearchSubmit} className="flex flex-1 gap-2">
+                <div className="relative flex-1">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#7E8799]" />
+                  <input
+                    type="search"
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    placeholder="Search products, services, or keywords..."
+                    className="w-full min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] pl-9 pr-3 py-2 text-sm text-[#F1F3F7] placeholder:text-[#667085] focus:border-[#D4AF37] focus:outline-none"
+                  />
+                </div>
+                <Button type="submit" variant="secondary">
+                  Search
+                </Button>
+              </form>
 
-            <select
-              value={selectedCat}
-              onChange={(e) => setSelectedCat(e.target.value)}
-              aria-label="Filter by category"
-              className="rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-sm text-[#F1F3F7]"
-            >
-              <option value="">All Categories</option>
-              {categories.map((c) => (
-                <option key={c.id} value={c.id}>{c.name}</option>
-              ))}
-            </select>
+              <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
+                <select
+                  value={selectedCat}
+                  onChange={(e) => setSelectedCat(e.target.value)}
+                  aria-label="Filter by category"
+                  className="min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
+                >
+                  <option value="">All Categories</option>
+                  {categories.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
 
-            <input
-              type="email"
-              value={buyerEmail}
-              onChange={(e) => setBuyerEmail(e.target.value)}
-              placeholder="Buyer email for receipt"
-              aria-label="Buyer receipt email"
-              className="rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-sm text-[#F1F3F7] md:w-56"
-            />
+                <select
+                  value={typeFilter}
+                  onChange={(e) => setTypeFilter(e.target.value as 'ALL' | 'PRODUCT' | 'SERVICE')}
+                  aria-label="Filter by listing type"
+                  className="min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
+                >
+                  <option value="ALL">All Types</option>
+                  <option value="PRODUCT">Products Only</option>
+                  <option value="SERVICE">Services Only</option>
+                </select>
+
+                <select
+                  value={sortBy}
+                  onChange={(e) => setSortBy(e.target.value as 'DEFAULT' | 'PRICE_ASC' | 'PRICE_DESC')}
+                  aria-label="Sort listings"
+                  className="col-span-2 sm:col-span-1 min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
+                >
+                  <option value="DEFAULT">Newest First</option>
+                  <option value="PRICE_ASC">Price: Low to High</option>
+                  <option value="PRICE_DESC">Price: High to Low</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-2 border-t border-white/10 pt-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="text-xs text-[#9AA3B5]">
+                Showing{' '}
+                <span className="font-mono font-semibold text-[#F1F3F7] tabular-nums">
+                  {formatInteger(displayedListings.length)}
+                </span>{' '}
+                verified item{displayedListings.length === 1 ? '' : 's'}
+                {selectedCat ? ` in ${categories.find((c) => c.id === selectedCat)?.name || 'selected category'}` : ''}.
+              </div>
+              <div className="flex items-center gap-2">
+                <label htmlFor="buyer-receipt-email" className="text-xs text-[#9AA3B5] shrink-0">
+                  Receipt Email:
+                </label>
+                <input
+                  id="buyer-receipt-email"
+                  type="email"
+                  value={buyerEmail}
+                  onChange={(e) => setBuyerEmail(e.target.value)}
+                  placeholder="you@example.com"
+                  className="min-h-[38px] w-full sm:w-60 rounded-md border border-white/15 bg-[#0B0D12] px-3 py-1.5 text-xs text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
+                />
+              </div>
+            </div>
           </div>
 
           {loading ? (
-            <div className="grid grid-cols-1 gap-6 md:grid-cols-3">
-              {[1, 2, 3].map((n) => (
-                <div key={n} className="h-64 animate-pulse rounded-lg border border-white/10 bg-[#121620]" />
-              ))}
-            </div>
-          ) : allListings.length === 0 ? (
-            <div className="rounded-lg border border-white/10 bg-[#121620] p-12 text-center space-y-4">
-              <Package className="mx-auto h-8 w-8 text-[#7E8799]" />
-              <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">
-                No merchant listings published yet
-              </h2>
-              <p className="mx-auto max-w-md text-xs leading-relaxed text-[#9AA3B5]">
-                PI TRADE CONNECT never generates fake stores or synthetic products. Register a merchant account to publish real products or services, or connect an existing WooCommerce store.
-              </p>
-              <div className="flex justify-center gap-3 pt-2">
-                <button
-                  type="button"
-                  onClick={() => onNavigate('register')}
-                  className="rounded-md bg-[#D4AF37] px-4 py-2 text-xs font-semibold text-[#0B0D12] cursor-pointer"
-                >
-                  Register Merchant & Publish Listing
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onNavigate('woocommerce')}
-                  className="rounded-md border border-white/15 px-4 py-2 text-xs font-medium text-[#F1F3F7] cursor-pointer"
-                >
-                  Connect WooCommerce Store
-                </button>
-              </div>
-            </div>
+            <LoadingGrid rows={6} />
+          ) : displayedListings.length === 0 ? (
+            <EmptyState
+              icon={<Package className="h-9 w-9" />}
+              title={
+                selectedCat || query
+                  ? 'No matching listings found'
+                  : 'No seller listings published yet'
+              }
+              description={
+                selectedCat || query
+                  ? 'Try clearing your category filter or searching with broader keywords.'
+                  : 'Every product and service on TRADE CONNECT PI comes from real seller accounts—never synthetic inventory. Open a Merchant account to publish the first listing, or connect WooCommerce.'
+              }
+              actionLabel={selectedCat || query ? 'Reset Search & Filters' : 'Start Selling'}
+              onAction={() => {
+                if (selectedCat || query) {
+                  setSelectedCat('');
+                  setQuery('');
+                  setTypeFilter('ALL');
+                } else {
+                  onNavigate('register');
+                }
+              }}
+              secondaryLabel="Connect WooCommerce"
+              onSecondaryAction={() => onNavigate('woocommerce')}
+            />
           ) : (
             <div className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3">
-              {allListings.map((item) => {
+              {displayedListings.map((item) => {
                 const fallbackImg =
                   item.listingType === 'SERVICE'
                     ? '/src/assets/images/merchant_store_services_1795186622111.jpg'
                     : '/src/assets/images/merchant_store_electronics_1795186621175.jpg';
+                const ratingDisplay =
+                  item.reputation_avg_x100 && Number(item.reputation_avg_x100) > 0
+                    ? `${(Number(item.reputation_avg_x100) / 100).toFixed(1)}/5`
+                    : null;
                 return (
-                  <article key={item.id} className="flex flex-col justify-between overflow-hidden rounded-lg border border-white/10 bg-[#121620]">
+                  <article
+                    key={item.id}
+                    className="flex flex-col justify-between overflow-hidden rounded-lg border border-white/10 bg-[#121620] transition-colors hover:border-white/20"
+                  >
                     <div>
                       <div className="aspect-[4/3] w-full overflow-hidden bg-[#0B0D12]">
                         <img
@@ -398,36 +590,67 @@ export function ListingsAndMatchingPage({
                       </div>
                       <div className="p-5 space-y-2.5">
                         <div className="text-xs text-[#9AA3B5]">
-                          {item.listingType} · {item.category_name} · {item.country}
+                          {item.listingType === 'SERVICE' ? 'Service' : 'Product'} · {item.category_name} · {item.country}
                         </div>
-                        <h3 className="font-display text-lg font-semibold text-[#F1F3F7]">{item.title}</h3>
+                        <h3 className="font-display text-lg font-semibold text-[#F1F3F7] leading-snug">
+                          {item.title}
+                        </h3>
                         <p className="text-xs leading-relaxed text-[#A3ACBE] line-clamp-3">{item.description}</p>
-                        <div className="pt-1 text-xs text-[#9AA3B5]">
-                          Seller: <span className="text-[#F1F3F7]">{item.business_name}</span> ({item.verification_status})
+                        <div className="pt-1 flex flex-wrap items-center justify-between gap-2 text-xs text-[#9AA3B5]">
+                          <span>
+                            Seller: <span className="text-[#F1F3F7] font-medium">{item.business_name}</span> ·{' '}
+                            <StatusText tone={item.verification_status === 'VERIFIED' ? 'good' : 'neutral'}>
+                              {humanizeStatus(item.verification_status)}
+                            </StatusText>
+                          </span>
+                          {ratingDisplay && (
+                            <span className="inline-flex items-center gap-1 font-mono text-[#D4AF37]">
+                              <Star className="h-3 w-3 fill-current" />
+                              {ratingDisplay}
+                            </span>
+                          )}
                         </div>
                       </div>
                     </div>
 
-                    <div className="flex items-center justify-between border-t border-white/10 px-5 py-4">
+                    <div className="flex items-center justify-between gap-3 border-t border-white/10 px-5 py-4">
                       <div>
                         <div className="font-mono text-lg font-semibold text-[#D4AF37] tabular-nums">
-                          {item.pricePi} Pi
+                          {formatPi(item.pricePi)}
                         </div>
                         <div className="text-xs text-[#7E8799] tabular-nums">
                           {item.listingType === 'PRODUCT'
-                            ? `${item.quantity_available ?? 0} in stock`
-                            : `${item.billing_unit} · ${item.delivery_days}d`}
+                            ? `${formatInteger(item.quantity_available ?? 0)} available`
+                            : `${item.billing_unit || 'Fixed'} · ${item.delivery_days ?? 7}d delivery`}
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        disabled={orderingId === item.id}
-                        onClick={() => handleOrderListing(item)}
-                        className="inline-flex min-h-[40px] items-center gap-1.5 rounded-md bg-[#D4AF37] px-4 py-2 text-xs font-semibold text-[#0B0D12] hover:bg-[#E5C158] disabled:opacity-50 cursor-pointer"
-                      >
-                        <ShoppingBag className="h-3.5 w-3.5" />
-                        {orderingId === item.id ? 'Creating Order...' : 'Buy with Pi'}
-                      </button>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => {
+                            setInspectItem(item);
+                            setOrderQty(1);
+                          }}
+                          aria-label={`Inspect details for ${item.title}`}
+                        >
+                          <Eye className="h-3.5 w-3.5" />
+                          <span>Details</span>
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={
+                            orderingId === item.id ||
+                            (item.listingType === 'PRODUCT' && (item.quantity_available ?? 0) < 1)
+                          }
+                          onClick={() => handleOrderListing(item, 1)}
+                        >
+                          <ShoppingBag className="h-3.5 w-3.5" />
+                          <span>{orderingId === item.id ? 'Starting...' : 'Buy Now'}</span>
+                        </Button>
+                      </div>
                     </div>
                   </article>
                 );
@@ -439,81 +662,173 @@ export function ListingsAndMatchingPage({
         <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
           <div className="lg:col-span-5">
             <form onSubmit={handleCreatePurchaseRequest} className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-4">
-              <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">Post Genuine Purchase Request</h2>
-              <p className="text-xs text-[#A3ACBE]">
-                Our matching engine evaluates active verified merchant listings for category, budget, stock, and delivery compatibility.
+              <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">Request a Custom Quote</h2>
+              <p className="text-xs leading-relaxed text-[#A3ACBE]">
+                Describe what you need, your maximum budget in Pi, and delivery region. Eligible sellers are matched automatically and can submit competing quotes.
               </p>
               {!user && (
-                <div className="rounded-md border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
-                  Sign in or register as a Buyer or Merchant to submit purchase requests.
-                </div>
+                <AlertBanner
+                  variant="warning"
+                  message="Sign in or create a free account to publish purchase requests."
+                />
               )}
-              {reqMsg && (
-                <div className="rounded-md border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-200">
-                  {reqMsg}
-                </div>
-              )}
-              <label className="block space-y-1 text-xs text-[#A3ACBE]">
+              <label className="block space-y-1.5 text-xs text-[#A3ACBE]">
                 <span>Category</span>
-                <select value={reqCat} onChange={(e) => setReqCat(e.target.value)} className="w-full rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-sm text-[#F1F3F7]">
-                  {categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                <select
+                  value={reqCat}
+                  onChange={(e) => setReqCat(e.target.value)}
+                  className="w-full min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-sm text-[#F1F3F7]"
+                >
+                  {categories.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
                 </select>
               </label>
-              <label className="block space-y-1 text-xs text-[#A3ACBE]">
-                <span>Item / Service Needed</span>
-                <input required minLength={4} value={reqTitle} onChange={(e) => setReqTitle(e.target.value)} placeholder="e.g. USB-C Audio Interface or WooCommerce Audit" className="w-full rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-sm text-[#F1F3F7]" />
+              <label className="block space-y-1.5 text-xs text-[#A3ACBE]">
+                <span>What are you looking for?</span>
+                <input
+                  required
+                  minLength={4}
+                  value={reqTitle}
+                  onChange={(e) => setReqTitle(e.target.value)}
+                  placeholder="e.g. Custom Storefront Design or 25 Hardware Wallets"
+                  className="w-full min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-sm text-[#F1F3F7]"
+                />
               </label>
-              <label className="block space-y-1 text-xs text-[#A3ACBE]">
-                <span>Technical Specifications</span>
-                <textarea required minLength={10} rows={3} value={reqSpecs} onChange={(e) => setReqSpecs(e.target.value)} className="w-full rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-sm text-[#F1F3F7]" />
+              <label className="block space-y-1.5 text-xs text-[#A3ACBE]">
+                <span>Specifications &amp; Requirements</span>
+                <textarea
+                  required
+                  minLength={10}
+                  rows={3}
+                  value={reqSpecs}
+                  onChange={(e) => setReqSpecs(e.target.value)}
+                  placeholder="Include delivery deadline, technical specifications, or quality requirements..."
+                  className="w-full rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-sm text-[#F1F3F7]"
+                />
               </label>
               <div className="grid grid-cols-3 gap-3">
-                <label className="space-y-1 text-xs text-[#A3ACBE]">
-                  <span>Max Pi</span>
-                  <input required type="number" step="0.01" min="0.01" value={reqMaxPi} onChange={(e) => setReqMaxPi(e.target.value)} className="w-full rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 font-mono text-sm text-[#F1F3F7]" />
+                <label className="space-y-1.5 text-xs text-[#A3ACBE]">
+                  <span>Max Budget (Pi)</span>
+                  <input
+                    required
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    value={reqMaxPi}
+                    onChange={(e) => setReqMaxPi(e.target.value)}
+                    className="w-full min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 font-mono text-sm text-[#F1F3F7]"
+                  />
                 </label>
-                <label className="space-y-1 text-xs text-[#A3ACBE]">
+                <label className="space-y-1.5 text-xs text-[#A3ACBE]">
                   <span>Qty</span>
-                  <input required type="number" min="1" value={reqQty} onChange={(e) => setReqQty(Number(e.target.value))} className="w-full rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 font-mono text-sm text-[#F1F3F7]" />
+                  <input
+                    required
+                    type="number"
+                    min="1"
+                    value={reqQty}
+                    onChange={(e) => setReqQty(Number(e.target.value))}
+                    className="w-full min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 font-mono text-sm text-[#F1F3F7]"
+                  />
                 </label>
-                <label className="space-y-1 text-xs text-[#A3ACBE]">
+                <label className="space-y-1.5 text-xs text-[#A3ACBE]">
                   <span>Region</span>
-                  <input required value={reqRegion} onChange={(e) => setReqRegion(e.target.value)} className="w-full rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-sm text-[#F1F3F7]" />
+                  <input
+                    required
+                    value={reqRegion}
+                    onChange={(e) => setReqRegion(e.target.value)}
+                    className="w-full min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-sm text-[#F1F3F7]"
+                  />
                 </label>
               </div>
-              <button type="submit" disabled={!user} className="w-full rounded-md bg-[#D4AF37] py-2.5 text-xs font-semibold text-[#0B0D12] disabled:opacity-40 cursor-pointer">
-                Run Matching & Publish Request
-              </button>
+              <Button type="submit" disabled={!user} className="w-full">
+                Publish Request &amp; Match Sellers
+              </Button>
             </form>
           </div>
 
           <div className="lg:col-span-7 space-y-4">
             {requests.length === 0 ? (
-              <div className="rounded-lg border border-white/10 bg-[#121620] p-8 text-center text-xs text-[#9AA3B5]">
-                No buyer purchase requests posted yet. Submit a genuine request on the left to match with active merchants.
-              </div>
+              <EmptyState
+                icon={<Layers className="h-8 w-8" />}
+                title="No buyer requests posted yet"
+                description="Use the form on the left to describe an item or service you need, and eligible verified merchants will be matched automatically."
+              />
             ) : (
               requests.map((r) => (
                 <div key={r.id} className="rounded-lg border border-white/10 bg-[#121620] p-5 space-y-3">
-                  <div className="flex items-start justify-between gap-4">
+                  <div className="flex flex-wrap items-start justify-between gap-4">
                     <div>
-                      <div className="text-xs text-[#9AA3B5]">{r.category_name} · Region: {r.delivery_region} · Status: {r.status}</div>
+                      <div className="text-xs text-[#9AA3B5]">
+                        {r.category_name} · Region: {r.delivery_region} · {humanizeStatus(r.status)}
+                      </div>
                       <h3 className="font-display text-base font-semibold text-[#F1F3F7]">{r.title}</h3>
                     </div>
                     <div className="font-mono text-sm font-semibold text-[#D4AF37] tabular-nums shrink-0">
-                      Max {r.maxPricePi} Pi × {r.quantity}
+                      Up to {formatPi(r.maxPricePi)} × {formatInteger(r.quantity)}
                     </div>
                   </div>
-                  <p className="text-xs text-[#A3ACBE]">{r.specifications}</p>
+                  <p className="text-xs leading-relaxed text-[#A3ACBE]">{r.specifications}</p>
+
                   {r.matches.length > 0 && (
                     <div className="border-t border-white/10 pt-3 space-y-1.5">
-                      <div className="text-xs font-medium text-[#F1F3F7]">Matched Verified Listings</div>
+                      <div className="text-xs font-medium text-[#F1F3F7]">Matched Seller Listings</div>
                       {r.matches.map((m) => (
                         <div key={m.id} className="flex items-center justify-between text-xs text-[#A3ACBE]">
-                          <span>{m.business_name} ({m.verification_status}) · {m.listing_type}</span>
+                          <span>
+                            {m.business_name} ({humanizeStatus(m.verification_status)}) ·{' '}
+                            {m.listing_type === 'SERVICE' ? 'Service' : 'Product'}
+                          </span>
                           <span className="font-mono text-[#D4AF37] tabular-nums">Match {m.match_score}%</span>
                         </div>
                       ))}
+                    </div>
+                  )}
+
+                  {r.offers.length > 0 && (
+                    <div className="border-t border-white/10 pt-3 space-y-2">
+                      <div className="text-xs font-medium text-[#F1F3F7]">Seller Quotes Received ({r.offers.length})</div>
+                      {r.offers.map((o) => (
+                        <div
+                          key={o.id}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-white/10 bg-[#0B0D12] p-2.5 text-xs"
+                        >
+                          <div className="space-y-0.5">
+                            <div className="font-medium text-[#F1F3F7]">{o.business_name}</div>
+                            <div className="text-[#9AA3B5]">{o.delivery_terms}</div>
+                          </div>
+                          <div className="font-mono font-semibold text-[#D4AF37] tabular-nums">
+                            {formatPi(o.offeredPricePi)}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {user?.role === 'MERCHANT' && (
+                    <div className="border-t border-white/10 pt-3 flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-[#7E8799]">
+                        {merchantOwnListings.length > 0
+                          ? 'Submit an official quote linked to one of your active listings.'
+                          : 'Publish an active product or service in Merchant Portal to send quotes.'}
+                      </span>
+                      {merchantOwnListings.length > 0 && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => {
+                            setOfferModalReq(r);
+                            setOfferListingId(merchantOwnListings[0].id);
+                            setOfferPricePi(r.maxPricePi);
+                          }}
+                        >
+                          <Send className="h-3 w-3" />
+                          <span>Send Seller Quote</span>
+                        </Button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -522,6 +837,193 @@ export function ListingsAndMatchingPage({
           </div>
         </div>
       )}
+
+      {/* Inspect Listing Details Modal */}
+      <Modal
+        open={Boolean(inspectItem)}
+        title={inspectItem?.title || 'Item Details'}
+        eyebrow={
+          inspectItem
+            ? `${inspectItem.listingType === 'SERVICE' ? 'Service' : 'Product'} · ${inspectItem.category_name}`
+            : undefined
+        }
+        onClose={() => setInspectItem(null)}
+        maxWidth="max-w-xl"
+      >
+        {inspectItem && (
+          <div className="space-y-4">
+            <div className="aspect-[16/9] w-full overflow-hidden rounded-md bg-[#0B0D12]">
+              <img
+                src={
+                  inspectItem.image_url ||
+                  (inspectItem.listingType === 'SERVICE'
+                    ? '/src/assets/images/merchant_store_services_1795186622111.jpg'
+                    : '/src/assets/images/merchant_store_electronics_1795186621175.jpg')
+                }
+                alt={inspectItem.title}
+                referrerPolicy="no-referrer"
+                className="h-full w-full object-cover"
+              />
+            </div>
+
+            <p className="text-xs leading-relaxed text-[#D1D7E3]">{inspectItem.description}</p>
+
+            <div className="grid grid-cols-2 gap-3 rounded-md border border-white/10 bg-[#0B0D12] p-3.5 text-xs">
+              <div>
+                <div className="text-[#7E8799]">Seller</div>
+                <div className="mt-0.5 font-medium text-[#F1F3F7]">{inspectItem.business_name}</div>
+              </div>
+              <div>
+                <div className="text-[#7E8799]">Business Status</div>
+                <div className="mt-0.5">
+                  <StatusText tone={inspectItem.verification_status === 'VERIFIED' ? 'good' : 'gold'}>
+                    {humanizeStatus(inspectItem.verification_status)}
+                  </StatusText>
+                </div>
+              </div>
+              <div>
+                <div className="text-[#7E8799]">Delivery Regions</div>
+                <div className="mt-0.5 font-mono text-[#D1D7E3]">{parseRegions(inspectItem.delivery_regions_json)}</div>
+              </div>
+              <div>
+                <div className="text-[#7E8799]">Availability</div>
+                <div className="mt-0.5 font-mono text-[#D1D7E3]">
+                  {inspectItem.listingType === 'PRODUCT'
+                    ? `${formatInteger(inspectItem.quantity_available ?? 0)} in stock`
+                    : `${inspectItem.billing_unit || 'Fixed'} · ${inspectItem.delivery_days ?? 7} days`}
+                </div>
+              </div>
+            </div>
+
+            {inspectItem.listingType === 'PRODUCT' && (inspectItem.quantity_available ?? 0) > 1 && (
+              <div className="flex items-center justify-between rounded-md border border-white/10 bg-[#0B0D12] px-3.5 py-2.5 text-xs">
+                <span className="text-[#A3ACBE]">Quantity</span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setOrderQty((q) => Math.max(1, q - 1))}
+                    className="h-8 w-8 rounded border border-white/15 bg-[#121620] text-[#F1F3F7] hover:border-[#D4AF37] cursor-pointer"
+                  >
+                    -
+                  </button>
+                  <span className="w-8 text-center font-mono font-semibold text-[#F1F3F7] tabular-nums">
+                    {orderQty}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setOrderQty((q) => Math.min(inspectItem.quantity_available || 1, q + 1))
+                    }
+                    className="h-8 w-8 rounded border border-white/15 bg-[#121620] text-[#F1F3F7] hover:border-[#D4AF37] cursor-pointer"
+                  >
+                    +
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <label className="block space-y-1.5 text-xs text-[#A3ACBE]">
+              <span>Buyer Receipt Email</span>
+              <input
+                type="email"
+                required
+                value={buyerEmail}
+                onChange={(e) => setBuyerEmail(e.target.value)}
+                placeholder="you@example.com"
+                className="w-full min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-sm text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
+              />
+            </label>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-4">
+              <div>
+                <div className="text-[11px] text-[#9AA3B5]">Estimated Total</div>
+                <div className="font-mono text-xl font-bold text-[#D4AF37] tabular-nums">
+                  {formatPi(Number(inspectItem.pricePi) * (inspectItem.listingType === 'PRODUCT' ? orderQty : 1))}
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <Button type="button" variant="secondary" onClick={() => setInspectItem(null)}>
+                  Close
+                </Button>
+                <Button
+                  type="button"
+                  disabled={orderingId === inspectItem.id}
+                  onClick={() =>
+                    handleOrderListing(inspectItem, inspectItem.listingType === 'PRODUCT' ? orderQty : 1)
+                  }
+                >
+                  <ShoppingBag className="h-4 w-4" />
+                  <span>{orderingId === inspectItem.id ? 'Creating Order...' : 'Order & Pay with Pi'}</span>
+                </Button>
+              </div>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* Merchant Seller Offer Modal */}
+      <Modal
+        open={Boolean(offerModalReq)}
+        title="Send Quote for Buyer Request"
+        eyebrow={offerModalReq?.title}
+        onClose={() => setOfferModalReq(null)}
+        maxWidth="max-w-lg"
+      >
+        {offerModalReq && (
+          <form onSubmit={handleSubmitSellerOffer} className="space-y-4">
+            <label className="block space-y-1.5 text-xs text-[#A3ACBE]">
+              <span>Your Active Listing</span>
+              <select
+                required
+                value={offerListingId}
+                onChange={(e) => setOfferListingId(e.target.value)}
+                className="w-full min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-sm text-[#F1F3F7]"
+              >
+                {merchantOwnListings.map((l) => (
+                  <option key={l.id} value={l.id}>
+                    [{l.listingType}] {l.title} ({formatPi(l.pricePi)})
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="block space-y-1.5 text-xs text-[#A3ACBE]">
+              <span>Offered Total Price (Pi)</span>
+              <input
+                required
+                type="number"
+                step="0.01"
+                min="0.01"
+                value={offerPricePi}
+                onChange={(e) => setOfferPricePi(e.target.value)}
+                className="w-full min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 font-mono text-sm text-[#F1F3F7]"
+              />
+            </label>
+
+            <label className="block space-y-1.5 text-xs text-[#A3ACBE]">
+              <span>Delivery Terms &amp; Timeline</span>
+              <textarea
+                required
+                minLength={5}
+                maxLength={500}
+                rows={3}
+                value={offerTerms}
+                onChange={(e) => setOfferTerms(e.target.value)}
+                className="w-full rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-sm text-[#F1F3F7]"
+              />
+            </label>
+
+            <div className="flex justify-end gap-2 border-t border-white/10 pt-3">
+              <Button type="button" variant="secondary" onClick={() => setOfferModalReq(null)}>
+                Cancel
+              </Button>
+              <Button type="submit" disabled={offerBusy}>
+                {offerBusy ? 'Sending...' : 'Submit Offer'}
+              </Button>
+            </div>
+          </form>
+        )}
+      </Modal>
     </div>
   );
 }
@@ -562,12 +1064,16 @@ export function CheckoutPage({
 
   if (!order) {
     return (
-      <div className="mx-auto max-w-2xl px-6 py-20 text-center space-y-4">
-        <h1 className="font-display text-2xl font-bold text-[#F1F3F7]">No Active Checkout Order</h1>
-        <p className="text-sm text-[#A3ACBE]">Select a merchant product or service from the catalog to start a server-verified checkout session.</p>
-        <button type="button" onClick={() => onNavigate('listings')} className="rounded-md bg-[#D4AF37] px-5 py-2.5 text-xs font-semibold text-[#0B0D12] cursor-pointer">
-          Browse Catalog
-        </button>
+      <div className="mx-auto max-w-2xl px-4 sm:px-6 py-20">
+        <EmptyState
+          icon={<ShoppingBag className="h-9 w-9" />}
+          title="No active checkout order"
+          description="Choose a product, service, or open invoice from the marketplace to start a server-verified Pi checkout."
+          actionLabel="Browse Marketplace"
+          onAction={() => onNavigate('listings')}
+          secondaryLabel="View My Orders"
+          onSecondaryAction={() => onNavigate('transactions')}
+        />
       </div>
     );
   }
@@ -582,7 +1088,7 @@ export function CheckoutPage({
       const cfg = publicConfig ?? (await fetchPublicPiConfig());
       if (useSandboxHarness && !cfg.sandboxHarnessActive) {
         throw new Error(
-          `Testnet Sandbox Simulator is disabled because the backend is running in "${cfg.piNetworkMode}" mode.`
+          `Testnet Sandbox testing is disabled because the server is running in "${cfg.piNetworkMode}" mode.`
         );
       }
 
@@ -593,30 +1099,30 @@ export function CheckoutPage({
       if (!useSandboxHarness) {
         const pi = ensurePiSdkInitialized(cfg);
         pushLog(
-          `Initializing Pi SDK v2.0 (mode: ${cfg.piNetworkMode}, sdkSandbox: ${String(cfg.piSdkSandboxMode)}${cfg.piAppId ? `, app: ${cfg.piAppId}` : ''})...`
+          `Connecting to Pi SDK v2.0 (${humanizeNetworkMode(cfg.piNetworkMode)})...`
         );
         const authResult = await pi.authenticate(['username', 'payments'], (incompletePayment) => {
           if (incompletePayment?.identifier) {
-            pushLog(`Incomplete Pi payment detected (${incompletePayment.identifier}); triggering server reconciliation...`);
+            pushLog(`Found incomplete payment (${incompletePayment.identifier}); checking server status...`);
             void apiRequest(`/api/v1/payments/${encodeURIComponent(incompletePayment.identifier)}/reconcile`, {
               method: 'POST',
             }).catch(() => {});
           }
         });
         if (authResult?.accessToken) {
-          pushLog(`Pi Browser authenticated as @${authResult.user?.username || 'pioneer'}. Verifying token on server...`);
+          pushLog(`Pi account verified as @${authResult.user?.username || 'pioneer'}.`);
           await apiRequest('/api/v1/auth/pi-verify', {
             method: 'POST',
             body: JSON.stringify({ accessToken: authResult.accessToken }),
           }).catch(() => {
-            // Guest buyers without a platform session still proceed to server payment approval/completion
+            // Guest buyers without a platform session still proceed to payment approval/completion
           });
         }
 
         await pi.createPayment(
           {
             amount: Number(order.totalPi),
-            memo: `PI TRADE CONNECT ${order.orderReference}`,
+            memo: `TRADE CONNECT PI ${order.orderReference}`,
             metadata: {
               orderId: order.id,
               orderReference: order.orderReference,
@@ -625,7 +1131,7 @@ export function CheckoutPage({
           },
           {
             onReadyForServerApproval: async (paymentId: string) => {
-              pushLog(`1. Registered payment ${paymentId} on server...`);
+              pushLog(`1. Registering payment ${paymentId} on server...`);
               await apiRequest('/api/v1/payments/create', {
                 method: 'POST',
                 body: JSON.stringify({
@@ -634,14 +1140,14 @@ export function CheckoutPage({
                   payerPiUid: authResult?.user?.uid,
                 }),
               });
-              pushLog('2. Calling POST /api/v1/payments/approve (Pi Platform /approve)...');
+              pushLog('2. Approving payment amount with Pi Platform...');
               await apiRequest('/api/v1/payments/approve', {
                 method: 'POST',
                 body: JSON.stringify({ piPaymentId: paymentId }),
               });
             },
             onReadyForServerCompletion: async (paymentId: string, txid: string) => {
-              pushLog(`3. Verifying blockchain txid ${txid} via POST /api/v1/payments/complete...`);
+              pushLog(`3. Confirming blockchain transaction ${txid.slice(0, 18)}...`);
               const comp = await apiRequest<{
                 paymentId: string;
                 piPaymentId: string;
@@ -663,15 +1169,15 @@ export function CheckoutPage({
               });
               onNavigate('confirmation');
             },
-            onCancel: () => setError('Payment cancelled by buyer in Pi Wallet.'),
-            onError: (err: Error) => setError(err?.message || 'Pi SDK error'),
+            onCancel: () => setError('Payment cancelled in Pi Wallet.'),
+            onError: (err: Error) => setError(err?.message || 'Pi Wallet error occurred.'),
           }
         );
         return;
       }
 
       // Deterministic Testnet Sandbox 3-phase backend lifecycle verification
-      pushLog(`1. Creating server-bound payment record (${piPaymentId})...`);
+      pushLog(`1. Locking order total on server (${piPaymentId})...`);
       await apiRequest('/api/v1/payments/create', {
         method: 'POST',
         body: JSON.stringify({
@@ -681,14 +1187,14 @@ export function CheckoutPage({
         }),
       });
 
-      pushLog('2. Requesting backend approval (PENDING -> APPROVED)...');
+      pushLog('2. Approving server payment intent...');
       await apiRequest('/api/v1/payments/approve', {
         method: 'POST',
         body: JSON.stringify({ piPaymentId }),
       });
 
       const simulatedTxid = `testnet_tx_${crypto.randomUUID ? crypto.randomUUID().replace(/-/g, '') : Date.now().toString(16)}`;
-      pushLog(`3. Submitting Testnet blockchain txid (${simulatedTxid.slice(0, 22)}...) for server completion...`);
+      pushLog(`3. Recording Testnet verification (${simulatedTxid.slice(0, 20)}...)...`);
       const comp = await apiRequest<{
         paymentId: string;
         piPaymentId: string;
@@ -715,7 +1221,7 @@ export function CheckoutPage({
         setNeedsStepUp(true);
         setStepUpActive(false);
       }
-      setError((e as Error).message);
+      setError(formatUserError(e));
     } finally {
       setBusy(false);
     }
@@ -736,59 +1242,98 @@ export function CheckoutPage({
       });
       setStepUpActive(true);
       setNeedsStepUp(false);
-      pushLog('Biometric WebAuthn step-up verified (15m high-value window active).');
+      pushLog('Biometric hardware check passed (15-minute high-value approval window active).');
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Biometric step-up verification failed');
+      setError(formatUserError(e, 'Biometric confirmation failed.'));
     } finally {
       setStepUpBusy(false);
     }
   };
 
   return (
-    <div className="mx-auto max-w-4xl space-y-8 px-6 py-12">
-      <div className="space-y-2">
-        <div className="text-xs font-medium text-[#D4AF37]">Server-Verified Buyer Checkout</div>
-        <h1 className="font-display text-3xl font-bold text-[#F1F3F7]">Order {order.orderReference}</h1>
-      </div>
+    <div className="mx-auto max-w-4xl space-y-6 px-4 sm:px-6 py-8 sm:py-12">
+      <PageHeader
+        eyebrow="Verified Pi Checkout"
+        title={`Order ${order.orderReference}`}
+        subtitle="Review itemized pricing and seller disclosures before authorizing your Pi payment."
+        breadcrumbs={[
+          { label: 'Home', page: 'home' },
+          { label: 'Marketplace', page: 'listings' },
+          { label: 'Checkout' },
+        ]}
+        onNavigate={onNavigate}
+      />
 
-      <div className="grid grid-cols-1 gap-8 md:grid-cols-12">
+      {/* 3-Step Visual Progress */}
+      <ol className="grid grid-cols-3 gap-2 rounded-lg border border-white/10 bg-[#121620] p-3 text-xs">
+        <li className="flex items-center gap-2 font-medium text-emerald-300">
+          <CheckCircle2 className="h-4 w-4 shrink-0" />
+          <span>1. Order Locked</span>
+        </li>
+        <li className="flex items-center gap-2 font-semibold text-[#D4AF37]">
+          <span className="font-mono">02.</span>
+          <span>2. Authorize Pi</span>
+        </li>
+        <li className="flex items-center gap-2 text-[#7E8799]">
+          <span className="font-mono">03.</span>
+          <span>3. Verified Receipt</span>
+        </li>
+      </ol>
+
+      <div className="grid grid-cols-1 gap-6 md:grid-cols-12">
         <div className="md:col-span-7 rounded-lg border border-white/10 bg-[#121620] p-6 space-y-5">
           <div className="space-y-1">
-            <div className="text-xs text-[#9AA3B5]">Item / Service</div>
-            <div className="text-base font-semibold text-[#F1F3F7]">{order.itemTitle} (×{order.quantity})</div>
+            <div className="text-xs text-[#9AA3B5]">Item / Service Ordered</div>
+            <div className="text-base font-semibold text-[#F1F3F7]">
+              {order.itemTitle} (×{formatInteger(order.quantity)})
+            </div>
           </div>
 
-          <div className="border-t border-white/10 pt-4 space-y-2 text-sm">
+          <div className="border-t border-white/10 pt-4 space-y-2.5 text-sm">
             <div className="flex justify-between text-[#A3ACBE]">
               <span>Subtotal</span>
-              <span className="font-mono tabular-nums"><PrivacyMask>{order.subtotalPi} Pi</PrivacyMask></span>
+              <span className="font-mono tabular-nums">
+                <PrivacyMask>{formatPi(order.subtotalPi)}</PrivacyMask>
+              </span>
             </div>
             <div className="flex justify-between text-[#A3ACBE]">
               <span>Merchant Discount</span>
-              <span className="font-mono tabular-nums">-<PrivacyMask>{order.discountPi} Pi</PrivacyMask></span>
+              <span className="font-mono tabular-nums">
+                -<PrivacyMask>{formatPi(order.discountPi)}</PrivacyMask>
+              </span>
             </div>
             <div className="flex justify-between text-[#A3ACBE]">
-              <span>Platform Service Fee Disclosure ({(order.effectiveRateBps / 100).toFixed(2)}%)</span>
-              <span className="font-mono tabular-nums"><PrivacyMask>{order.serviceFeePi} Pi</PrivacyMask></span>
+              <span>Platform Service Fee ({(order.effectiveRateBps / 100).toFixed(2)}%)</span>
+              <span className="font-mono tabular-nums">
+                <PrivacyMask>{formatPi(order.serviceFeePi)}</PrivacyMask>
+              </span>
             </div>
             <div className="flex justify-between border-t border-white/10 pt-3 text-base font-semibold text-[#F1F3F7]">
               <span>Total Pi Payable</span>
-              <span className="font-mono text-[#D4AF37] tabular-nums"><PrivacyMask>{order.totalPi} Pi</PrivacyMask></span>
+              <span className="font-mono text-[#D4AF37] tabular-nums">
+                <PrivacyMask>{formatPi(order.totalPi)}</PrivacyMask>
+              </span>
             </div>
           </div>
 
-          <div className="rounded-md border border-white/10 bg-[#0B0D12] p-4 text-xs text-[#9AA3B5] space-y-1">
-            <div className="font-semibold text-[#F1F3F7]">Verified Seller Disclosure</div>
+          <div className="rounded-md border border-white/10 bg-[#0B0D12] p-4 text-xs text-[#9AA3B5] space-y-1.5">
+            <div className="font-semibold text-[#F1F3F7]">Seller Details</div>
             <div>Business: {order.merchant.business_name}</div>
-            <div>KYB Status: {order.merchant.verification_status} · Region: {order.merchant.country}</div>
-            <div>Support Contact: {order.merchant.support_email}</div>
+            <div>
+              Verification:{' '}
+              <StatusText tone={order.merchant.verification_status === 'VERIFIED' ? 'good' : 'gold'}>
+                {humanizeStatus(order.merchant.verification_status)}
+              </StatusText>{' '}
+              · Country: {order.merchant.country}
+            </div>
+            <div>Support Email: {order.merchant.support_email}</div>
           </div>
         </div>
 
         <div className="md:col-span-5 rounded-lg border border-white/10 bg-[#121620] p-6 space-y-4">
-          <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">Authorize Pi Payment</h2>
+          <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">Pay with Pi</h2>
           <p className="text-xs leading-relaxed text-[#A3ACBE]">
-            Amounts are locked server-side. Orders are marked paid strictly after server verification of Pi blockchain completion.
+            Amounts are locked server-side before wallet approval. Your order is marked paid only after server-verified blockchain completion.
           </p>
 
           {(needsStepUp || (Number(order.totalPi) >= 100 && hasWebAuthnCreds && !stepUpActive)) && (
@@ -796,83 +1341,80 @@ export function CheckoutPage({
               <div className="flex items-start gap-2 text-[#F1F3F7]">
                 <Fingerprint className="h-4 w-4 text-[#D4AF37] shrink-0 mt-0.5" />
                 <div>
-                  <div className="font-semibold">Biometric High-Value Verification Required</div>
+                  <div className="font-semibold">Biometric Security Check Required</div>
                   <div className="text-[#A3ACBE] mt-0.5">
-                    Orders of 100 Pi or more require hardware TouchID / FaceID / Passkey verification on your session.
+                    Orders of 100 Pi or more require TouchID, FaceID, or Passkey confirmation on your session.
                   </div>
                 </div>
               </div>
-              <button
+              <Button
                 type="button"
                 disabled={stepUpBusy}
                 onClick={handleBiometricStepUp}
-                className="w-full inline-flex items-center justify-center gap-2 rounded-md bg-[#D4AF37] py-2 text-xs font-semibold text-[#0B0D12] hover:bg-[#E5C158] disabled:opacity-50 cursor-pointer"
+                className="w-full"
               >
                 <Fingerprint className="h-3.5 w-3.5" />
-                {stepUpBusy ? 'Waiting for Biometric Prompt...' : 'Verify TouchID / FaceID (WebAuthn)'}
-              </button>
+                <span>{stepUpBusy ? 'Waiting for Device...' : 'Confirm with Passkey'}</span>
+              </Button>
             </div>
           )}
 
           {stepUpActive && Number(order.totalPi) >= 100 && (
-            <div className="rounded-md border border-emerald-500/30 bg-emerald-500/10 p-2.5 text-xs text-emerald-200 flex items-center gap-2">
-              <CheckCircle2 className="h-4 w-4 shrink-0" />
-              <span>Biometric WebAuthn step-up verified for high-value settlement.</span>
-            </div>
+            <AlertBanner variant="success" message="Hardware biometric confirmation active for this order." />
           )}
 
-          {error && (
-            <div className="rounded-md border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-200 flex items-start gap-2">
-              <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5" />
-              <span>{error}</span>
-            </div>
-          )}
+          {error && <AlertBanner variant="error" message={error} onDismiss={() => setError('')} />}
 
-          <div className="rounded-md border border-white/10 bg-[#0B0D12] p-3 text-[11px] space-y-1 text-[#9AA3B5]">
-            <div className="flex items-center justify-between">
-              <span>Network Environment</span>
-              <span className="font-mono font-semibold text-[#D4AF37]">
-                {publicConfig?.piNetworkMode || 'testnet_sandbox'}
+          <div className="rounded-md border border-white/10 bg-[#0B0D12] p-3 text-[11px] space-y-1.5 text-[#9AA3B5]">
+            <div className="flex items-center justify-between gap-2">
+              <span>Network Mode</span>
+              <span className="font-mono font-semibold text-[#D4AF37] text-right">
+                {humanizeNetworkMode(publicConfig?.piNetworkMode)}
               </span>
             </div>
-            <div className="flex items-center justify-between">
-              <span>Registered Pi App ID</span>
-              <span className="font-mono text-[#F1F3F7]">
-                {publicConfig?.piAppId || 'Not Configured (Sandbox)'}
+            <div className="flex items-center justify-between gap-2">
+              <span>Pi App ID</span>
+              <span className="font-mono text-[#F1F3F7] truncate">
+                {publicConfig?.piAppId || 'Sandbox Mode'}
               </span>
             </div>
-            <div className="flex items-center justify-between">
-              <span>Pi Browser SDK</span>
+            <div className="flex items-center justify-between gap-2">
+              <span>Pi Browser</span>
               <span className={`font-mono ${hasPiBrowser ? 'text-emerald-300' : 'text-amber-300'}`}>
-                {hasPiBrowser ? 'Detected (window.Pi)' : 'Standard Browser (Use Pi Browser for Live Signing)'}
+                {hasPiBrowser ? 'Connected' : 'Standard Browser'}
               </span>
             </div>
           </div>
 
           <div className="space-y-3">
-            <button
+            <Button
               type="button"
               disabled={busy}
               onClick={() => executeThreePhasePayment(false)}
-              className="w-full rounded-md bg-[#D4AF37] py-3 text-xs font-semibold text-[#0B0D12] hover:bg-[#E5C158] disabled:opacity-50 cursor-pointer"
+              className="w-full"
+              size="lg"
             >
-              Pay with Pi Browser SDK (v2.0)
-            </button>
+              {busy ? 'Processing Payment...' : 'Pay with Pi Browser Wallet'}
+            </Button>
             {(publicConfig?.sandboxHarnessActive ?? false) && (
-              <button
+              <Button
                 type="button"
+                variant="secondary"
                 disabled={busy}
                 onClick={() => executeThreePhasePayment(true)}
-                className="w-full rounded-md border border-white/15 bg-[#191F2E] py-3 text-xs font-medium text-[#F1F3F7] hover:border-[#D4AF37] disabled:opacity-50 cursor-pointer"
+                className="w-full"
+                size="lg"
               >
-                Run Testnet Sandbox 3-Phase Verification
-              </button>
+                Complete Testnet Sandbox Payment
+              </Button>
             )}
           </div>
 
           {statusLog.length > 0 && (
             <div className="rounded-md bg-[#080A0E] p-3 font-mono text-[11px] text-[#A3ACBE] space-y-1">
-              {statusLog.map((line) => <div key={line}>{line}</div>)}
+              {statusLog.map((line) => (
+                <div key={line}>{line}</div>
+              ))}
             </div>
           )}
         </div>
@@ -890,60 +1432,83 @@ export function ConfirmationPage({
 }) {
   if (!receipt) {
     return (
-      <div className="mx-auto max-w-2xl px-6 py-20 text-center space-y-4">
-        <h1 className="font-display text-2xl font-bold text-[#F1F3F7]">No Payment Receipt Loaded</h1>
-        <button type="button" onClick={() => onNavigate('transactions')} className="rounded-md bg-[#D4AF37] px-5 py-2.5 text-xs font-semibold text-[#0B0D12] cursor-pointer">
-          View Transaction History
-        </button>
+      <div className="mx-auto max-w-2xl px-4 sm:px-6 py-20">
+        <EmptyState
+          icon={<CheckCircle2 className="h-9 w-9" />}
+          title="No receipt loaded"
+          description="Your recent payment receipts are saved in your order history."
+          actionLabel="View Order History"
+          onAction={() => onNavigate('transactions')}
+        />
       </div>
     );
   }
 
   return (
-    <div className="mx-auto max-w-2xl px-6 py-16">
-      <div className="rounded-lg border border-white/10 bg-[#121620] p-8 space-y-6">
+    <div className="mx-auto max-w-2xl px-4 sm:px-6 py-12 sm:py-16">
+      <div className="rounded-lg border border-white/10 bg-[#121620] p-6 sm:p-8 space-y-6">
         <div className="flex items-center gap-3">
-          <CheckCircle2 className="h-7 w-7 text-emerald-400" />
+          <CheckCircle2 className="h-8 w-8 text-emerald-400 shrink-0" />
           <div>
-            <div className="text-xs text-emerald-400 font-medium">Server-Verified Completed Payment</div>
-            <h1 className="font-display text-2xl font-bold text-[#F1F3F7]">Receipt · {receipt.orderReference}</h1>
+            <div className="text-xs text-emerald-400 font-medium">Payment Confirmed</div>
+            <h1 className="font-display text-2xl font-bold text-[#F1F3F7]">
+              Receipt · {receipt.orderReference}
+            </h1>
           </div>
         </div>
+
+        <p className="text-xs leading-relaxed text-[#A3ACBE]">
+          Your payment has been recorded and verified by the backend ledger. You can export statements or track order status anytime in My Orders.
+        </p>
 
         <div className="divide-y divide-white/10 text-xs">
-          <div className="flex justify-between py-2.5">
+          <div className="flex justify-between py-2.5 gap-4">
             <span className="text-[#9AA3B5]">Network</span>
-            <span className="font-mono text-[#F1F3F7]">{receipt.network}</span>
+            <span className="font-mono text-[#F1F3F7]">{humanizeNetworkMode(receipt.network)}</span>
           </div>
-          <div className="flex justify-between py-2.5">
+          <div className="flex justify-between py-2.5 gap-4">
             <span className="text-[#9AA3B5]">Pi Payment ID</span>
-            <span className="font-mono text-[#F1F3F7]"><PrivacyMask>{receipt.piPaymentId}</PrivacyMask></span>
+            <span className="font-mono text-[#F1F3F7] truncate max-w-[260px]">
+              <PrivacyMask>{receipt.piPaymentId}</PrivacyMask>
+            </span>
           </div>
-          <div className="flex justify-between py-2.5">
+          <div className="flex justify-between py-2.5 gap-4">
             <span className="text-[#9AA3B5]">Blockchain TXID</span>
-            <span className="font-mono text-[#F1F3F7] truncate max-w-[260px]"><PrivacyMask>{receipt.txid}</PrivacyMask></span>
+            <span className="font-mono text-[#F1F3F7] truncate max-w-[260px]">
+              <PrivacyMask>{receipt.txid}</PrivacyMask>
+            </span>
           </div>
-          <div className="flex justify-between py-2.5">
+          <div className="flex justify-between py-2.5 gap-4">
             <span className="text-[#9AA3B5]">Total Paid</span>
-            <span className="font-mono font-semibold text-[#D4AF37] tabular-nums"><PrivacyMask>{receipt.grossPi} Pi</PrivacyMask></span>
+            <span className="font-mono font-semibold text-[#D4AF37] tabular-nums">
+              <PrivacyMask>{formatPi(receipt.grossPi)}</PrivacyMask>
+            </span>
           </div>
-          <div className="flex justify-between py-2.5">
+          <div className="flex justify-between py-2.5 gap-4">
             <span className="text-[#9AA3B5]">Platform Service Fee</span>
-            <span className="font-mono text-[#F1F3F7] tabular-nums"><PrivacyMask>{receipt.feePi} Pi</PrivacyMask></span>
+            <span className="font-mono text-[#F1F3F7] tabular-nums">
+              <PrivacyMask>{formatPi(receipt.feePi)}</PrivacyMask>
+            </span>
           </div>
-          <div className="flex justify-between py-2.5">
+          <div className="flex justify-between py-2.5 gap-4">
             <span className="text-[#9AA3B5]">Seller Net Allocation</span>
-            <span className="font-mono text-[#F1F3F7] tabular-nums"><PrivacyMask>{receipt.netSellerPi} Pi</PrivacyMask></span>
+            <span className="font-mono text-[#F1F3F7] tabular-nums">
+              <PrivacyMask>{formatPi(receipt.netSellerPi)}</PrivacyMask>
+            </span>
           </div>
         </div>
 
-        <div className="flex gap-3 pt-2">
-          <button type="button" onClick={() => onNavigate('transactions')} className="rounded-md bg-[#D4AF37] px-4 py-2.5 text-xs font-semibold text-[#0B0D12] cursor-pointer">
-            View My Transactions
-          </button>
-          <button type="button" onClick={() => onNavigate('listings')} className="rounded-md border border-white/15 px-4 py-2.5 text-xs font-medium text-[#F1F3F7] cursor-pointer">
-            Return to Catalog
-          </button>
+        <div className="flex flex-wrap gap-3 pt-2">
+          <Button type="button" onClick={() => onNavigate('transactions')}>
+            View My Orders &amp; Receipts
+          </Button>
+          <Button type="button" variant="secondary" onClick={() => onNavigate('listings')}>
+            Continue Shopping
+          </Button>
+          <Button type="button" variant="ghost" onClick={() => window.print()}>
+            <Printer className="h-3.5 w-3.5" />
+            <span>Print Receipt</span>
+          </Button>
         </div>
       </div>
     </div>
@@ -956,24 +1521,26 @@ function escapeCsvCell(value: unknown): string {
   return `"${safe.replace(/"/g, '""')}"`;
 }
 
-function getTransactionStatusBadgeClass(status: string): string {
+function getStatusTone(status: string): 'good' | 'gold' | 'warn' | 'bad' | 'neutral' {
   switch (status.toUpperCase()) {
     case 'COMPLETED':
-      return 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300';
+    case 'PAID':
+    case 'FULFILLED':
+      return 'good';
     case 'PENDING':
     case 'CREATED':
     case 'APPROVED':
     case 'REFUND_PENDING':
-      return 'border-amber-500/35 bg-amber-500/15 text-amber-300';
+      return 'warn';
     case 'FAILED':
     case 'CANCELLED':
     case 'EXPIRED':
     case 'DISPUTED':
-      return 'border-red-500/35 bg-red-500/15 text-red-300';
+      return 'bad';
     case 'REFUNDED':
-      return 'border-sky-500/35 bg-sky-500/15 text-sky-300';
+      return 'gold';
     default:
-      return 'border-white/15 bg-white/5 text-[#D1D7E3]';
+      return 'neutral';
   }
 }
 
@@ -1019,6 +1586,13 @@ export function TransactionHistoryPage({
   const [disputeEvidenceRef, setDisputeEvidenceRef] = useState('');
   const [submittingDispute, setSubmittingDispute] = useState(false);
 
+  // Verified Buyer Review Modal
+  const [reviewModalPayment, setReviewModalPayment] = useState<Record<string, unknown> | null>(null);
+  const [reviewRating, setReviewRating] = useState(5);
+  const [reviewComment, setReviewComment] = useState('');
+  const [submittingReview, setSubmittingReview] = useState(false);
+  const [reviewedOrderIds, setReviewedOrderIds] = useState<Record<string, boolean>>({});
+
   useEffect(() => {
     if (initialSubTab === 'disputes') {
       setStatusFilter('DISPUTED');
@@ -1044,7 +1618,7 @@ export function TransactionHistoryPage({
         setFavoriteWallets(asArray<Record<string, unknown>>(r.favorites));
       })
       .catch((e) => {
-        setErr((e as Error).message || 'Unable to load payment history.');
+        setErr(formatUserError(e, 'Unable to load payment history.'));
         setPayments([]);
       });
 
@@ -1060,18 +1634,21 @@ export function TransactionHistoryPage({
   }, [user]);
 
   useEffect(() => {
-    if (!isExportModalOpen && !editingNotePayment && !disputeModalPayment && !viewingDisputePayment) return;
+    if (!isExportModalOpen && !editingNotePayment && !disputeModalPayment && !viewingDisputePayment && !reviewModalPayment) {
+      return;
+    }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setIsExportModalOpen(false);
         setEditingNotePayment(null);
         setDisputeModalPayment(null);
         setViewingDisputePayment(null);
+        setReviewModalPayment(null);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isExportModalOpen, editingNotePayment, disputeModalPayment, viewingDisputePayment]);
+  }, [isExportModalOpen, editingNotePayment, disputeModalPayment, viewingDisputePayment, reviewModalPayment]);
 
   const availableStatuses = useMemo(() => {
     const base = ['COMPLETED', 'PENDING', 'APPROVED', 'CREATED', 'FAILED', 'CANCELLED', 'EXPIRED', 'REFUND_PENDING', 'REFUNDED', 'DISPUTED'];
@@ -1092,12 +1669,8 @@ export function TransactionHistoryPage({
   const filteredPayments = useMemo(() => {
     const needle = searchQuery.trim().toLowerCase();
     const byAttributes = payments.filter((p) => {
-      if (statusFilter !== 'ALL' && String(p.status || '') !== statusFilter) {
-        return false;
-      }
-      if (networkFilter !== 'ALL' && String(p.network_environment || '') !== networkFilter) {
-        return false;
-      }
+      if (statusFilter !== 'ALL' && String(p.status || '') !== statusFilter) return false;
+      if (networkFilter !== 'ALL' && String(p.network_environment || '') !== networkFilter) return false;
       if (favoritesOnly) {
         const addr = String(p.recipient_address || p.merchant_support_email || '').toLowerCase();
         if (!addr || !favoriteAddressSet.has(addr)) return false;
@@ -1191,13 +1764,14 @@ export function TransactionHistoryPage({
 
   if (!user) {
     return (
-      <div className="mx-auto max-w-2xl px-6 py-20 text-center space-y-4">
-        <FileText className="mx-auto h-8 w-8 text-[#7E8799]" />
-        <h1 className="font-display text-2xl font-bold text-[#F1F3F7]">Sign In to View Transaction History</h1>
-        <p className="text-sm text-[#A3ACBE]">Access verified Pi receipts, submit refund requests, or file evidence-backed order disputes.</p>
-        <button type="button" onClick={() => onNavigate('register')} className="rounded-md bg-[#D4AF37] px-5 py-2.5 text-xs font-semibold text-[#0B0D12] cursor-pointer">
-          Sign In / Register
-        </button>
+      <div className="mx-auto max-w-2xl px-4 sm:px-6 py-20">
+        <EmptyState
+          icon={<FileText className="h-9 w-9" />}
+          title="Sign in to view your orders & receipts"
+          description="Access verified Pi payment receipts, pay pending invoices, review completed orders, or manage disputes."
+          actionLabel="Sign In / Register"
+          onAction={() => onNavigate('register')}
+        />
       </div>
     );
   }
@@ -1257,7 +1831,7 @@ export function TransactionHistoryPage({
     document.body.removeChild(anchor);
     URL.revokeObjectURL(url);
     setIsExportModalOpen(false);
-    setMsg(`Exported ${exportCandidatePayments.length} filtered transaction${exportCandidatePayments.length === 1 ? '' : 's'} to CSV.`);
+    setMsg(`Exported ${exportCandidatePayments.length} transaction${exportCandidatePayments.length === 1 ? '' : 's'} to CSV.`);
   };
 
   const handleConfirmPdfDownload = (rangeSuffix: string) => {
@@ -1274,7 +1848,7 @@ export function TransactionHistoryPage({
     doc.rect(0, 0, doc.internal.pageSize.getWidth(), 68, 'F');
     doc.setTextColor(212, 175, 55);
     doc.setFontSize(15);
-    doc.text('PI TRADE CONNECT — TRANSACTION REPORT', 36, 30);
+    doc.text('TRADE CONNECT PI — TRANSACTION REPORT', 36, 30);
     doc.setTextColor(225, 229, 238);
     doc.setFontSize(9.5);
     doc.text(`Account: ${user.email}   |   Generated: ${generatedAt}`, 36, 48);
@@ -1331,7 +1905,7 @@ export function TransactionHistoryPage({
         doc.setFontSize(8);
         doc.setTextColor(120, 128, 142);
         doc.text(
-          `PI TRADE CONNECT Printable Statement · Page ${data.pageNumber} of ${pageCount}`,
+          `TRADE CONNECT PI Printable Statement · Page ${data.pageNumber} of ${pageCount}`,
           36,
           doc.internal.pageSize.getHeight() - 18
         );
@@ -1396,7 +1970,7 @@ export function TransactionHistoryPage({
       setMsg(r.note);
       loadHistory();
     } catch (e) {
-      setErr((e as Error).message);
+      setErr(formatUserError(e));
     }
   };
 
@@ -1428,7 +2002,7 @@ export function TransactionHistoryPage({
       });
       setMsg(
         `Transaction ${String(disputeModalPayment.order_reference)} marked as DISPUTED (Case ${res.disputeId.slice(0, 12)}).${
-          res.merchantNotified ? ' Merchant has been notified with your evidence.' : ''
+          res.merchantNotified ? ' Seller has been notified with your evidence.' : ''
         }`
       );
       setDisputeModalPayment(null);
@@ -1437,9 +2011,40 @@ export function TransactionHistoryPage({
       setDisputeEvidenceRef('');
       loadHistory();
     } catch (e) {
-      setErr((e as Error).message);
+      setErr(formatUserError(e));
     } finally {
       setSubmittingDispute(false);
+    }
+  };
+
+  const handleSubmitReview = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!reviewModalPayment) return;
+    const orderId = String(reviewModalPayment.order_id);
+    setSubmittingReview(true);
+    setErr('');
+    setMsg('');
+    try {
+      await apiRequest('/api/v1/payments/reviews', {
+        method: 'POST',
+        body: JSON.stringify({
+          orderId,
+          rating: reviewRating,
+          comment: reviewComment.trim(),
+        }),
+      });
+      setReviewedOrderIds((prev) => ({ ...prev, [orderId]: true }));
+      setMsg(`Thank you! Your ${reviewRating}/5 verified review for ${String(reviewModalPayment.business_name)} is published.`);
+      setReviewModalPayment(null);
+      setReviewComment('');
+    } catch (e) {
+      if (e instanceof ApiError && e.code === 'REVIEW_ALREADY_SUBMITTED') {
+        setReviewedOrderIds((prev) => ({ ...prev, [orderId]: true }));
+        setReviewModalPayment(null);
+      }
+      setErr(formatUserError(e));
+    } finally {
+      setSubmittingReview(false);
     }
   };
 
@@ -1469,15 +2074,15 @@ export function TransactionHistoryPage({
           res.favorite!,
           ...prev.filter((f) => String(f.wallet_address || '').toLowerCase() !== walletAddress.toLowerCase()),
         ]);
-        setMsg(`Saved "${walletAddress}" to Favorites.`);
+        setMsg(`Saved "${walletAddress}" to favorite sellers.`);
       } else {
         setFavoriteWallets((prev) =>
           prev.filter((f) => String(f.wallet_address || '').toLowerCase() !== walletAddress.toLowerCase())
         );
-        setMsg(`Removed "${walletAddress}" from Favorites.`);
+        setMsg(`Removed "${walletAddress}" from favorite sellers.`);
       }
     } catch (error) {
-      setErr((error as Error).message);
+      setErr(formatUserError(error));
     } finally {
       setTogglingFavoriteAddr(null);
     }
@@ -1515,9 +2120,9 @@ export function TransactionHistoryPage({
         )
       );
       setEditingNotePayment(null);
-      setMsg(clearNote || (!res.privateLabel && !res.privateNote) ? 'Cleared private transaction note.' : 'Saved private transaction label & note.');
+      setMsg(clearNote || (!res.privateLabel && !res.privateNote) ? 'Cleared private note.' : 'Saved private label and note.');
     } catch (error) {
-      setErr((error as Error).message);
+      setErr(formatUserError(error));
     } finally {
       setSavingNote(false);
     }
@@ -1554,8 +2159,8 @@ export function TransactionHistoryPage({
   const renderTableHead = () => (
     <thead className="border-b border-white/10 text-[#9AA3B5]">
       <tr>
-        <th className="px-4 py-3">Transaction ID</th>
-        <th className="px-4 py-3">Recipient / Address</th>
+        <th className="px-4 py-3">Transaction &amp; Order</th>
+        <th className="px-4 py-3">Seller / Address</th>
         <th className="px-4 py-3">Network</th>
         <th className="px-4 py-3 text-right" aria-sort={getAriaSort('AMOUNT')}>
           <button
@@ -1593,11 +2198,130 @@ export function TransactionHistoryPage({
             {renderSortIcon('DATE')}
           </button>
         </th>
-        <th className="px-4 py-3">Private Label / Note</th>
+        <th className="px-4 py-3">Notes</th>
         <th className="px-4 py-3 text-right">Actions</th>
       </tr>
     </thead>
   );
+
+  const renderMobileCard = (p: Record<string, unknown>) => {
+    const txDisplay = String(p.pi_txid || p.transaction_id || p.pi_payment_id || p.id);
+    const recipientAddr = p.recipient_address
+      ? String(p.recipient_address)
+      : p.merchant_support_email
+        ? String(p.merchant_support_email)
+        : '';
+    const isFav = Boolean(recipientAddr && favoriteAddressSet.has(recipientAddr.toLowerCase()));
+    const isTogglingFav = Boolean(recipientAddr && togglingFavoriteAddr === recipientAddr.toLowerCase());
+    const privateLabel = String(p.private_label || '').trim();
+    const privateNote = String(p.private_note || '').trim();
+    const orderIdStr = String(p.order_id);
+    const canReview = p.status === 'COMPLETED' && (p.order_status === 'PAID' || p.order_status === 'FULFILLED') && !reviewedOrderIds[orderIdStr];
+
+    return (
+      <article key={String(p.id)} className="rounded-lg border border-white/10 bg-[#121620] p-4 space-y-3">
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0 space-y-0.5">
+            <div className="font-medium text-sm text-[#F1F3F7] truncate">{String(p.business_name)}</div>
+            <div className="font-mono text-[11px] text-[#7E8799] truncate">
+              <PrivacyMask>{String(p.order_reference)}</PrivacyMask>
+            </div>
+          </div>
+          <div className="text-right shrink-0 space-y-0.5">
+            <div className="font-mono text-sm font-semibold text-[#D4AF37] tabular-nums">
+              <PrivacyMask>{formatPi(String(p.amountPi || '0'))}</PrivacyMask>
+            </div>
+            <div>
+              <StatusText tone={getStatusTone(String(p.status || ''))}>
+                {humanizeStatus(p.status)}
+              </StatusText>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#9AA3B5] border-t border-white/10 pt-2.5">
+          <span className="font-mono truncate max-w-[180px]">
+            <PrivacyMask>{txDisplay}</PrivacyMask>
+          </span>
+          <span className="tabular-nums">{formatDateTime(p.created_at)}</span>
+        </div>
+
+        {(privateLabel || privateNote) && (
+          <div className="rounded bg-[#0B0D12] p-2 text-[11px] text-[#A3ACBE]">
+            {privateLabel && <span className="font-semibold text-[#D4AF37] mr-2">[{privateLabel}]</span>}
+            {privateNote}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-2 border-t border-white/10 pt-2.5">
+          {recipientAddr && (
+            <button
+              type="button"
+              disabled={isTogglingFav}
+              onClick={() => handleToggleFavoriteWallet(p)}
+              className={`inline-flex min-h-[36px] items-center gap-1 rounded border px-2.5 py-1 text-xs cursor-pointer ${
+                isFav
+                  ? 'border-[#D4AF37]/50 bg-[#D4AF37]/10 text-[#D4AF37]'
+                  : 'border-white/15 text-[#A3ACBE]'
+              }`}
+            >
+              <Star className={`h-3 w-3 ${isFav ? 'fill-current' : ''}`} />
+              <span>{isFav ? 'Saved' : 'Save Seller'}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => openNoteEditor(p)}
+            className="inline-flex min-h-[36px] items-center gap-1 rounded border border-white/15 px-2.5 py-1 text-xs text-[#A3ACBE] cursor-pointer"
+          >
+            <StickyNote className="h-3 w-3" />
+            <span>{privateLabel || privateNote ? 'Edit Note' : 'Add Note'}</span>
+          </button>
+          {canReview && (
+            <button
+              type="button"
+              onClick={() => {
+                setReviewModalPayment(p);
+                setReviewRating(5);
+                setReviewComment('');
+              }}
+              className="inline-flex min-h-[36px] items-center gap-1 rounded border border-[#D4AF37]/40 bg-[#D4AF37]/10 px-2.5 py-1 text-xs text-[#D4AF37] cursor-pointer"
+            >
+              <MessageSquarePlus className="h-3 w-3" />
+              <span>Rate Order</span>
+            </button>
+          )}
+          {p.status === 'COMPLETED' && (
+            <>
+              <button
+                type="button"
+                onClick={() => handleRequestRefund(orderIdStr)}
+                className="inline-flex min-h-[36px] items-center rounded border border-white/15 px-2.5 py-1 text-xs text-[#D4AF37] cursor-pointer"
+              >
+                Refund
+              </button>
+              <button
+                type="button"
+                onClick={() => openDisputeModal(p)}
+                className="inline-flex min-h-[36px] items-center rounded border border-red-500/30 px-2.5 py-1 text-xs text-red-300 cursor-pointer"
+              >
+                Dispute
+              </button>
+            </>
+          )}
+          {p.status === 'DISPUTED' && (
+            <button
+              type="button"
+              onClick={() => setViewingDisputePayment(p)}
+              className="inline-flex min-h-[36px] items-center rounded border border-red-500/30 px-2.5 py-1 text-xs text-red-300 cursor-pointer"
+            >
+              View Dispute
+            </button>
+          )}
+        </div>
+      </article>
+    );
+  };
 
   const renderTransactionRow = (p: Record<string, unknown>) => {
     const txDisplay = String(p.pi_txid || p.transaction_id || p.pi_payment_id || p.id);
@@ -1610,6 +2334,9 @@ export function TransactionHistoryPage({
     const isTogglingFav = Boolean(recipientAddr && togglingFavoriteAddr === recipientAddr.toLowerCase());
     const privateLabel = String(p.private_label || '').trim();
     const privateNote = String(p.private_note || '').trim();
+    const orderIdStr = String(p.order_id);
+    const canReview = p.status === 'COMPLETED' && (p.order_status === 'PAID' || p.order_status === 'FULFILLED') && !reviewedOrderIds[orderIdStr];
+
     return (
       <tr key={String(p.id)} className="hover:bg-white/[0.02]">
         <td className="px-4 py-3">
@@ -1621,7 +2348,7 @@ export function TransactionHistoryPage({
           </div>
         </td>
         <td className="px-4 py-3">
-          <div className="text-[#D1D7E3]">{String(p.business_name)}</div>
+          <div className="text-[#D1D7E3] font-medium">{String(p.business_name)}</div>
           {recipientAddr && (
             <div className="mt-0.5 flex items-center gap-2">
               <span className="font-mono text-[11px] text-[#7E8799] max-w-[175px] truncate" title={recipientAddr}>
@@ -1640,24 +2367,22 @@ export function TransactionHistoryPage({
                 }`}
               >
                 <Star className={`h-2.5 w-2.5 shrink-0 ${isFav ? 'fill-current' : ''}`} />
-                <span>{isFav ? 'Favorited' : 'Save to Favorites'}</span>
+                <span>{isFav ? 'Saved' : 'Save'}</span>
               </button>
             </div>
           )}
         </td>
         <td className="px-4 py-3 font-mono text-[#9AA3B5] whitespace-nowrap">{String(p.network_environment)}</td>
         <td className="px-4 py-3 text-right font-mono text-[#D4AF37] tabular-nums whitespace-nowrap">
-          <PrivacyMask>{String(p.amountPi)} Pi</PrivacyMask>
+          <PrivacyMask>{formatPi(String(p.amountPi || '0'))}</PrivacyMask>
         </td>
         <td className="px-4 py-3 whitespace-nowrap">
-          <span
-            className={`inline-flex items-center rounded border px-2 py-0.5 font-mono text-[11px] font-medium tracking-wide whitespace-nowrap ${getTransactionStatusBadgeClass(String(p.status || ''))}`}
-          >
-            {String(p.status)}
-          </span>
+          <StatusText tone={getStatusTone(String(p.status || ''))}>
+            {humanizeStatus(p.status)}
+          </StatusText>
         </td>
-        <td className="px-4 py-3 font-mono text-[#9AA3B5] tabular-nums whitespace-nowrap">
-          {p.created_at ? String(p.created_at).slice(0, 19).replace('T', ' ') : '-'}
+        <td className="px-4 py-3 text-[#9AA3B5] tabular-nums whitespace-nowrap">
+          {formatDateTime(p.created_at)}
         </td>
         <td className="px-4 py-3 max-w-[200px]">
           <div className="flex flex-col gap-1">
@@ -1683,11 +2408,24 @@ export function TransactionHistoryPage({
             className="inline-flex items-center gap-1 text-xs text-[#A3ACBE] hover:text-[#D4AF37] cursor-pointer"
           >
             <StickyNote className="h-3 w-3 shrink-0" />
-            <span>{privateLabel || privateNote ? 'Edit Note' : 'Add Note'}</span>
+            <span>{privateLabel || privateNote ? 'Edit Note' : 'Note'}</span>
           </button>
+          {canReview && (
+            <button
+              type="button"
+              onClick={() => {
+                setReviewModalPayment(p);
+                setReviewRating(5);
+                setReviewComment('');
+              }}
+              className="text-xs text-[#D4AF37] hover:underline cursor-pointer"
+            >
+              Rate
+            </button>
+          )}
           {p.status === 'COMPLETED' && (
             <>
-              <button type="button" onClick={() => handleRequestRefund(String(p.order_id))} className="text-xs text-[#D4AF37] hover:underline cursor-pointer">
+              <button type="button" onClick={() => handleRequestRefund(orderIdStr)} className="text-xs text-[#A3ACBE] hover:text-[#D4AF37] hover:underline cursor-pointer">
                 Refund
               </button>
               <button
@@ -1695,7 +2433,7 @@ export function TransactionHistoryPage({
                 onClick={() => openDisputeModal(p)}
                 className="text-xs text-red-400 hover:underline cursor-pointer"
               >
-                Mark as Disputed
+                Dispute
               </button>
             </>
           )}
@@ -1723,42 +2461,44 @@ export function TransactionHistoryPage({
     .join(' · ');
 
   return (
-    <div className="mx-auto max-w-6xl space-y-6 px-6 py-12">
+    <div className="mx-auto max-w-6xl space-y-6 px-4 sm:px-6 py-8 sm:py-12">
       <PageHeader
-        eyebrow="Ledger & Dispute Resolution"
-        title="Buyer Transaction History"
-        subtitle={`Verified server-recorded Pi payments for ${user.email}`}
+        eyebrow="Orders, Receipts & Disputes"
+        title="My Orders & Payment History"
+        subtitle={`Verified receipts, open invoices, and transaction exports for ${user.email}`}
         breadcrumbs={[
           { label: 'Home', page: 'home' },
-          { label: 'Transaction History' },
+          { label: 'Orders & Receipts' },
         ]}
         onNavigate={onNavigate}
         actions={
           <>
             <PrivacyModeToggle />
-            <button
+            <Button
               type="button"
+              variant="secondary"
+              size="sm"
               onClick={() => openExportModal('CSV')}
               disabled={filteredPayments.length === 0}
-              className="inline-flex min-h-[40px] items-center justify-center gap-2 rounded-md border border-[#D4AF37]/40 bg-[#D4AF37]/10 px-4 py-2 text-xs font-semibold text-[#D4AF37] hover:bg-[#D4AF37] hover:text-[#0B0D12] transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-[#D4AF37]/10 disabled:hover:text-[#D4AF37]"
             >
-              <Download className="h-3.5 w-3.5 shrink-0" />
-              <span>Download CSV</span>
-            </button>
-            <button
+              <Download className="h-3.5 w-3.5" />
+              <span>Export CSV</span>
+            </Button>
+            <Button
               type="button"
+              variant="secondary"
+              size="sm"
               onClick={() => openExportModal('PDF')}
               disabled={filteredPayments.length === 0}
-              className="inline-flex min-h-[40px] items-center justify-center gap-2 rounded-md border border-white/15 bg-[#121620] px-4 py-2 text-xs font-semibold text-[#F1F3F7] hover:border-[#D4AF37] hover:text-[#D4AF37] transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >
-              <Printer className="h-3.5 w-3.5 shrink-0" />
-              <span>Download PDF</span>
-            </button>
+              <Printer className="h-3.5 w-3.5" />
+              <span>PDF Report</span>
+            </Button>
           </>
         }
       />
 
-      {err && <AlertBanner variant="error" message={err} onRetry={loadHistory} />}
+      {err && <AlertBanner variant="error" message={err} onRetry={loadHistory} onDismiss={() => setErr('')} />}
       {msg && <AlertBanner variant="success" message={msg} onDismiss={() => setMsg('')} />}
 
       <ErrorBoundary compact fallbackTitle="Transaction analytics charts unavailable">
@@ -1785,32 +2525,33 @@ export function TransactionHistoryPage({
                 type="search"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search by recipient address, transaction ID, or private note..."
+                placeholder="Search by seller, order reference, transaction ID, or note..."
                 aria-label="Search by recipient address or transaction ID"
-                className="w-full rounded-md border border-white/15 bg-[#0B0D12] py-2 pl-9 pr-3 text-xs text-[#F1F3F7] placeholder:text-[#7E8799] focus:border-[#D4AF37] focus:outline-none"
+                className="w-full min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] py-2 pl-9 pr-3 text-xs text-[#F1F3F7] placeholder:text-[#7E8799] focus:border-[#D4AF37] focus:outline-none"
               />
             </div>
-            <button
+            <Button
               type="button"
+              variant="secondary"
+              size="sm"
               onClick={() => setIsQrScannerOpen(true)}
               aria-label="Scan QR code to search transactions"
-              className="inline-flex items-center justify-center gap-1.5 rounded-md border border-[#D4AF37]/40 bg-[#D4AF37]/10 px-3 py-2 text-xs font-semibold text-[#D4AF37] hover:bg-[#D4AF37] hover:text-[#0B0D12] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <QrCode className="h-3.5 w-3.5 shrink-0" />
+              <QrCode className="h-3.5 w-3.5" />
               <span>Scan QR</span>
-            </button>
+            </Button>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <select
               value={statusFilter}
               onChange={(e) => setStatusFilter(e.target.value)}
               aria-label="Filter by payment status"
-              className="rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
+              className="min-h-[40px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
             >
               <option value="ALL">All Statuses</option>
               {availableStatuses.map((status) => (
                 <option key={status} value={status}>
-                  {status}
+                  {humanizeStatus(status)}
                 </option>
               ))}
             </select>
@@ -1818,7 +2559,7 @@ export function TransactionHistoryPage({
               value={networkFilter}
               onChange={(e) => setNetworkFilter(e.target.value)}
               aria-label="Filter by network"
-              className="rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
+              className="min-h-[40px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
             >
               <option value="ALL">All Networks</option>
               {availableNetworks.map((net) => (
@@ -1831,14 +2572,14 @@ export function TransactionHistoryPage({
               type="button"
               onClick={() => setFavoritesOnly((prev) => !prev)}
               aria-pressed={favoritesOnly}
-              className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-2 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+              className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-md border px-3 py-2 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                 favoritesOnly
                   ? 'border-[#D4AF37]/60 bg-[#D4AF37]/15 text-[#D4AF37]'
                   : 'border-white/15 bg-[#0B0D12] text-[#A3ACBE] hover:border-white/30 hover:text-[#F1F3F7]'
               }`}
             >
               <Star className={`h-3 w-3 shrink-0 ${favoritesOnly ? 'fill-current' : ''}`} />
-              <span>Favorites ({favoriteWallets.length})</span>
+              <span>Saved ({favoriteWallets.length})</span>
             </button>
             {hasActiveFilters && (
               <button
@@ -1850,13 +2591,13 @@ export function TransactionHistoryPage({
                   setTimeRange('ALL');
                   setFavoritesOnly(false);
                 }}
-                className="rounded-md border border-white/15 px-3 py-2 text-xs text-[#A3ACBE] hover:border-white/30 hover:text-[#F1F3F7] whitespace-nowrap shrink-0 cursor-pointer"
+                className="min-h-[40px] rounded-md border border-white/15 px-3 py-2 text-xs text-[#A3ACBE] hover:border-white/30 hover:text-[#F1F3F7] whitespace-nowrap shrink-0 cursor-pointer"
               >
                 Clear
               </button>
             )}
             <span className="font-mono text-[11px] text-[#9AA3B5] tabular-nums whitespace-nowrap shrink-0 px-1">
-              {filteredPayments.length} of {payments.length}
+              {filteredPayments.length} / {payments.length}
             </span>
           </div>
         </div>
@@ -1885,7 +2626,7 @@ export function TransactionHistoryPage({
                   key={opt.value}
                   type="button"
                   onClick={() => setGroupBy(opt.value)}
-                  className={`rounded px-3 py-1 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                  className={`rounded px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                     active
                       ? 'bg-[#D4AF37] text-[#0B0D12] font-semibold'
                       : 'text-[#9AA3B5] hover:text-[#F1F3F7]'
@@ -1907,7 +2648,7 @@ export function TransactionHistoryPage({
                 Open Subscription Invoices &amp; Payment Requests
               </h2>
               <p className="text-xs text-[#9AA3B5]">
-                Pending merchant-issued recurring invoices and Quick Send requests ready for Pi Checkout.
+                Pending seller invoices ready for Pi Checkout.
               </p>
             </div>
             <span className="font-mono text-xs text-[#D4AF37] tabular-nums">{openInvoices.length} awaiting payment</span>
@@ -1918,22 +2659,24 @@ export function TransactionHistoryPage({
                 <div className="space-y-0.5">
                   <div className="font-medium text-[#F1F3F7]">{inv.itemTitle}</div>
                   <div className="font-mono text-[11px] text-[#9AA3B5]">
-                    <PrivacyMask>{inv.orderReference}</PrivacyMask> · {inv.merchant.business_name} · {inv.sourcePlatform || 'INVOICE'}
+                    <PrivacyMask>{inv.orderReference}</PrivacyMask> · {inv.merchant.business_name}
                   </div>
                 </div>
                 <div className="flex items-center gap-3">
-                  <span className="font-mono font-semibold text-[#D4AF37] tabular-nums"><PrivacyMask>{inv.totalPi} Pi</PrivacyMask></span>
+                  <span className="font-mono font-semibold text-[#D4AF37] tabular-nums">
+                    <PrivacyMask>{formatPi(inv.totalPi)}</PrivacyMask>
+                  </span>
                   {onStartCheckout && (
-                    <button
+                    <Button
                       type="button"
+                      size="sm"
                       onClick={() => {
                         onStartCheckout(inv);
                         onNavigate('checkout');
                       }}
-                      className="rounded-md bg-[#D4AF37] px-3 py-1.5 text-xs font-semibold text-[#0B0D12] hover:bg-[#E5C158] whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       Pay with Pi
-                    </button>
+                    </Button>
                   )}
                 </div>
               </div>
@@ -1942,43 +2685,45 @@ export function TransactionHistoryPage({
         </div>
       )}
 
-      {msg && <div className="rounded-md border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-200">{msg}</div>}
-      {err && <div className="rounded-md border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-200">{err}</div>}
-
       {payments.length === 0 ? (
-        <div className="rounded-lg border border-white/10 bg-[#121620] p-10 text-center text-sm text-[#9AA3B5]">
-          No transactions recorded for this account yet.
-        </div>
+        <EmptyState
+          icon={<FileText className="h-8 w-8" />}
+          title="No orders recorded yet"
+          description="Once you complete a purchase or pay a seller invoice using Pi, your verified receipts will appear here."
+          actionLabel="Explore Marketplace"
+          onAction={() => onNavigate('listings')}
+        />
       ) : filteredPayments.length === 0 ? (
-        <div className="rounded-lg border border-white/10 bg-[#121620] p-10 text-center space-y-3">
-          <div className="text-sm text-[#9AA3B5]">No transactions match the active filters.</div>
-          <button
-            type="button"
-            onClick={() => {
-              setSearchQuery('');
-              setStatusFilter('ALL');
-              setNetworkFilter('ALL');
-              setTimeRange('ALL');
-              setFavoritesOnly(false);
-            }}
-            className="rounded-md border border-white/15 px-4 py-2 text-xs text-[#F1F3F7] hover:border-[#D4AF37] cursor-pointer"
-          >
-            Reset Filters
-          </button>
-        </div>
+        <EmptyState
+          title="No transactions match these filters"
+          description="Try resetting your active search, status, network, or saved seller filters."
+          actionLabel="Reset Filters"
+          onAction={() => {
+            setSearchQuery('');
+            setStatusFilter('ALL');
+            setNetworkFilter('ALL');
+            setTimeRange('ALL');
+            setFavoritesOnly(false);
+          }}
+        />
       ) : groupBy === 'NONE' ? (
-        <div className="overflow-x-auto rounded-lg border border-white/10 bg-[#121620]">
-          <table className="w-full text-left text-xs">
-            {renderTableHead()}
-            <tbody className="divide-y divide-white/5">
-              {sortedPayments.map(renderTransactionRow)}
-            </tbody>
-          </table>
-        </div>
+        <>
+          <div className="md:hidden space-y-3">
+            {sortedPayments.map(renderMobileCard)}
+          </div>
+          <div className="hidden md:block overflow-x-auto rounded-lg border border-white/10 bg-[#121620]">
+            <table className="w-full text-left text-xs">
+              {renderTableHead()}
+              <tbody className="divide-y divide-white/5">
+                {sortedPayments.map(renderTransactionRow)}
+              </tbody>
+            </table>
+          </div>
+        </>
       ) : (
         <div className="space-y-4">
           {groupedPayments.map((group) => (
-            <div key={group.key} className="overflow-x-auto rounded-lg border border-white/10 bg-[#121620]">
+            <div key={group.key} className="overflow-hidden rounded-lg border border-white/10 bg-[#121620]">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-[#0B0D12] px-4 py-3">
                 <div className="flex items-center gap-2">
                   <Calendar className="h-3.5 w-3.5 text-[#D4AF37] shrink-0" />
@@ -1989,21 +2734,27 @@ export function TransactionHistoryPage({
                     {group.items.length} transaction{group.items.length === 1 ? '' : 's'}
                   </span>
                   <span className="font-semibold text-[#D4AF37]">
-                    Subtotal: <PrivacyMask>{group.totalPi.toFixed(2)} Pi</PrivacyMask>
+                    Subtotal: <PrivacyMask>{formatPi(group.totalPi.toFixed(2))}</PrivacyMask>
                   </span>
                 </div>
               </div>
-              <table className="w-full text-left text-xs">
-                {renderTableHead()}
-                <tbody className="divide-y divide-white/5">
-                  {group.items.map(renderTransactionRow)}
-                </tbody>
-              </table>
+              <div className="md:hidden space-y-3 p-3">
+                {group.items.map(renderMobileCard)}
+              </div>
+              <div className="hidden md:block overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  {renderTableHead()}
+                  <tbody className="divide-y divide-white/5">
+                    {group.items.map(renderTransactionRow)}
+                  </tbody>
+                </table>
+              </div>
             </div>
           ))}
         </div>
       )}
 
+      {/* CSV / PDF Export Modal */}
       {isExportModalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
@@ -2021,14 +2772,14 @@ export function TransactionHistoryPage({
                 <div className="flex items-center gap-2 text-[#D4AF37]">
                   <Calendar className="h-4 w-4 shrink-0" />
                   <span className="text-[11px] font-mono uppercase tracking-wider">
-                    {exportFormat === 'PDF' ? 'PDF Report Confirmation' : 'CSV Export Confirmation'}
+                    {exportFormat === 'PDF' ? 'PDF Statement' : 'CSV Spreadsheet Export'}
                   </span>
                 </div>
                 <h2 id="export-csv-modal-title" className="font-display text-lg font-semibold text-[#F1F3F7]">
-                  {exportFormat === 'PDF' ? 'Generate Printable PDF Report' : 'Select Export Date Range'}
+                  {exportFormat === 'PDF' ? 'Download Printable PDF Statement' : 'Select Export Date Range'}
                 </h2>
                 <p className="text-xs text-[#9AA3B5]">
-                  Export respects your active search, status, network, and time-range filters. Leave dates blank to include all filtered transactions.
+                  Export uses your active search, status, network, and time-range filters. Leave dates blank to include all filtered records.
                 </p>
               </div>
               <button
@@ -2129,9 +2880,7 @@ export function TransactionHistoryPage({
             </div>
 
             {isInvalidDateRange ? (
-              <div className="rounded-md border border-red-500/35 bg-red-500/10 p-3 text-xs text-red-200">
-                Start date must be on or before end date.
-              </div>
+              <AlertBanner variant="error" message="Start date must be on or before end date." />
             ) : (
               <div className="rounded-md border border-white/10 bg-[#0B0D12] p-3.5 text-xs space-y-1.5">
                 <div className="flex items-center justify-between">
@@ -2142,42 +2891,36 @@ export function TransactionHistoryPage({
                 </div>
                 <div className="flex items-center justify-between">
                   <span className="text-[#9AA3B5]">Total export volume</span>
-                  <span className="font-mono font-semibold text-[#D4AF37] tabular-nums">{exportTotalPi} Pi</span>
+                  <span className="font-mono font-semibold text-[#D4AF37] tabular-nums">
+                    {formatPi(exportTotalPi)}
+                  </span>
                 </div>
                 {exportCandidatePayments.length === 0 && (
                   <p className="pt-1 text-[11px] text-amber-300">
-                    No filtered transactions fall within the selected date range.
+                    No filtered transactions fall within this date range.
                   </p>
                 )}
               </div>
             )}
 
             <div className="flex items-center justify-end gap-3 border-t border-white/10 pt-4">
-              <button
-                type="button"
-                onClick={() => setIsExportModalOpen(false)}
-                className="rounded-md border border-white/15 px-4 py-2 text-xs font-medium text-[#A3ACBE] hover:border-white/30 hover:text-[#F1F3F7] whitespace-nowrap shrink-0 cursor-pointer"
-              >
+              <Button type="button" variant="secondary" onClick={() => setIsExportModalOpen(false)}>
                 Cancel
-              </button>
-              <button
+              </Button>
+              <Button
                 type="button"
                 onClick={handleConfirmExport}
                 disabled={isInvalidDateRange || exportCandidatePayments.length === 0}
-                className="inline-flex items-center justify-center gap-2 rounded-md bg-[#D4AF37] px-4 py-2 text-xs font-semibold text-[#0B0D12] hover:bg-[#E5C158] transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
               >
-                {exportFormat === 'PDF' ? (
-                  <Printer className="h-3.5 w-3.5 shrink-0" />
-                ) : (
-                  <Download className="h-3.5 w-3.5 shrink-0" />
-                )}
+                {exportFormat === 'PDF' ? <Printer className="h-3.5 w-3.5" /> : <Download className="h-3.5 w-3.5" />}
                 <span>{exportFormat === 'PDF' ? 'Confirm & Download PDF' : 'Confirm & Download CSV'}</span>
-              </button>
+              </Button>
             </div>
           </div>
         </div>
       )}
 
+      {/* Private Note Editor Modal */}
       {editingNotePayment && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
@@ -2201,7 +2944,7 @@ export function TransactionHistoryPage({
                   Transaction Label &amp; Note
                 </h2>
                 <p className="font-mono text-[11px] text-[#9AA3B5]">
-                  {String(editingNotePayment.order_reference)} · {String(editingNotePayment.amountPi)} Pi
+                  {String(editingNotePayment.order_reference)} · {formatPi(String(editingNotePayment.amountPi))}
                 </p>
               </div>
               <button
@@ -2257,35 +3000,29 @@ export function TransactionHistoryPage({
             </div>
 
             <div className="flex items-center justify-between gap-2 border-t border-white/10 pt-4">
-              <button
+              <Button
                 type="button"
+                variant="ghost"
+                size="sm"
                 disabled={savingNote}
                 onClick={(e) => handleSavePrivateNote(e, true)}
-                className="rounded-md border border-white/15 px-3 py-2 text-xs text-[#9AA3B5] hover:border-red-400/50 hover:text-red-300 whitespace-nowrap cursor-pointer disabled:opacity-40"
               >
                 Clear Note
-              </button>
+              </Button>
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setEditingNotePayment(null)}
-                  className="rounded-md border border-white/15 px-4 py-2 text-xs font-medium text-[#A3ACBE] hover:border-white/30 hover:text-[#F1F3F7] whitespace-nowrap cursor-pointer"
-                >
+                <Button type="button" variant="secondary" size="sm" onClick={() => setEditingNotePayment(null)}>
                   Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={savingNote}
-                  className="rounded-md bg-[#D4AF37] px-4 py-2 text-xs font-semibold text-[#0B0D12] hover:bg-[#E5C158] whitespace-nowrap cursor-pointer disabled:opacity-40"
-                >
+                </Button>
+                <Button type="submit" size="sm" disabled={savingNote}>
                   {savingNote ? 'Saving...' : 'Save Note'}
-                </button>
+                </Button>
               </div>
             </div>
           </form>
         </div>
       )}
 
+      {/* Open Dispute Modal */}
       {disputeModalPayment && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
@@ -2306,10 +3043,11 @@ export function TransactionHistoryPage({
                   <span className="font-mono text-[11px] tracking-wider">Buyer Dispute Resolution</span>
                 </div>
                 <h2 id="dispute-modal-title" className="font-display text-lg font-semibold text-[#F1F3F7]">
-                  Mark Transaction as Disputed
+                  Open Order Dispute
                 </h2>
                 <p className="font-mono text-[11px] text-[#9AA3B5]">
-                  {String(disputeModalPayment.order_reference)} · {String(disputeModalPayment.business_name)} · {String(disputeModalPayment.amountPi)} Pi
+                  {String(disputeModalPayment.order_reference)} · {String(disputeModalPayment.business_name)} ·{' '}
+                  {formatPi(String(disputeModalPayment.amountPi))}
                 </p>
               </div>
               <button
@@ -2324,21 +3062,21 @@ export function TransactionHistoryPage({
 
             <div className="space-y-3">
               <label className="block space-y-1.5">
-                <span className="block text-[11px] font-medium text-[#A3ACBE]">Dispute Reason Category</span>
+                <span className="block text-[11px] font-medium text-[#A3ACBE]">Reason</span>
                 <select
                   value={disputeReason}
                   onChange={(e) => setDisputeReason(e.target.value)}
                   className="w-full rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
                 >
-                  <option value="NON_DELIVERY">Non-Delivery (Item or Service Not Received)</option>
-                  <option value="SIGNIFICANTLY_NOT_AS_DESCRIBED">Significantly Not As Described</option>
+                  <option value="NON_DELIVERY">Item or Service Not Received</option>
+                  <option value="SIGNIFICANTLY_NOT_AS_DESCRIBED">Not As Described</option>
                   <option value="SERVICE_INCOMPLETE">Service Incomplete</option>
                   <option value="UNAUTHORIZED_CHARGE">Unauthorized Charge</option>
                 </select>
               </label>
 
               <label className="block space-y-1.5">
-                <span className="block text-[11px] font-medium text-[#A3ACBE]">Issue Summary (min 10 characters)</span>
+                <span className="block text-[11px] font-medium text-[#A3ACBE]">Issue Summary (min 10 chars)</span>
                 <textarea
                   required
                   minLength={10}
@@ -2360,13 +3098,13 @@ export function TransactionHistoryPage({
                   rows={4}
                   value={disputeEvidence}
                   onChange={(e) => setDisputeEvidence(e.target.value)}
-                  placeholder="Provide factual evidence to share with the merchant and dispute review team..."
+                  placeholder="Share factual evidence with the seller and dispute review team..."
                   className="w-full rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7] placeholder:text-[#7E8799] focus:border-[#D4AF37] focus:outline-none"
                 />
               </label>
 
               <label className="block space-y-1.5">
-                <span className="block text-[11px] font-medium text-[#A3ACBE]">Evidence Reference / Link (Optional)</span>
+                <span className="block text-[11px] font-medium text-[#A3ACBE]">Reference / Tracking Link (Optional)</span>
                 <input
                   type="text"
                   maxLength={500}
@@ -2379,111 +3117,140 @@ export function TransactionHistoryPage({
             </div>
 
             <div className="rounded-md border border-amber-500/25 bg-amber-500/10 p-3 text-[11px] text-amber-200">
-              Submitting marks this payment as <span className="font-mono font-semibold">DISPUTED</span>, attaches your evidence, and notifies {String(disputeModalPayment.business_name)} immediately.
+              Submitting places the order under dispute, attaches your evidence, and notifies {String(disputeModalPayment.business_name)} right away.
             </div>
 
             <div className="flex items-center justify-end gap-2 border-t border-white/10 pt-3">
-              <button
-                type="button"
-                onClick={() => setDisputeModalPayment(null)}
-                className="rounded-md border border-white/15 px-4 py-2 text-xs font-medium text-[#A3ACBE] hover:border-white/30 hover:text-[#F1F3F7] whitespace-nowrap cursor-pointer"
-              >
+              <Button type="button" variant="secondary" size="sm" onClick={() => setDisputeModalPayment(null)}>
                 Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={submittingDispute}
-                className="rounded-md bg-red-500 px-4 py-2 text-xs font-semibold text-white hover:bg-red-400 whitespace-nowrap cursor-pointer disabled:opacity-50"
-              >
-                {submittingDispute ? 'Submitting...' : 'Submit Dispute & Notify Merchant'}
-              </button>
+              </Button>
+              <Button type="submit" variant="danger" size="sm" disabled={submittingDispute}>
+                {submittingDispute ? 'Submitting...' : 'Submit Dispute & Notify Seller'}
+              </Button>
             </div>
           </form>
         </div>
       )}
 
-      {viewingDisputePayment && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
-          onClick={() => setViewingDisputePayment(null)}
-        >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="view-dispute-modal-title"
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-lg border border-white/15 bg-[#121620] p-6 shadow-2xl space-y-4"
-          >
-            <div className="flex items-start justify-between gap-4 border-b border-white/10 pb-3">
-              <div className="space-y-1">
-                <div className="font-mono text-[11px] text-red-300">Dispute Record</div>
-                <h2 id="view-dispute-modal-title" className="font-display text-lg font-semibold text-[#F1F3F7]">
-                  {String(viewingDisputePayment.order_reference)} · {String(viewingDisputePayment.dispute_status || 'OPEN')}
-                </h2>
+      {/* View Dispute Modal */}
+      <Modal
+        open={Boolean(viewingDisputePayment)}
+        title={
+          viewingDisputePayment
+            ? `${String(viewingDisputePayment.order_reference)} · ${humanizeStatus(viewingDisputePayment.dispute_status || 'OPEN')}`
+            : 'Dispute Details'
+        }
+        eyebrow="Dispute Record"
+        onClose={() => setViewingDisputePayment(null)}
+      >
+        {viewingDisputePayment && (
+          <div className="space-y-3 text-xs">
+            <div>
+              <div className="text-[#9AA3B5]">Reason Category</div>
+              <div className="font-mono text-[#F1F3F7] mt-0.5">
+                {String(viewingDisputePayment.dispute_reason_category || '-')}
               </div>
-              <button
-                type="button"
-                aria-label="Close dispute details"
-                onClick={() => setViewingDisputePayment(null)}
-                className="rounded-md p-1.5 text-[#9AA3B5] hover:bg-white/5 hover:text-[#F1F3F7] cursor-pointer"
-              >
-                <X className="h-4 w-4" />
-              </button>
             </div>
-            <div className="space-y-3 text-xs">
-              <div>
-                <div className="text-[#9AA3B5]">Reason Category</div>
-                <div className="font-mono text-[#F1F3F7] mt-0.5">{String(viewingDisputePayment.dispute_reason_category || '-')}</div>
+            <div>
+              <div className="text-[#9AA3B5]">Issue Summary</div>
+              <div className="mt-1 rounded-md border border-white/10 bg-[#0B0D12] p-3 text-[#D1D7E3]">
+                {String(viewingDisputePayment.dispute_description || 'No description recorded.')}
               </div>
-              <div>
-                <div className="text-[#9AA3B5]">Buyer Issue Summary</div>
-                <div className="mt-1 rounded-md border border-white/10 bg-[#0B0D12] p-3 text-[#D1D7E3]">
-                  {String(viewingDisputePayment.dispute_description || 'No description recorded.')}
-                </div>
-              </div>
-              {(() => {
-                let items: Array<{ type?: string; content?: string }> = [];
-                try {
-                  items = JSON.parse(String(viewingDisputePayment.dispute_evidence_json || '[]'));
-                } catch {
-                  items = [];
-                }
-                if (items.length === 0) return null;
-                return (
-                  <div>
-                    <div className="text-[#9AA3B5]">Submitted Evidence</div>
-                    <div className="mt-1 space-y-2">
-                      {items.map((ev, idx) => (
-                        <div key={idx} className="rounded-md border border-white/10 bg-[#0B0D12] p-3 text-[#D1D7E3]">
-                          <div className="font-mono text-[10px] text-[#D4AF37] mb-1">{ev.type || 'EVIDENCE'}</div>
-                          <div>{ev.content}</div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                );
-              })()}
-              {Boolean(viewingDisputePayment.dispute_merchant_response) && (
+            </div>
+            {(() => {
+              let items: Array<{ type?: string; content?: string }> = [];
+              try {
+                items = JSON.parse(String(viewingDisputePayment.dispute_evidence_json || '[]'));
+              } catch {
+                items = [];
+              }
+              if (items.length === 0) return null;
+              return (
                 <div>
-                  <div className="text-[#9AA3B5]">Merchant Response</div>
-                  <div className="mt-1 rounded-md border border-emerald-500/25 bg-emerald-500/10 p-3 text-emerald-200">
-                    {String(viewingDisputePayment.dispute_merchant_response)}
+                  <div className="text-[#9AA3B5]">Submitted Evidence</div>
+                  <div className="mt-1 space-y-2">
+                    {items.map((ev, idx) => (
+                      <div key={idx} className="rounded-md border border-white/10 bg-[#0B0D12] p-3 text-[#D1D7E3]">
+                        <div className="font-mono text-[10px] text-[#D4AF37] mb-1">{ev.type || 'EVIDENCE'}</div>
+                        <div>{ev.content}</div>
+                      </div>
+                    ))}
                   </div>
                 </div>
-              )}
-            </div>
+              );
+            })()}
+            {Boolean(viewingDisputePayment.dispute_merchant_response) && (
+              <div>
+                <div className="text-[#9AA3B5]">Seller Response</div>
+                <div className="mt-1 rounded-md border border-emerald-500/25 bg-emerald-500/10 p-3 text-emerald-200">
+                  {String(viewingDisputePayment.dispute_merchant_response)}
+                </div>
+              </div>
+            )}
             <div className="flex justify-end border-t border-white/10 pt-3">
-              <button
-                type="button"
-                onClick={() => setViewingDisputePayment(null)}
-                className="rounded-md border border-white/15 px-4 py-2 text-xs text-[#F1F3F7] cursor-pointer"
-              >
+              <Button type="button" variant="secondary" size="sm" onClick={() => setViewingDisputePayment(null)}>
                 Close
-              </button>
+              </Button>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </Modal>
+
+      {/* Verified Purchase Review Modal */}
+      <Modal
+        open={Boolean(reviewModalPayment)}
+        title={reviewModalPayment ? `Review ${String(reviewModalPayment.business_name)}` : 'Leave Verified Review'}
+        eyebrow={reviewModalPayment ? `Order ${String(reviewModalPayment.order_reference)}` : undefined}
+        onClose={() => setReviewModalPayment(null)}
+      >
+        {reviewModalPayment && (
+          <form onSubmit={handleSubmitReview} className="space-y-4">
+            <div className="space-y-2">
+              <div className="text-xs font-medium text-[#A3ACBE]">Rating (1–5 Stars)</div>
+              <div className="flex items-center gap-2">
+                {[1, 2, 3, 4, 5].map((star) => (
+                  <button
+                    key={star}
+                    type="button"
+                    onClick={() => setReviewRating(star)}
+                    aria-label={`${star} star${star === 1 ? '' : 's'}`}
+                    className={`min-h-[40px] min-w-[40px] flex items-center justify-center rounded-md border cursor-pointer transition-colors ${
+                      reviewRating >= star
+                        ? 'border-[#D4AF37]/60 bg-[#D4AF37]/15 text-[#D4AF37]'
+                        : 'border-white/15 bg-[#0B0D12] text-[#7E8799]'
+                    }`}
+                  >
+                    <Star className={`h-4 w-4 ${reviewRating >= star ? 'fill-current' : ''}`} />
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <label className="block space-y-1.5">
+              <span className="block text-xs font-medium text-[#A3ACBE]">Your Verified Review (min 5 chars)</span>
+              <textarea
+                required
+                minLength={5}
+                maxLength={1000}
+                rows={4}
+                value={reviewComment}
+                onChange={(e) => setReviewComment(e.target.value)}
+                placeholder="Share how fast delivery was, item quality, and communication..."
+                className="w-full rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
+              />
+            </label>
+
+            <div className="flex justify-end gap-2 border-t border-white/10 pt-3">
+              <Button type="button" variant="secondary" size="sm" onClick={() => setReviewModalPayment(null)}>
+                Cancel
+              </Button>
+              <Button type="submit" size="sm" disabled={submittingReview}>
+                {submittingReview ? 'Submitting...' : 'Publish Verified Review'}
+              </Button>
+            </div>
+          </form>
+        )}
+      </Modal>
 
       <QrScannerModal
         isOpen={isQrScannerOpen}
@@ -2492,7 +3259,7 @@ export function TransactionHistoryPage({
           setSearchQuery(searchValue);
           setIsQrScannerOpen(false);
           setErr('');
-          setMsg(`Applied scanned QR code "${searchValue}" to transaction search.`);
+          setMsg(`Applied scanned QR code "${searchValue}" to search.`);
         }}
       />
     </div>

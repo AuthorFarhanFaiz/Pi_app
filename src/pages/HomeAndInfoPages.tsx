@@ -2,14 +2,20 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   ArrowRight,
   Check,
+  Compass,
   Copy,
   Download,
   ExternalLink,
+  Layers,
   Lock,
   ShieldCheck,
+  ShoppingBag,
+  Store,
 } from 'lucide-react';
 import { apiRequest, asArray, triggerVerifiedDownload, type PageRoute } from '../lib/api';
-import { AlertBanner, PageHeader, StatusText } from '../components/ui';
+import { formatUserError } from '../lib/errors';
+import { formatInteger, formatPi, humanizeNetworkMode } from '../lib/format';
+import { AlertBanner, Button, PageHeader, StatusText } from '../components/ui';
 
 interface PublicMetrics {
   merchantsRegistered: number;
@@ -18,6 +24,13 @@ interface PublicMetrics {
   activeListings: number;
   completedTransactions: number;
   completedVolumePi: string;
+}
+
+interface CategoryItem {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
 }
 
 interface PlanItem {
@@ -34,21 +47,37 @@ interface PlanItem {
 
 export function HomePage({ onNavigate }: { onNavigate: (p: PageRoute, subTab?: string) => void }) {
   const [metrics, setMetrics] = useState<PublicMetrics | null>(null);
+  const [categories, setCategories] = useState<CategoryItem[]>([]);
   const [health, setHealth] = useState<{ piNetworkMode: string; highValuePaymentsEnabled: boolean } | null>(null);
   const [apiNotice, setApiNotice] = useState('');
+  const [loading, setLoading] = useState(true);
   const [heroImgFailed, setHeroImgFailed] = useState(false);
 
   const loadHomeData = useCallback(async () => {
+    setLoading(true);
     setApiNotice('');
     try {
-      const [m, h] = await Promise.all([
+      const [mRes, cRes, hRes] = await Promise.allSettled([
         apiRequest<PublicMetrics>('/api/v1/commerce/public-metrics'),
+        apiRequest<{ categories?: CategoryItem[] }>('/api/v1/commerce/categories'),
         apiRequest<{ piNetworkMode: string; highValuePaymentsEnabled: boolean }>('/api/v1/health'),
       ]);
-      setMetrics(m);
-      setHealth(h);
-    } catch (err) {
-      setApiNotice((err as Error).message || 'Live telemetry unavailable.');
+
+      if (mRes.status === 'fulfilled') {
+        setMetrics(mRes.value);
+      }
+      if (cRes.status === 'fulfilled') {
+        setCategories(asArray<CategoryItem>(cRes.value.categories));
+      }
+      if (hRes.status === 'fulfilled') {
+        setHealth(hRes.value);
+      }
+      if (mRes.status === 'rejected' || cRes.status === 'rejected') {
+        const reason = mRes.status === 'rejected' ? mRes.reason : (cRes as PromiseRejectedResult).reason;
+        setApiNotice(formatUserError(reason, 'Live marketplace records are temporarily unavailable.'));
+      }
+    } finally {
+      setLoading(false);
     }
   }, []);
 
@@ -57,77 +86,68 @@ export function HomePage({ onNavigate }: { onNavigate: (p: PageRoute, subTab?: s
   }, [loadHomeData]);
 
   return (
-    <div className="space-y-20 sm:space-y-24 pb-20 sm:pb-24">
-      {/* Hero Section */}
+    <div className="space-y-20 sm:space-y-24 pb-16 sm:pb-24">
+      {/* 1. Hero Section */}
       <section className="border-b border-white/10 bg-[#0B0D12]">
-        <div className="mx-auto grid max-w-7xl grid-cols-1 items-stretch gap-10 lg:gap-12 px-4 sm:px-6 py-12 sm:py-16 lg:grid-cols-12 lg:py-24">
+        <div className="mx-auto grid max-w-7xl grid-cols-1 items-stretch gap-10 lg:gap-12 px-4 sm:px-6 py-12 sm:py-16 lg:grid-cols-12 lg:py-20">
           <div className="flex flex-col justify-center space-y-6 lg:col-span-6">
             <div className="text-xs font-medium text-[#D4AF37]">
-              Global Commerce Infrastructure · Pi Network Platform v2 · WooCommerce &amp; REST SDK
+              Global Pi Commerce &amp; Store Integration Platform
             </div>
             <h1 className="font-display text-3xl sm:text-4xl lg:text-5xl font-bold tracking-tight text-[#F1F3F7] [text-wrap:balance]">
-              Connect existing stores and merchants to verified Pi payments
+              Buy and sell globally using Pi.
             </h1>
             <p className="max-w-xl text-sm sm:text-base leading-relaxed text-[#A3ACBE]">
-              PI TRADE CONNECT equips WooCommerce storefronts, B2B suppliers, and independent merchants with server-approved Pi Network checkout, exact decimal ledger accounting, and genuine buyer–seller matching—without building an isolated audience from zero.
+              Shop verified products and business services, post custom purchase requests, or connect your WooCommerce and custom online store to accept server-verified Pi payments.
             </p>
-            <div className="flex flex-wrap items-center gap-3 sm:gap-4 pt-2">
+
+            <div className="flex flex-wrap items-center gap-3 pt-1">
+              <Button size="lg" onClick={() => onNavigate('listings', 'catalog')}>
+                Explore Marketplace
+                <ArrowRight className="h-4 w-4" />
+              </Button>
+              <Button size="lg" variant="secondary" onClick={() => onNavigate('register')}>
+                Start Selling
+              </Button>
               <button
                 type="button"
                 onClick={() => onNavigate('woocommerce')}
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-md bg-[#D4AF37] px-5 py-3 text-sm font-semibold text-[#0B0D12] hover:bg-[#E5C158] transition-colors cursor-pointer"
-              >
-                Install WooCommerce Gateway
-                <ArrowRight className="h-4 w-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => onNavigate('explore')}
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-md border border-white/15 bg-[#121620] px-5 py-3 text-sm font-medium text-[#F1F3F7] hover:border-[#D4AF37]/60 transition-colors cursor-pointer"
-              >
-                Explore Ecosystems
-              </button>
-              <button
-                type="button"
-                onClick={() => onNavigate('listings', 'catalog')}
                 className="inline-flex min-h-[44px] items-center gap-1.5 px-2 py-2 text-xs font-semibold text-[#D4AF37] hover:underline cursor-pointer"
               >
-                Live Catalog &rarr;
+                Connect WooCommerce Store &rarr;
               </button>
             </div>
-            <div className="pt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#7E8799]">
+
+            <div className="pt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#7E8799]">
               <span>
-                Active Environment:{' '}
-                <span className="font-mono text-[#D1D7E3]">{health?.piNetworkMode || 'testnet_sandbox'}</span>
-              </span>
-              <span aria-hidden="true">·</span>
-              <span>
-                High-Value Gate:{' '}
+                Environment:{' '}
                 <span className="font-mono text-[#D1D7E3]">
-                  {health?.highValuePaymentsEnabled ? 'Enabled (KYB)' : 'Disabled until KYB & Mainnet approval'}
+                  {humanizeNetworkMode(health?.piNetworkMode || 'testnet_sandbox')}
                 </span>
               </span>
+              <span aria-hidden="true">·</span>
+              <span>Non-custodial wallet safety by default</span>
             </div>
           </div>
 
           <div className="lg:col-span-6 flex items-stretch">
-            <div className="relative w-full overflow-hidden rounded-lg border border-white/10 bg-[#121620] min-h-[260px] sm:min-h-[320px]">
+            <div className="relative w-full overflow-hidden rounded-lg border border-white/10 bg-[#121620] min-h-[260px] sm:min-h-[340px]">
               {!heroImgFailed ? (
                 <img
                   src="/src/assets/images/hero_commerce_network_1795186621856.jpg"
-                  alt="PI TRADE CONNECT modular institutional payment settlement blocks"
+                  alt="TRADE CONNECT PI commerce and payment verification architecture"
                   referrerPolicy="no-referrer"
                   onError={() => setHeroImgFailed(true)}
                   className="h-full w-full object-cover"
                 />
               ) : (
                 <div className="flex h-full min-h-[260px] flex-col justify-center p-8 space-y-3 bg-[#121620]">
-                  <div className="font-mono text-xs text-[#D4AF37]">PI PLATFORM API V2 ARCHITECTURE</div>
+                  <div className="font-mono text-xs text-[#D4AF37]">SERVER-VERIFIED PI COMMERCE</div>
                   <div className="font-display text-xl font-semibold text-[#F1F3F7]">
-                    Server-Verified Three-Phase Settlement
+                    Shopper Checkout, Store Plugins &amp; Order Protection
                   </div>
                   <p className="text-xs leading-relaxed text-[#A3ACBE]">
-                    Order Creation &rarr; Server Approve &rarr; Blockchain Confirm &rarr; Signed Storefront Webhook
+                    Order Creation &rarr; Server Approval &rarr; Blockchain Verification &rarr; Verified Receipt
                   </p>
                 </div>
               )}
@@ -137,117 +157,228 @@ export function HomePage({ onNavigate }: { onNavigate: (p: PageRoute, subTab?: s
         </div>
       </section>
 
-      {/* Live Database Ledger Strip (100% genuine database counts, zero fabrication) */}
-      <section className="mx-auto max-w-7xl px-4 sm:px-6 space-y-4">
-        {apiNotice && (
-          <AlertBanner variant="warning" message={apiNotice} onRetry={() => void loadHomeData()} />
-        )}
-        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#7E8799]">
-          <span>Live Network Registry Counts (Queried from Relational Ledger)</span>
-          <span className="font-mono">1 Pi = 10,000,000 stroops</span>
+      {/* 2. How It Works (4 Clear Steps) */}
+      <section className="mx-auto max-w-7xl px-4 sm:px-6 space-y-8">
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
+          <div className="space-y-2 max-w-2xl">
+            <div className="text-xs font-medium text-[#D4AF37]">Simple Four-Step Flow</div>
+            <h2 className="font-display text-2xl sm:text-3xl font-bold text-[#F1F3F7]">
+              How TRADE CONNECT PI works
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('how-it-works')}
+            className="text-xs font-semibold text-[#D4AF37] hover:underline cursor-pointer self-start sm:self-auto"
+          >
+            Read technical payment lifecycle &rarr;
+          </button>
         </div>
-        <div className="grid grid-cols-2 gap-4 border border-white/10 bg-[#121620] p-5 sm:p-6 rounded-lg md:grid-cols-4">
-          <div>
-            <div className="text-xs text-[#9AA3B5]">Registered Merchants</div>
-            <div className="mt-1 font-mono text-xl sm:text-2xl font-semibold text-[#F1F3F7] tabular-nums">
-              {metrics ? metrics.merchantsRegistered : '0'}
+
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          {[
+            {
+              step: '01',
+              title: 'Discover or Request',
+              desc: 'Browse verified products and business services by category, or post a custom purchase request for sellers to match.',
+            },
+            {
+              step: '02',
+              title: 'Connect Store or Account',
+              desc: 'Shoppers sign in cleanly; business owners connect their WooCommerce or custom website with one API key.',
+            },
+            {
+              step: '03',
+              title: 'Pay Safely with Pi',
+              desc: 'Every order total and Pi blockchain transaction is verified by our backend before an order is marked paid.',
+            },
+            {
+              step: '04',
+              title: 'Track Orders & Receipts',
+              desc: 'Inspect live payment records, download CSV or PDF statements, manage subscriptions, or resolve disputes.',
+            },
+          ].map((item) => (
+            <div key={item.step} className="rounded-lg border border-white/10 bg-[#121620] p-5 space-y-2.5">
+              <div className="font-mono text-xs font-semibold text-[#D4AF37]">STEP {item.step}</div>
+              <h3 className="font-display text-base font-semibold text-[#F1F3F7]">{item.title}</h3>
+              <p className="text-xs leading-relaxed text-[#A3ACBE]">{item.desc}</p>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* 3. Categories Discovery (6 Live Relational Categories) */}
+      <section className="mx-auto max-w-7xl px-4 sm:px-6 space-y-6">
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
+          <div className="space-y-1.5">
+            <div className="text-xs font-medium text-[#D4AF37]">Marketplace Directory</div>
+            <h2 className="font-display text-2xl sm:text-3xl font-bold text-[#F1F3F7]">
+              Browse Commerce Categories
+            </h2>
+            <p className="text-sm text-[#A3ACBE]">
+              Jump directly into verified merchant goods and business services.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('explore')}
+            className="text-xs font-semibold text-[#D4AF37] hover:underline cursor-pointer self-start sm:self-auto"
+          >
+            Explore all integrations &rarr;
+          </button>
+        </div>
+
+        {apiNotice && (
+          <AlertBanner
+            variant="warning"
+            message={apiNotice}
+            onRetry={() => void loadHomeData()}
+          />
+        )}
+
+        {loading ? (
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {Array.from({ length: 6 }).map((_, idx) => (
+              <div key={idx} className="h-28 animate-pulse rounded-lg border border-white/10 bg-[#121620]" />
+            ))}
+          </div>
+        ) : categories.length === 0 ? (
+          <div className="rounded-lg border border-white/10 bg-[#121620] p-6 text-xs text-[#A3ACBE]">
+            Live category records will appear here once database migrations complete. You can still inspect the{' '}
+            <button
+              type="button"
+              onClick={() => onNavigate('listings', 'catalog')}
+              className="text-[#D4AF37] underline cursor-pointer"
+            >
+              Marketplace
+            </button>{' '}
+            or read the{' '}
+            <button
+              type="button"
+              onClick={() => onNavigate('woocommerce')}
+              className="text-[#D4AF37] underline cursor-pointer"
+            >
+              WooCommerce integration guide
+            </button>.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {categories.map((cat) => (
+              <button
+                key={cat.id}
+                type="button"
+                onClick={() => onNavigate('listings', `cat:${cat.id}`)}
+                className="group flex flex-col justify-between rounded-lg border border-white/10 bg-[#121620] p-5 text-left hover:border-[#D4AF37]/50 transition-colors cursor-pointer space-y-3"
+              >
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <Layers className="h-4 w-4 text-[#D4AF37] shrink-0" />
+                    <ArrowRight className="h-4 w-4 text-[#7E8799] group-hover:text-[#D4AF37] transition-colors" />
+                  </div>
+                  <h3 className="font-display text-base font-semibold text-[#F1F3F7] group-hover:text-[#D4AF37] transition-colors">
+                    {cat.name}
+                  </h3>
+                  <p className="text-xs leading-relaxed text-[#A3ACBE]">{cat.description}</p>
+                </div>
+                <div className="text-xs font-medium text-[#D4AF37]">View listings &rarr;</div>
+              </button>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* 4. Buyer vs Merchant Paths */}
+      <section className="mx-auto max-w-7xl px-4 sm:px-6">
+        <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
+          <div className="rounded-lg border border-white/10 bg-[#121620] p-6 sm:p-8 flex flex-col justify-between gap-6">
+            <div className="space-y-3">
+              <div className="inline-flex items-center gap-2 text-xs font-medium text-[#D4AF37]">
+                <ShoppingBag className="h-4 w-4" />
+                <span>For Shoppers &amp; Procurement Buyers</span>
+              </div>
+              <h2 className="font-display text-xl sm:text-2xl font-bold text-[#F1F3F7]">
+                Shop verified sellers or post what you need
+              </h2>
+              <p className="text-sm leading-relaxed text-[#A3ACBE]">
+                Compare real merchant listings, track every Pi payment receipt in your Order History, bookmark trusted wallets, and file evidence-backed disputes if fulfillment goes wrong.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-3">
+              <Button onClick={() => onNavigate('listings', 'catalog')}>Browse Catalog</Button>
+              <Button variant="secondary" onClick={() => onNavigate('listings', 'matching')}>
+                Post Purchase Request
+              </Button>
             </div>
           </div>
-          <div>
-            <div className="text-xs text-[#9AA3B5]">Connected Stores</div>
-            <div className="mt-1 font-mono text-xl sm:text-2xl font-semibold text-[#F1F3F7] tabular-nums">
-              {metrics ? metrics.connectedStores : '0'}
+
+          <div className="rounded-lg border border-white/10 bg-[#121620] p-6 sm:p-8 flex flex-col justify-between gap-6">
+            <div className="space-y-3">
+              <div className="inline-flex items-center gap-2 text-xs font-medium text-[#D4AF37]">
+                <Store className="h-4 w-4" />
+                <span>For Merchants &amp; Online Store Owners</span>
+              </div>
+              <h2 className="font-display text-xl sm:text-2xl font-bold text-[#F1F3F7]">
+                Accept Pi in WooCommerce or publish directly
+              </h2>
+              <p className="text-sm leading-relaxed text-[#A3ACBE]">
+                Keep your existing WordPress store or custom checkout. Install the free plugin, create recurring subscription plans, send Quick Send invoices, and keep 2FA-protected control over your payouts.
+              </p>
             </div>
-          </div>
-          <div>
-            <div className="text-xs text-[#9AA3B5]">Active Catalog Listings</div>
-            <div className="mt-1 font-mono text-xl sm:text-2xl font-semibold text-[#F1F3F7] tabular-nums">
-              {metrics ? metrics.activeListings : '0'}
-            </div>
-          </div>
-          <div>
-            <div className="text-xs text-[#9AA3B5]">Verified Completed Volume</div>
-            <div className="mt-1 font-mono text-xl sm:text-2xl font-semibold text-[#D4AF37] tabular-nums">
-              {metrics ? `${metrics.completedVolumePi} Pi` : '0 Pi'}
+            <div className="flex flex-wrap gap-3">
+              <Button onClick={() => onNavigate('register')}>Create Merchant Account</Button>
+              <Button variant="secondary" onClick={() => onNavigate('woocommerce')}>
+                WooCommerce Plugin
+              </Button>
             </div>
           </div>
         </div>
       </section>
 
-      {/* Core Capabilities */}
-      <section className="mx-auto max-w-7xl px-4 sm:px-6">
-        <div className="max-w-2xl space-y-3">
-          <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-[#F1F3F7] [text-wrap:balance]">
-            Built for existing commerce ecosystems, not isolated hype
-          </h2>
-          <p className="text-sm leading-relaxed text-[#A3ACBE]">
-            Merchants keep their established storefronts, customer relationships, and fulfillment workflows while adding transparent Pi checkout backed by server-side blockchain verification.
-          </p>
+      {/* 5. Live Network Registry & Security Guarantees */}
+      <section className="mx-auto max-w-7xl px-4 sm:px-6 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">
+              Live Platform Activity &amp; Safeguards
+            </h2>
+            <p className="text-xs text-[#7E8799]">
+              Real database totals only — never padded or simulated.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('security')}
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#D4AF37] hover:underline cursor-pointer"
+          >
+            <ShieldCheck className="h-4 w-4" />
+            <span>Security &amp; Compliance Overview</span>
+          </button>
         </div>
 
-        <div className="mt-10 grid grid-cols-1 gap-6 md:grid-cols-12">
-          <div className="md:col-span-7 rounded-lg border border-white/10 bg-[#121620] p-6 sm:p-7 space-y-4">
-            <div className="text-xs font-medium text-[#D4AF37]">01 · WooCommerce &amp; Storefront Connectors</div>
-            <h3 className="font-display text-xl font-semibold text-[#F1F3F7]">
-              Installable WordPress gateway with HPOS &amp; Checkout Blocks support
-            </h3>
-            <p className="text-sm leading-relaxed text-[#A3ACBE]">
-              Drop-in WordPress plugin architecture featuring admin credential configuration, server-verified order creation, HMAC-SHA256 webhooks with replay protection, and automated WooCommerce order status synchronization—zero source code edits required.
-            </p>
-            <button
-              type="button"
-              onClick={() => onNavigate('woocommerce')}
-              className="inline-flex items-center gap-2 text-xs font-semibold text-[#D4AF37] hover:underline cursor-pointer"
-            >
-              View WooCommerce Setup &amp; Download Plugin
-              <ArrowRight className="h-3.5 w-3.5" />
-            </button>
+        <div className="grid grid-cols-2 gap-4 rounded-lg border border-white/10 bg-[#121620] p-5 sm:p-6 md:grid-cols-4">
+          <div>
+            <div className="text-xs text-[#9AA3B5]">Registered Merchants</div>
+            <div className="mt-1 font-mono text-xl sm:text-2xl font-semibold text-[#F1F3F7] tabular-nums">
+              {metrics ? formatInteger(metrics.merchantsRegistered) : '0'}
+            </div>
           </div>
-
-          <div className="md:col-span-5 rounded-lg border border-white/10 bg-[#121620] p-6 sm:p-7 space-y-4">
-            <div className="text-xs font-medium text-[#A78BFA]">02 · Server-Verified Pi Lifecycle</div>
-            <h3 className="font-display text-xl font-semibold text-[#F1F3F7]">
-              Three-phase payment integrity
-            </h3>
-            <p className="text-sm leading-relaxed text-[#A3ACBE]">
-              Frontend callbacks never mark an order paid. Every payment moves strictly from <span className="font-mono text-[#F1F3F7]">PENDING</span> to server <span className="font-mono text-[#F1F3F7]">APPROVED</span> and <span className="font-mono text-[#F1F3F7]">COMPLETED</span> via Pi Platform API v2 with duplicate <span className="font-mono text-[#F1F3F7]">txid</span> and amount tampering protection.
-            </p>
+          <div>
+            <div className="text-xs text-[#9AA3B5]">Connected Stores</div>
+            <div className="mt-1 font-mono text-xl sm:text-2xl font-semibold text-[#F1F3F7] tabular-nums">
+              {metrics ? formatInteger(metrics.connectedStores) : '0'}
+            </div>
           </div>
-
-          <div className="md:col-span-5 rounded-lg border border-white/10 bg-[#121620] p-6 sm:p-7 space-y-4">
-            <div className="text-xs font-medium text-[#A78BFA]">03 · Genuine Buyer–Seller Matching</div>
-            <h3 className="font-display text-xl font-semibold text-[#F1F3F7]">
-              Verified catalog &amp; purchase request engine
-            </h3>
-            <p className="text-sm leading-relaxed text-[#A3ACBE]">
-              Connects buyer purchase requests with real merchant inventory based on category, target budget, delivery region, and KYB status. Never fabricates listings, reviews, or demand.
-            </p>
-            <button
-              type="button"
-              onClick={() => onNavigate('listings', 'matching')}
-              className="inline-flex items-center gap-2 text-xs font-semibold text-[#D4AF37] hover:underline cursor-pointer"
-            >
-              Open Matching Engine
-              <ArrowRight className="h-3.5 w-3.5" />
-            </button>
+          <div>
+            <div className="text-xs text-[#9AA3B5]">Active Listings</div>
+            <div className="mt-1 font-mono text-xl sm:text-2xl font-semibold text-[#F1F3F7] tabular-nums">
+              {metrics ? formatInteger(metrics.activeListings) : '0'}
+            </div>
           </div>
-
-          <div className="md:col-span-7 rounded-lg border border-white/10 bg-[#121620] p-6 sm:p-7 space-y-4">
-            <div className="text-xs font-medium text-[#D4AF37]">04 · Decimal-Safe Commission &amp; Risk Governance</div>
-            <h3 className="font-display text-xl font-semibold text-[#F1F3F7]">
-              Integer stroops storage &amp; compliant settlement boundaries
-            </h3>
-            <p className="text-sm leading-relaxed text-[#A3ACBE]">
-              All financial figures are stored as 64-bit integer stroops and calculated with arbitrary-precision decimals. Custodial App-to-User (A2U) payouts and high-value transactions remain gated behind verified Pi KYB and regulatory authorization.
-            </p>
-            <button
-              type="button"
-              onClick={() => onNavigate('security')}
-              className="inline-flex items-center gap-2 text-xs font-semibold text-[#D4AF37] hover:underline cursor-pointer"
-            >
-              Inspect Security Architecture
-              <ArrowRight className="h-3.5 w-3.5" />
-            </button>
+          <div>
+            <div className="text-xs text-[#9AA3B5]">Verified Pi Settled</div>
+            <div className="mt-1 font-mono text-xl sm:text-2xl font-semibold text-[#D4AF37] tabular-nums">
+              {metrics ? formatPi(metrics.completedVolumePi, 2) : '0.00 Pi'}
+            </div>
           </div>
         </div>
       </section>
@@ -257,11 +388,11 @@ export function HomePage({ onNavigate }: { onNavigate: (p: PageRoute, subTab?: s
 
 export function HowItWorksPage({ onNavigate }: { onNavigate: (p: PageRoute, subTab?: string) => void }) {
   return (
-    <div className="mx-auto max-w-5xl space-y-12 px-4 sm:px-6 py-12 sm:py-16">
+    <div className="mx-auto max-w-5xl space-y-10 px-4 sm:px-6 py-10 sm:py-14">
       <PageHeader
-        eyebrow="Payment Architecture & Pi Feasibility"
-        title="How PI TRADE CONNECT verifies and settles Pi commerce"
-        subtitle="Official Pi Network Platform API v2 separates User-to-App (U2A) payments from App-to-User (A2U) payouts and does not provide native multi-recipient split payments or built-in escrow smart contracts. PI TRADE CONNECT is architected around those verified constraints."
+        eyebrow="Payment Flow & Wallet Safety"
+        title="How TRADE CONNECT PI verifies and settles payments"
+        subtitle="Every Pi payment moves through a strict three-phase server check so neither buyers nor merchants face double charges, tampered amounts, or fake payment confirmations."
         breadcrumbs={[
           { label: 'Home', page: 'home' },
           { label: 'How It Works' },
@@ -269,22 +400,22 @@ export function HowItWorksPage({ onNavigate }: { onNavigate: (p: PageRoute, subT
         onNavigate={onNavigate}
       />
 
-      <div className="grid grid-cols-1 gap-6 md:grid-cols-3">
+      <div className="grid grid-cols-1 gap-5 md:grid-cols-3">
         {[
           {
-            step: '01 · Server Order & Risk Check',
-            body: 'Storefront or buyer checkout creates an order on our backend. Prices, discounts, and fees are recalculated strictly in integer stroops on the server, and velocity/high-value compliance gates are evaluated.',
+            step: '01 · Server Order & Price Lock',
+            body: 'When a buyer clicks Buy or checks out on WooCommerce, our backend calculates prices, discounts, and fees in exact Pi stroops and evaluates safety rules before payment begins.',
           },
           {
-            step: '02 · Pi SDK U2A Authorization',
-            body: 'Inside the Pi Browser, Pi.createPayment triggers onReadyForServerApproval. Our backend calls POST /v2/payments/{id}/approve with the confidential Server API Key before the Pioneer signs.',
+            step: '02 · Pi Wallet Authorization',
+            body: 'Inside Pi Browser, the buyer approves the payment request. Our backend confirms the payment details directly with Pi Network using confidential server credentials.',
           },
           {
-            step: '03 · Blockchain Completion & Webhook',
-            body: 'After blockchain submission, onReadyForServerCompletion sends the txid to our backend, which verifies POST /v2/payments/{id}/complete, writes immutable commission/ledger entries, and dispatches an HMAC-SHA256 webhook.',
+            step: '03 · Blockchain Confirmation & Receipt',
+            body: 'Once the Pi blockchain returns a transaction ID, our backend verifies completion, saves the verified receipt, and sends a signed update to the connected store.',
           },
         ].map((item) => (
-          <div key={item.step} className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-3">
+          <div key={item.step} className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-2.5">
             <div className="text-sm font-semibold text-[#D4AF37]">{item.step}</div>
             <p className="text-sm leading-relaxed text-[#A3ACBE]">{item.body}</p>
           </div>
@@ -293,37 +424,31 @@ export function HowItWorksPage({ onNavigate }: { onNavigate: (p: PageRoute, subT
 
       <div className="rounded-lg border border-white/10 bg-[#121620] p-6 sm:p-8 space-y-5">
         <h2 className="font-display text-xl font-semibold text-[#F1F3F7]">
-          Compliant Settlement Modes (Pi Feasibility Disclosure)
+          Settlement Modes &amp; Compliance Boundaries
         </h2>
         <div className="grid grid-cols-1 gap-6 md:grid-cols-2 text-sm text-[#A3ACBE]">
           <div className="space-y-2">
-            <div className="font-semibold text-[#F1F3F7]">Mode A: Direct Merchant-Owned App (Default)</div>
+            <div className="font-semibold text-[#F1F3F7]">Direct Merchant App Mode (Default)</div>
             <p className="leading-relaxed">
-              Merchants connect their own Pi Developer Portal App credentials to their WooCommerce or custom store. Customer Pi flows directly into the merchant&apos;s own Pi Application Wallet, eliminating unapproved third-party custody while PI TRADE CONNECT handles orchestration, verification, analytics, and SaaS billing.
+              Merchants use their own Pi Developer App credentials on WooCommerce or custom storefronts. Buyer Pi settles straight into the merchant&apos;s wallet while TRADE CONNECT PI handles order verification, analytics, and invoices.
             </p>
           </div>
           <div className="space-y-2">
-            <div className="font-semibold text-[#F1F3F7]">Mode B: Facilitated A2U Payouts (KYB-Gated)</div>
+            <div className="font-semibold text-[#F1F3F7]">Facilitated Payouts (KYB-Gated)</div>
             <p className="leading-relaxed">
-              Automated App-to-User (A2U) disbursements and split payouts remain disabled (<span className="font-mono text-[#F1F3F7]">ENABLE_CUSTODIAL_A2U_PAYOUTS=false</span>) until the operator completes Pi Network Business KYB, Mainnet App Approval, and applicable money-transmission compliance.
+              Automated platform payouts (<span className="font-mono text-[#F1F3F7]">ENABLE_CUSTODIAL_A2U_PAYOUTS=false</span>) and high-value commercial settlements remain locked until full business KYB and compliance checks are approved.
             </p>
           </div>
         </div>
         <div className="flex flex-wrap gap-3 pt-2">
-          <button
-            type="button"
-            onClick={() => onNavigate('register')}
-            className="min-h-[44px] rounded-md bg-[#D4AF37] px-5 py-2.5 text-xs font-semibold text-[#0B0D12] hover:bg-[#E5C158] cursor-pointer"
-          >
-            Register a Merchant Account
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('explore')}
-            className="min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-5 py-2.5 text-xs font-medium text-[#F1F3F7] hover:border-white/30 cursor-pointer"
-          >
-            Explore Connectors
-          </button>
+          <Button onClick={() => onNavigate('listings', 'catalog')}>Browse Marketplace</Button>
+          <Button variant="secondary" onClick={() => onNavigate('register')}>
+            Create Account
+          </Button>
+          <Button variant="ghost" onClick={() => onNavigate('explore')}>
+            <Compass className="h-4 w-4" />
+            Explore Integrations
+          </Button>
         </div>
       </div>
     </div>
@@ -349,33 +474,24 @@ export function WooCommercePage({ onNavigate }: { onNavigate: (p: PageRoute, sub
   };
 
   return (
-    <div className="mx-auto max-w-6xl space-y-12 px-4 sm:px-6 py-12 sm:py-16">
+    <div className="mx-auto max-w-6xl space-y-12 px-4 sm:px-6 py-10 sm:py-14">
       <div className="grid grid-cols-1 items-stretch gap-10 lg:grid-cols-12">
         <div className="space-y-5 lg:col-span-7 flex flex-col justify-center">
           <div className="text-xs font-medium text-[#D4AF37]">WordPress 6.2+ · WooCommerce 8.0–9.4 · HPOS &amp; Blocks Ready</div>
           <h1 className="font-display text-3xl font-bold text-[#F1F3F7] sm:text-4xl [text-wrap:balance]">
-            PI TRADE CONNECT for WooCommerce
+            Accept Pi in your WooCommerce store in minutes
           </h1>
           <p className="text-sm leading-relaxed text-[#A3ACBE]">
-            Install the standalone WordPress payment gateway ZIP directly from WordPress Admin without modifying a single line of PHP or JavaScript. Supports Classic Checkout, WooCommerce Cart/Checkout Blocks, High-Performance Order Storage (HPOS), multisite cleanup, and HMAC-signed webhooks.
+            Upload the standalone WordPress plugin ZIP directly inside WordPress Admin with zero coding required. Works with both Classic Checkout and WooCommerce Checkout Blocks, High-Performance Order Storage (HPOS), and HMAC-signed webhooks.
           </p>
-          <div className="flex flex-wrap gap-3 pt-2">
-            <button
-              type="button"
-              disabled={downloading}
-              onClick={handleDownloadPlugin}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-md bg-[#D4AF37] px-5 py-3 text-xs font-semibold text-[#0B0D12] hover:bg-[#E5C158] disabled:opacity-50 cursor-pointer"
-            >
+          <div className="flex flex-wrap gap-3 pt-1">
+            <Button disabled={downloading} onClick={handleDownloadPlugin}>
               <Download className="h-4 w-4" />
               {downloading ? 'Checking Archive...' : 'Download WooCommerce Plugin ZIP'}
-            </button>
-            <button
-              type="button"
-              onClick={() => onNavigate('merchant-dashboard')}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-md border border-white/15 bg-[#121620] px-5 py-3 text-xs font-medium text-[#F1F3F7] hover:border-white/30 cursor-pointer"
-            >
+            </Button>
+            <Button variant="secondary" onClick={() => onNavigate('merchant-dashboard', 'developers')}>
               Generate Store API Key
-            </button>
+            </Button>
           </div>
           {downloadStatus && (
             <AlertBanner variant="warning" message={downloadStatus} onDismiss={() => setDownloadStatus('')} />
@@ -386,7 +502,7 @@ export function WooCommercePage({ onNavigate }: { onNavigate: (p: PageRoute, sub
             {!imgFailed ? (
               <img
                 src="/src/assets/images/woocommerce_integration_visual_1795186621869.jpg"
-                alt="PI TRADE CONNECT WooCommerce gateway hardware bridge representation"
+                alt="TRADE CONNECT PI WooCommerce payment gateway integration"
                 referrerPolicy="no-referrer"
                 onError={() => setImgFailed(true)}
                 className="h-full w-full object-cover"
@@ -404,22 +520,22 @@ export function WooCommercePage({ onNavigate }: { onNavigate: (p: PageRoute, sub
 
       <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
         <div className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-3">
-          <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">Installation Steps</h2>
+          <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">5-Step WordPress Setup</h2>
           <ol className="list-decimal list-inside space-y-2 text-sm text-[#A3ACBE]">
             <li>Download <span className="font-mono text-[#F1F3F7]">PI-TRADE-CONNECT-WOOCOMMERCE-PLUGIN.zip</span>.</li>
-            <li>In WordPress Admin, open Plugins &rarr; Add New &rarr; Upload Plugin and activate.</li>
-            <li>Open WooCommerce &rarr; Settings &rarr; Payments &rarr; PI TRADE CONNECT.</li>
-            <li>Paste your API Base URL, Store ID, Merchant API Key, and Webhook Secret.</li>
-            <li>Enable Pi Testnet Sandbox mode and verify an end-to-end checkout before Mainnet.</li>
+            <li>In WordPress Admin, open Plugins &rarr; Add New &rarr; Upload Plugin and activate it.</li>
+            <li>Open WooCommerce &rarr; Settings &rarr; Payments &rarr; TRADE CONNECT PI.</li>
+            <li>Paste your API Base URL, Store ID, Merchant API Key, and Webhook Secret from your Merchant Portal.</li>
+            <li>Enable Pi Testnet Sandbox mode and run a test order before going live.</li>
           </ol>
         </div>
         <div className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-3">
-          <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">Included Security Safeguards</h2>
+          <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">Built-In Security Safeguards</h2>
           <ul className="space-y-2 text-sm text-[#A3ACBE]">
-            <li>Nonces (<span className="font-mono text-[#D1D7E3]">wp_create_nonce</span>) and WordPress sanitization on all AJAX endpoints.</li>
-            <li>HMAC-SHA256 webhook verification with 300-second timestamp replay window.</li>
-            <li>Secret-redacted <span className="font-mono text-[#D1D7E3]">WC_Logger</span> output—API keys are never written to disk logs.</li>
-            <li>Orders transition to Paid (<span className="font-mono text-[#D1D7E3]">payment_complete($txid)</span>) only after backend <span className="font-mono text-[#D1D7E3]">/complete</span>.</li>
+            <li>WordPress nonces and strict field sanitization on every checkout action.</li>
+            <li>HMAC-SHA256 webhook signature verification with a 300-second replay window.</li>
+            <li>Secret-redacted logging so API keys are never written to disk logs.</li>
+            <li>Orders mark Paid only after server verification of Pi blockchain completion.</li>
           </ul>
         </div>
       </div>
@@ -475,11 +591,11 @@ const expected = crypto
   };
 
   return (
-    <div className="mx-auto max-w-6xl space-y-10 px-4 sm:px-6 py-12 sm:py-16">
+    <div className="mx-auto max-w-6xl space-y-10 px-4 sm:px-6 py-10 sm:py-14">
       <PageHeader
         eyebrow="REST API v1 · JavaScript SDK · PHP 8.1+ SDK"
         title="Developer Integration Reference"
-        subtitle="Integrate custom e-commerce websites, booking systems, or B2B procurement platforms using versioned REST endpoints and HMAC-signed webhooks."
+        subtitle="Connect custom e-commerce checkouts, booking systems, or B2B procurement workflows using versioned REST endpoints and signed webhooks."
         breadcrumbs={[
           { label: 'Home', page: 'home' },
           { label: 'Developers & Docs' },
@@ -494,7 +610,7 @@ const expected = crypto
             <button
               type="button"
               onClick={() => copyText('order', createOrderSnippet)}
-              className="inline-flex items-center gap-1 rounded border border-white/15 px-2.5 py-1 text-[11px] text-[#A3ACBE] hover:text-white cursor-pointer"
+              className="inline-flex min-h-[32px] items-center gap-1 rounded border border-white/15 px-2.5 py-1 text-[11px] text-[#A3ACBE] hover:text-white cursor-pointer"
             >
               {copiedId === 'order' ? <Check className="h-3 w-3 text-emerald-300" /> : <Copy className="h-3 w-3" />}
               {copiedId === 'order' ? 'Copied' : 'Copy'}
@@ -511,7 +627,7 @@ const expected = crypto
             <button
               type="button"
               onClick={() => copyText('webhook', webhookSnippet)}
-              className="inline-flex items-center gap-1 rounded border border-white/15 px-2.5 py-1 text-[11px] text-[#A3ACBE] hover:text-white cursor-pointer"
+              className="inline-flex min-h-[32px] items-center gap-1 rounded border border-white/15 px-2.5 py-1 text-[11px] text-[#A3ACBE] hover:text-white cursor-pointer"
             >
               {copiedId === 'webhook' ? <Check className="h-3 w-3 text-emerald-300" /> : <Copy className="h-3 w-3" />}
               {copiedId === 'webhook' ? 'Copied' : 'Copy'}
@@ -551,14 +667,10 @@ const expected = crypto
             <div className="text-sm font-semibold text-[#F1F3F7]">Complete Source &amp; Documentation Package</div>
             <div className="text-xs text-[#A3ACBE]">Includes JS SDK, PHP SDK, WooCommerce Plugin, migrations, tests, and full docs.</div>
           </div>
-          <button
-            type="button"
-            onClick={handleDownloadComplete}
-            className="inline-flex min-h-[44px] items-center gap-2 rounded-md border border-[#D4AF37]/50 bg-[#D4AF37]/10 px-4 py-2 text-xs font-semibold text-[#D4AF37] hover:bg-[#D4AF37] hover:text-[#0B0D12] cursor-pointer"
-          >
+          <Button variant="secondary" onClick={handleDownloadComplete}>
             <Download className="h-4 w-4" />
             Download Complete Archive ZIP
-          </button>
+          </Button>
         </div>
         {downloadStatus && (
           <AlertBanner variant="warning" message={downloadStatus} onDismiss={() => setDownloadStatus('')} />
@@ -582,7 +694,7 @@ export function PricingPage({ onNavigate }: { onNavigate: (p: PageRoute, subTab?
       const r = await apiRequest<{ plans?: PlanItem[] }>('/api/v1/plans');
       setPlans(asArray<PlanItem>(r.plans));
     } catch (err) {
-      setLoadError((err as Error).message || 'Unable to load merchant plan schedules from API.');
+      setLoadError(formatUserError(err, 'Unable to load merchant plan schedules right now.'));
       setPlans([]);
     } finally {
       setLoading(false);
@@ -599,11 +711,11 @@ export function PricingPage({ onNavigate }: { onNavigate: (p: PageRoute, subTab?
   const netEst = Math.max(0, Math.round((validAmount - feeEst) * 1e7) / 1e7);
 
   return (
-    <div className="mx-auto max-w-7xl space-y-12 px-4 sm:px-6 py-12 sm:py-16">
+    <div className="mx-auto max-w-7xl space-y-12 px-4 sm:px-6 py-10 sm:py-14">
       <PageHeader
-        eyebrow="Transparent Revenue Model · Microtransaction Viable"
+        eyebrow="Transparent Merchant Fee Schedule"
         title="Merchant Plans & Service Fees"
-        subtitle="Illustrative Testnet & platform schedules below. No flat per-transaction penalty that breaks small Pi purchases; exact fee disclosures appear before every buyer checkout."
+        subtitle="Built for both microtransactions and commercial orders. Buyers always see exact fee breakdowns before confirming any Pi payment."
         breadcrumbs={[
           { label: 'Home', page: 'home' },
           { label: 'Pricing' },
@@ -631,9 +743,9 @@ export function PricingPage({ onNavigate }: { onNavigate: (p: PageRoute, subTab?
         </div>
       ) : plans.length === 0 ? (
         <div className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-2 text-xs text-[#A3ACBE]">
-          <div className="font-semibold text-[#F1F3F7]">Standard Schedule Reference (Offline Fallback)</div>
+          <div className="font-semibold text-[#F1F3F7]">Standard Schedule Reference</div>
           <p>
-            FREE (1.50%), STARTER (1.00%), PROFESSIONAL (0.75%), and ENTERPRISE (0.50%). Connect to the platform API endpoint at <span className="font-mono text-[#D4AF37]">/api/v1/plans</span> to inspect live tenant limits and select a billing tier.
+            FREE (1.50%), STARTER (1.00%), PROFESSIONAL (0.75%), and ENTERPRISE (0.50%). Merchants can select or change their active plan tier directly inside Merchant Portal &rarr; Verification &amp; Security.
           </p>
         </div>
       ) : (
@@ -658,42 +770,38 @@ export function PricingPage({ onNavigate }: { onNavigate: (p: PageRoute, subTab?
                   ))}
                 </ul>
               </div>
-              <button
-                type="button"
-                onClick={() => onNavigate('register')}
-                className="min-h-[44px] w-full rounded-md border border-white/15 bg-[#191F2E] py-2 text-xs font-semibold text-[#F1F3F7] hover:border-[#D4AF37] cursor-pointer"
-              >
-                Select {p.planTier}
-              </button>
+              <Button variant="secondary" className="w-full" onClick={() => onNavigate('register')}>
+                Start with {p.planTier}
+              </Button>
             </div>
           ))}
         </div>
       )}
 
-      {/* Interactive Transparent Fee Estimator */}
+      {/* Interactive Fee Estimator */}
       <div className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">Illustrative Commission Calculator</h2>
-          <StatusText tone="gold">Integer Stroops Precision</StatusText>
+          <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">Fee &amp; Seller Payout Calculator</h2>
+          <StatusText tone="gold">Exact Stroop Precision</StatusText>
         </div>
         <div className="grid grid-cols-1 gap-4 md:grid-cols-4">
           <label className="space-y-1 text-xs text-[#A3ACBE]">
-            <span>Transaction Value (Pi)</span>
+            <span>Order Amount (Pi)</span>
             <input
               type="number"
               min="0.01"
               step="0.01"
               value={calcAmount}
               onChange={(e) => setCalcAmount(e.target.value)}
-              className="w-full rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 font-mono text-sm text-[#F1F3F7]"
+              className="w-full min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 font-mono text-sm text-[#F1F3F7]"
             />
           </label>
           <label className="space-y-1 text-xs text-[#A3ACBE]">
-            <span>Plan Rate</span>
+            <span>Merchant Plan Tier</span>
             <select
               value={calcRateBps}
               onChange={(e) => setCalcRateBps(Number(e.target.value))}
-              className="w-full rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-sm text-[#F1F3F7]"
+              className="w-full min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-sm text-[#F1F3F7]"
             >
               <option value={150}>FREE (1.50%)</option>
               <option value={100}>STARTER (1.00%)</option>
@@ -702,12 +810,12 @@ export function PricingPage({ onNavigate }: { onNavigate: (p: PageRoute, subTab?
             </select>
           </label>
           <div className="rounded-md border border-white/10 bg-[#0B0D12] p-3">
-            <div className="text-xs text-[#9AA3B5]">Illustrative Platform Fee</div>
-            <div className="font-mono text-lg font-semibold text-[#D4AF37] tabular-nums">{feeEst} Pi</div>
+            <div className="text-xs text-[#9AA3B5]">Estimated Platform Fee</div>
+            <div className="font-mono text-lg font-semibold text-[#D4AF37] tabular-nums">{formatPi(feeEst, 4)}</div>
           </div>
           <div className="rounded-md border border-white/10 bg-[#0B0D12] p-3">
             <div className="text-xs text-[#9AA3B5]">Seller Allocation</div>
-            <div className="font-mono text-lg font-semibold text-[#F1F3F7] tabular-nums">{netEst} Pi</div>
+            <div className="font-mono text-lg font-semibold text-[#F1F3F7] tabular-nums">{formatPi(netEst, 4)}</div>
           </div>
         </div>
       </div>
@@ -717,11 +825,11 @@ export function PricingPage({ onNavigate }: { onNavigate: (p: PageRoute, subTab?
 
 export function SecurityAndCompliancePage({ onNavigate }: { onNavigate?: (p: PageRoute, subTab?: string) => void }) {
   return (
-    <div className="mx-auto max-w-5xl space-y-10 px-4 sm:px-6 py-12 sm:py-16">
+    <div className="mx-auto max-w-5xl space-y-10 px-4 sm:px-6 py-10 sm:py-14">
       <PageHeader
-        eyebrow="OWASP-Aligned Security Architecture"
-        title="Security, Risk Controls & Pi Compliance"
-        subtitle="PI TRADE CONNECT enforces strict backend verification, cryptographic request integrity, and compliance-first transaction limits."
+        eyebrow="Account Protection & Payment Integrity"
+        title="Security, Buyer Protection & Compliance"
+        subtitle="TRADE CONNECT PI is designed so buyers never share wallet passphrases, prices are never trusted from the browser, and merchant accounts stay protected with multi-factor security."
         breadcrumbs={[
           { label: 'Home', page: 'home' },
           { label: 'Security & Compliance' },
@@ -730,7 +838,7 @@ export function SecurityAndCompliancePage({ onNavigate }: { onNavigate?: (p: Pag
         actions={
           <div className="inline-flex items-center gap-2 text-xs font-mono text-emerald-300">
             <ShieldCheck className="h-4 w-4" />
-            SHA-256 Audit Chain Active
+            Tamper-Evident Audit Chain
           </div>
         }
       />
@@ -738,37 +846,37 @@ export function SecurityAndCompliancePage({ onNavigate }: { onNavigate?: (p: Pag
       <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
         {[
           {
-            title: 'Cryptographic & Session Protection',
+            title: 'Account & Device Security',
             items: [
-              'Memory-hard scrypt password hashing (N=16384, r=8, p=1) with per-user salts.',
-              'HttpOnly SameSite cookies paired with X-CSRF-Token verification on mutations.',
-              'Mandatory RFC 6238 TOTP 2FA on merchant logins and WebAuthn passkeys for high-value step-up.',
-              'API credentials stored strictly as SHA-256 hashes; plaintext shown once on creation.',
+              'Passwords hashed with salted scrypt so plain credentials are never stored.',
+              'HttpOnly authentication cookies paired with CSRF protection on account actions.',
+              'Mandatory TOTP Two-Factor Authentication for all merchant dashboards.',
+              'Optional TouchID, FaceID, or hardware passkey confirmation for orders of 100 Pi or more.',
             ],
           },
           {
-            title: 'Payment & Anti-Tampering Safeguards',
+            title: 'Order & Price Tamper Prevention',
             items: [
-              'Server-authoritative order totals calculated from DB catalog or signed merchant API requests.',
-              'Duplicate pi_payment_id and blockchain txid substitution prevention via unique DB constraints.',
-              'Idempotency keys prevent double charges on retry/timeout.',
-              'High-value commercial transactions remain disabled until KYB & liquidity approval.',
+              'All prices, discounts, and service fees are computed on the backend server.',
+              'Duplicate Pi payment IDs and blockchain transaction IDs are rejected automatically.',
+              'Idempotency protection prevents duplicate charges when retrying checkout.',
+              'High-value commercial transactions remain blocked until formal KYB sign-off.',
             ],
           },
           {
-            title: 'Non-Custodial Default & Wallet Safety',
+            title: 'Non-Custodial Wallet Safety',
             items: [
-              'Never requests or stores Pioneer wallet passphrases or private keys.',
-              'Does not hold merchant or buyer funds in unapproved escrow arrangements.',
-              'Automated A2U payouts disabled until verified KYB and legal authorization.',
+              'TRADE CONNECT PI never asks for or stores Pioneer wallet passphrases or private keys.',
+              'Does not hold user Pi funds in unapproved custodial pools.',
+              'Automated App-to-User disbursements stay disabled unless authorized by KYB and compliance review.',
             ],
           },
           {
-            title: 'Auditability & Immutability',
+            title: 'Full Auditability & Dispute Resolution',
             items: [
-              'Every payment state transition writes an immutable payment_events record.',
-              'Admin KYB reviews, setting changes, and dispute rulings log into tamper-evident SHA-256 chained audit logs.',
-              'Structured logs automatically redact passwords, API keys, tokens, and secrets.',
+              'Every payment state transition logs an immutable event record.',
+              'Buyers can submit evidence-backed disputes directly against completed orders.',
+              'Sensitive account changes are recorded in an encrypted SHA-256 hash chain.',
             ],
           },
         ].map((block) => (
@@ -791,24 +899,24 @@ export function HelpCenterPage({ onNavigate }: { onNavigate: (p: PageRoute, subT
   const [query, setQuery] = useState('');
   const faqs = [
     {
-      q: 'How do I test PI TRADE CONNECT before Mainnet approval?',
-      a: 'Leave PI_NETWORK_MODE set to testnet_sandbox (or testnet_live with your Pi Developer Portal Testnet Server API Key). Orders and payments complete through the full 3-phase lifecycle without transferring real Mainnet Pi.',
+      q: 'How do I test purchases or store checkouts safely before Mainnet?',
+      a: 'Keep Pi Network mode in Testnet Sandbox (or Testnet Live using your Pi Developer Testnet Server API Key). You can walk through full order creation, payment approval, and receipt generation without transferring real Mainnet Pi.',
     },
     {
-      q: 'Why are high-value transactions disabled by default?',
-      a: 'Transactions above the configured threshold remain blocked until technical, liquidity, KYB verification, and applicable regulatory requirements are formally signed off by an administrator.',
+      q: 'Why are high-value transactions or automated payouts restricted?',
+      a: 'Transactions above the compliance limit and automated custodial payouts stay locked until an administrator verifies business KYB documentation, liquidity readiness, and regulatory sign-off.',
     },
     {
-      q: 'Does PI TRADE CONNECT automatically split payments between buyer, seller, and platform?',
-      a: 'No. Official Pi Platform API v2 does not support native split payments in a single U2A transaction. Merchants operate in Direct Merchant-Owned App Mode by default, while Facilitated A2U Payouts remain gated behind KYB.',
+      q: 'How do I connect my WooCommerce WordPress store?',
+      a: 'Go to the WooCommerce page, download the plugin ZIP, upload it via WordPress Admin -> Plugins -> Add New -> Upload Plugin, and enter your Store ID, Merchant API Key, and Webhook Secret from your Merchant Portal.',
     },
     {
-      q: 'How do I install the WooCommerce gateway?',
-      a: 'Download PI-TRADE-CONNECT-WOOCOMMERCE-PLUGIN.zip from the WooCommerce page, upload it via WordPress Admin -> Plugins -> Add New -> Upload Plugin, and enter your Store ID and Merchant API Key.',
+      q: 'How do buyers view receipts, save favorite wallets, or open a dispute?',
+      a: 'Sign in and open My Orders & Receipts (/transactions). You can filter transactions, scan a wallet QR code, save favorite recipients, leave verified purchase reviews, request refunds, or file an evidence-backed dispute.',
     },
     {
-      q: 'How do buyers open a payment dispute or manage subscriptions?',
-      a: 'Sign in and visit Buyer Order History (/transactions). Each completed order supports evidence-backed dispute submission, private notes, QR wallet inspection, PDF/CSV export, and open recurring invoice payment.',
+      q: 'Why do Merchant accounts require Two-Factor Authentication (2FA)?',
+      a: 'Merchants manage store API keys, webhook secrets, product catalogs, and buyer order records. Requiring TOTP 2FA on first sign-in protects your store from unauthorized access.',
     },
   ];
   const filtered = faqs.filter(
@@ -816,10 +924,10 @@ export function HelpCenterPage({ onNavigate }: { onNavigate: (p: PageRoute, subT
   );
 
   return (
-    <div className="mx-auto max-w-4xl space-y-8 px-4 sm:px-6 py-12 sm:py-16">
+    <div className="mx-auto max-w-4xl space-y-8 px-4 sm:px-6 py-10 sm:py-14">
       <PageHeader
-        eyebrow="Operational Guidance"
-        title="Help Center & Operational FAQ"
+        eyebrow="Plain-English Operational Guides"
+        title="Help Center & Frequently Asked Questions"
         breadcrumbs={[
           { label: 'Home', page: 'home' },
           { label: 'Help Center' },
@@ -831,13 +939,14 @@ export function HelpCenterPage({ onNavigate }: { onNavigate: (p: PageRoute, subT
         type="search"
         value={query}
         onChange={(e) => setQuery(e.target.value)}
-        placeholder="Search setup, Testnet, WooCommerce, disputes, or compliance topics..."
-        className="w-full rounded-md border border-white/15 bg-[#121620] px-4 py-2.5 text-sm text-[#F1F3F7]"
+        placeholder="Search Testnet, WooCommerce setup, orders, refunds, or 2FA..."
+        aria-label="Search help topics"
+        className="w-full min-h-[44px] rounded-md border border-white/15 bg-[#121620] px-4 py-2.5 text-sm text-[#F1F3F7]"
       />
 
       {filtered.length === 0 ? (
         <div className="rounded-lg border border-white/10 bg-[#121620] p-6 text-xs text-[#9AA3B5]">
-          No help articles matched &ldquo;{query}&rdquo;. Clear the search input or reach out directly via Contact Support.
+          No help topics matched &ldquo;{query}&rdquo;. Clear the search box or send us a question via Contact Support.
         </div>
       ) : (
         <div className="space-y-4">
@@ -872,7 +981,7 @@ export function LegalPage({
   onNavigate?: (p: PageRoute, subTab?: string) => void;
 }) {
   return (
-    <div className="mx-auto max-w-4xl space-y-6 px-4 sm:px-6 py-12 sm:py-16">
+    <div className="mx-auto max-w-4xl space-y-6 px-4 sm:px-6 py-10 sm:py-14">
       <PageHeader
         eyebrow="Platform Governance"
         title={mode === 'privacy' ? 'Privacy Policy' : 'Terms of Service'}
@@ -884,15 +993,15 @@ export function LegalPage({
       />
       {mode === 'privacy' ? (
         <div className="rounded-lg border border-white/10 bg-[#121620] p-6 sm:p-8 space-y-4 text-sm leading-relaxed text-[#A3ACBE]">
-          <p>PI TRADE CONNECT collects only the business, account, and order metadata strictly required to authenticate users, verify KYB status, process authorized Pi Network payment lifecycles, and prevent fraud.</p>
-          <p>We never request, process, or store Pioneer Pi wallet passphrases or private keys. Passwords are stored using memory-hard scrypt hashes, and API keys are stored solely as SHA-256 cryptographic digests.</p>
-          <p>Audit records and transaction ledger entries are retained to satisfy financial reconciliation, dispute evidence review, and regulatory compliance obligations.</p>
+          <p>TRADE CONNECT PI collects only the account, business, and order details required to authenticate users, verify KYB status, process authorized Pi payment lifecycles, and prevent fraud.</p>
+          <p>We never ask for, process, or store Pioneer wallet passphrases or private keys. Passwords are protected using salted scrypt hashing, and merchant API keys are stored only as cryptographic hashes.</p>
+          <p>Audit trails and verified transaction logs are retained for reconciliation, buyer dispute resolution, and regulatory compliance.</p>
         </div>
       ) : (
         <div className="rounded-lg border border-white/10 bg-[#121620] p-6 sm:p-8 space-y-4 text-sm leading-relaxed text-[#A3ACBE]">
-          <p>PI TRADE CONNECT provides commercial payment orchestration and buyer–seller matching infrastructure. The platform does not guarantee sales volume, customer acquisition, or Pi token market appreciation.</p>
-          <p>Merchants must comply with all applicable local laws, third-party marketplace checkout rules (including WooCommerce and storefront terms), and official Pi Network Developer guidelines.</p>
-          <p>Refunds and disputes are governed by verified payment completion records and merchant fulfillment terms. Automated custodial payouts remain disabled unless expressly authorized via verified KYB.</p>
+          <p>TRADE CONNECT PI provides Pi commerce payment verification and buyer–seller matching infrastructure. We do not guarantee sales volume, buyer traffic, or Pi token market value.</p>
+          <p>Merchants must follow all applicable regional laws, storefront platform terms (such as WooCommerce terms), and official Pi Network Developer rules.</p>
+          <p>Refunds and disputes are reviewed based on verifiable payment completion and merchant fulfillment records. Custodial automated payouts stay disabled unless explicitly authorized via verified KYB.</p>
         </div>
       )}
     </div>
@@ -911,18 +1020,18 @@ export function ContactSupportPage({ onNavigate }: { onNavigate?: (p: PageRoute,
     e.preventDefault();
     setFormError('');
     if (!name.trim() || !email.includes('@') || message.trim().length < 10) {
-      setFormError('Enter your full name, a valid email address, and at least 10 characters of detail.');
+      setFormError('Enter your full name, a valid email address, and at least 10 characters describing how we can help.');
       return;
     }
     setSubmitted(true);
   };
 
   return (
-    <div className="mx-auto max-w-3xl space-y-8 px-4 sm:px-6 py-12 sm:py-16">
+    <div className="mx-auto max-w-3xl space-y-8 px-4 sm:px-6 py-10 sm:py-14">
       <PageHeader
-        eyebrow="Merchant & Technical Support"
+        eyebrow="Merchant & Buyer Support"
         title="Contact & Integration Support"
-        subtitle="Reach out for WooCommerce onboarding, Enterprise KYB limits, or dispute escalation. Order-specific disputes should be filed inside Buyer Order History with verifiable evidence."
+        subtitle="Ask about WooCommerce installation, custom API integration, KYB verification, or account assistance. For active order disputes, sign in and file evidence directly in My Orders."
         breadcrumbs={[
           { label: 'Home', page: 'home' },
           { label: 'Contact' },
@@ -936,47 +1045,45 @@ export function ContactSupportPage({ onNavigate }: { onNavigate?: (p: PageRoute,
         <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-6 space-y-3 text-sm text-emerald-200">
           <div>
             Support intake summary prepared for <span className="font-mono">{email}</span> regarding{' '}
-            <span className="font-semibold">{topic}</span>. For signed order-level disputes tied directly to an active transaction ID, sign in and file evidence in Buyer Order History.
+            <span className="font-semibold">{topic}</span>. For dispute resolution linked directly to a verified transaction ID, sign in and submit evidence inside My Orders &amp; Receipts.
           </div>
-          <button
+          <Button
             type="button"
+            variant="secondary"
             onClick={() => {
               setSubmitted(false);
               setMessage('');
             }}
-            className="rounded border border-emerald-400/40 px-3 py-1.5 text-xs font-semibold text-emerald-100 hover:bg-emerald-400/15 cursor-pointer"
           >
-            Submit Another Inquiry
-          </button>
+            Submit Another Question
+          </Button>
         </div>
       ) : (
         <form onSubmit={handleSubmit} className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-4">
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <label className="space-y-1 text-xs text-[#A3ACBE]">
+            <label className="space-y-1.5 text-xs text-[#A3ACBE]">
               <span>Full Name</span>
-              <input required value={name} onChange={(e) => setName(e.target.value)} className="w-full rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-sm text-[#F1F3F7]" />
+              <input required value={name} onChange={(e) => setName(e.target.value)} className="w-full min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-sm text-[#F1F3F7]" />
             </label>
-            <label className="space-y-1 text-xs text-[#A3ACBE]">
+            <label className="space-y-1.5 text-xs text-[#A3ACBE]">
               <span>Email Address</span>
-              <input required type="email" value={email} onChange={(e) => setEmail(e.target.value)} className="w-full rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-sm text-[#F1F3F7]" />
+              <input required type="email" value={email} onChange={(e) => setEmail(e.target.value)} className="w-full min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-sm text-[#F1F3F7]" />
             </label>
           </div>
-          <label className="block space-y-1 text-xs text-[#A3ACBE]">
-            <span>Inquiry Topic</span>
-            <select value={topic} onChange={(e) => setTopic(e.target.value)} className="w-full rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-sm text-[#F1F3F7]">
+          <label className="block space-y-1.5 text-xs text-[#A3ACBE]">
+            <span>Topic</span>
+            <select value={topic} onChange={(e) => setTopic(e.target.value)} className="w-full min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-sm text-[#F1F3F7]">
               <option>WooCommerce Integration</option>
               <option>API &amp; SDK Credentials</option>
               <option>Merchant KYB &amp; Mainnet Readiness</option>
               <option>Order Dispute Escalation</option>
             </select>
           </label>
-          <label className="block space-y-1 text-xs text-[#A3ACBE]">
-            <span>Details (min 10 characters)</span>
+          <label className="block space-y-1.5 text-xs text-[#A3ACBE]">
+            <span>How can we help? (min 10 characters)</span>
             <textarea required minLength={10} rows={4} value={message} onChange={(e) => setMessage(e.target.value)} className="w-full rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-sm text-[#F1F3F7]" />
           </label>
-          <button type="submit" className="min-h-[44px] rounded-md bg-[#D4AF37] px-5 py-2.5 text-xs font-semibold text-[#0B0D12] hover:bg-[#E5C158] cursor-pointer">
-            Submit Support Request
-          </button>
+          <Button type="submit">Submit Support Request</Button>
         </form>
       )}
     </div>

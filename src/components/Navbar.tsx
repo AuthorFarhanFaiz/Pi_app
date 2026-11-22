@@ -1,4 +1,4 @@
-import { Menu, X } from 'lucide-react';
+import { Menu, UserCircle2, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { PrivacyModeToggle } from '../lib/privacy';
 import type { AuthUser, PageRoute } from '../lib/api';
@@ -10,38 +10,51 @@ interface NavbarProps {
 }
 
 export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
-  const [mobileOpen, setMobileOpen] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
 
-  const navItems: Array<{ id: PageRoute; label: string }> = [
+  const isAdmin = user?.role === 'ADMIN' || user?.role === 'SUPER_ADMIN';
+  const isMerchant = user?.role === 'MERCHANT';
+
+  const primaryNav: Array<{ id: PageRoute; label: string }> = [
     { id: 'explore', label: 'Explore' },
     { id: 'listings', label: 'Marketplace' },
+    { id: 'ai', label: 'AI Assistant' },
     { id: 'woocommerce', label: 'WooCommerce' },
     { id: 'api-docs', label: 'Developers' },
     { id: 'pricing', label: 'Pricing' },
   ];
 
-  const primaryActionPage: PageRoute = user
-    ? user.role === 'ADMIN' || user.role === 'SUPER_ADMIN'
-      ? 'admin'
-      : user.role === 'MERCHANT'
-        ? 'merchant-dashboard'
-        : 'transactions'
-    : 'register';
+  const primaryActionPage: PageRoute = isAdmin
+    ? 'admin'
+    : isMerchant
+      ? 'merchant-dashboard'
+      : user
+        ? 'transactions'
+        : 'register';
 
-  const primaryActionLabel = user
-    ? user.role === 'ADMIN' || user.role === 'SUPER_ADMIN'
-      ? 'Admin Console'
-      : user.role === 'MERCHANT'
-        ? 'Merchant Portal'
-        : 'My Orders'
-    : 'Merchant Access';
+  const primaryActionLabel = isAdmin
+    ? 'Admin Console'
+    : isMerchant
+      ? 'Merchant Portal'
+      : user
+        ? 'My Orders'
+        : 'Start Selling';
 
   useEffect(() => {
-    setMobileOpen(false);
+    setDrawerOpen(false);
   }, [currentPage]);
 
+  useEffect(() => {
+    if (!drawerOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setDrawerOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [drawerOpen]);
+
   const handleNav = (page: PageRoute, subTab?: string) => {
-    setMobileOpen(false);
+    setDrawerOpen(false);
     onNavigate(page, subTab);
   };
 
@@ -51,16 +64,22 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
         <button
           type="button"
           onClick={() => handleNav('home')}
-          className="font-display text-base sm:text-lg font-bold tracking-tight text-[#F1F3F7] whitespace-nowrap shrink-0 cursor-pointer"
+          className="inline-flex items-center gap-2.5 font-display text-base sm:text-lg font-bold tracking-tight text-[#F1F3F7] whitespace-nowrap shrink-0 cursor-pointer"
         >
-          PI TRADE CONNECT
+          <span
+            aria-hidden="true"
+            className="flex h-7 w-7 items-center justify-center rounded-md border border-[#D4AF37]/45 bg-[#D4AF37]/15 font-mono text-xs font-bold text-[#D4AF37]"
+          >
+            π
+          </span>
+          <span>TRADE CONNECT PI</span>
         </button>
 
         <nav
           className="hidden lg:flex items-center gap-6 text-sm font-medium text-[#A3ACBE]"
           aria-label="Primary navigation"
         >
-          {navItems.map((item) => (
+          {primaryNav.map((item) => (
             <button
               key={item.id}
               type="button"
@@ -78,50 +97,87 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
         </nav>
 
         <div className="flex items-center gap-2.5 shrink-0">
-          {user && (
-            <div className="hidden sm:block">
-              <PrivacyModeToggle compact />
-            </div>
+          {user ? (
+            <>
+              <div className="hidden xl:block">
+                <PrivacyModeToggle compact />
+              </div>
+              {isMerchant || isAdmin ? (
+                <button
+                  type="button"
+                  onClick={() => handleNav('transactions')}
+                  className="hidden sm:inline-flex min-h-[38px] items-center justify-center rounded-md border border-white/15 bg-[#121620] px-3 py-1.5 text-xs font-medium text-[#D1D7E3] hover:border-[#D4AF37]/50 hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Orders
+                </button>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => handleNav('register')}
+                aria-label="Account and security settings"
+                className="hidden sm:inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-md border border-white/15 bg-[#121620] px-3 py-1.5 text-xs font-medium text-[#D1D7E3] hover:border-[#D4AF37]/50 hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <UserCircle2 className="h-3.5 w-3.5 text-[#D4AF37]" />
+                <span>Account</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleNav(primaryActionPage)}
+                className="inline-flex min-h-[38px] items-center justify-center rounded-md bg-[#D4AF37] px-3.5 sm:px-4 py-1.5 text-xs font-semibold text-[#0B0D12] hover:bg-[#E5C158] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {primaryActionLabel}
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => handleNav('register', 'login')}
+                className="hidden sm:inline-flex min-h-[38px] items-center justify-center rounded-md border border-white/15 bg-[#121620] px-3.5 py-1.5 text-xs font-medium text-[#F1F3F7] hover:border-[#D4AF37]/60 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Sign In
+              </button>
+              <button
+                type="button"
+                onClick={() => handleNav('register')}
+                className="inline-flex min-h-[38px] items-center justify-center rounded-md bg-[#D4AF37] px-3.5 sm:px-4 py-1.5 text-xs font-semibold text-[#0B0D12] hover:bg-[#E5C158] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Start Selling
+              </button>
+            </>
           )}
-          <button
-            type="button"
-            onClick={() => handleNav(primaryActionPage)}
-            className="hidden sm:inline-flex items-center justify-center rounded-md bg-[#D4AF37] px-4 py-2 text-xs font-semibold text-[#0B0D12] hover:bg-[#E5C158] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            {primaryActionLabel}
-          </button>
 
           <button
             type="button"
-            onClick={() => setMobileOpen((prev) => !prev)}
+            onClick={() => setDrawerOpen((prev) => !prev)}
             className="lg:hidden inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded-md border border-white/15 p-2 text-[#F1F3F7] hover:bg-white/5 cursor-pointer"
-            aria-label={mobileOpen ? 'Close navigation menu' : 'Open navigation menu'}
-            aria-expanded={mobileOpen}
+            aria-label={drawerOpen ? 'Close navigation menu' : 'Open navigation menu'}
+            aria-expanded={drawerOpen}
           >
-            {mobileOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
+            {drawerOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
           </button>
         </div>
       </div>
 
-      {mobileOpen && (
-        <div className="lg:hidden border-t border-white/10 bg-[#10141E] px-4 py-4 max-h-[calc(100vh-3.5rem)] overflow-y-auto space-y-4">
+      {drawerOpen && (
+        <div className="lg:hidden border-t border-white/10 bg-[#10141E] px-4 py-4 max-h-[calc(100vh-3.5rem)] overflow-y-auto space-y-5">
           <div className="space-y-1">
-            <div className="px-2 pb-1 text-[11px] font-medium text-[#7E8799]">Platform Navigation</div>
+            <div className="px-2 pb-1 text-[11px] font-medium text-[#7E8799]">Browse &amp; Shop</div>
             {[
               { id: 'home' as PageRoute, label: 'Home Overview' },
-              ...navItems,
+              { id: 'explore' as PageRoute, label: 'Explore Categories' },
+              { id: 'listings' as PageRoute, subTab: 'catalog', label: 'Marketplace Catalog' },
+              { id: 'listings' as PageRoute, subTab: 'matching', label: 'Post a Purchase Request' },
+              { id: 'ai' as PageRoute, label: 'TRADE CONNECT AI Assistant' },
               { id: 'how-it-works' as PageRoute, label: 'How It Works' },
-              { id: 'security' as PageRoute, label: 'Security & Compliance' },
-              { id: 'help' as PageRoute, label: 'Help Center & FAQ' },
-              { id: 'contact' as PageRoute, label: 'Contact & Support' },
             ].map((item) => (
               <button
-                key={item.id}
+                key={`${item.id}-${item.label}`}
                 type="button"
-                onClick={() => handleNav(item.id)}
+                onClick={() => handleNav(item.id, item.subTab)}
                 className={`flex min-h-[44px] w-full items-center justify-between rounded-md px-3 text-left text-sm font-medium transition-colors cursor-pointer ${
-                  currentPage === item.id
-                    ? 'bg-[#D4AF37]/12 text-[#D4AF37]'
+                  currentPage === item.id && (!item.subTab || item.subTab === 'catalog')
+                    ? 'bg-[#D4AF37]/15 text-[#D4AF37]'
                     : 'text-[#D1D7E3] hover:bg-white/5 hover:text-white'
                 }`}
               >
@@ -130,30 +186,73 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
             ))}
           </div>
 
-          <div className="border-t border-white/10 pt-3 space-y-2">
-            <div className="px-2 text-[11px] font-medium text-[#7E8799]">Portals & Account</div>
-            <div className="grid grid-cols-1 gap-2">
+          <div className="border-t border-white/10 pt-3 space-y-1">
+            <div className="px-2 pb-1 text-[11px] font-medium text-[#7E8799]">Orders, Wallet &amp; Account</div>
+            {[
+              { id: 'transactions' as PageRoute, subTab: 'all', label: 'Orders & Payment Receipts' },
+              { id: 'transactions' as PageRoute, subTab: 'favorites', label: 'Saved Pi Wallets' },
+              { id: 'transactions' as PageRoute, subTab: 'disputes', label: 'Disputes & Refunds' },
+              { id: 'register' as PageRoute, subTab: user ? undefined : 'login', label: user ? 'Account & Security Settings' : 'Sign In or Create Account' },
+            ].map((item) => (
               <button
+                key={item.label}
                 type="button"
-                onClick={() => handleNav('transactions')}
-                className="min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 text-left text-xs font-medium text-[#F1F3F7]"
+                onClick={() => handleNav(item.id, item.subTab)}
+                className="flex min-h-[44px] w-full items-center rounded-md px-3 text-left text-sm font-medium text-[#D1D7E3] hover:bg-white/5 hover:text-white cursor-pointer"
               >
-                Buyer Order History, Disputes &amp; Invoices
+                {item.label}
               </button>
-              <button
-                type="button"
-                onClick={() => handleNav(primaryActionPage)}
-                className="min-h-[44px] w-full rounded-md bg-[#D4AF37] px-4 py-2.5 text-center text-xs font-semibold text-[#0B0D12]"
-              >
-                {primaryActionLabel}
-              </button>
-            </div>
-            {user && (
-              <div className="pt-1">
-                <PrivacyModeToggle />
-              </div>
-            )}
+            ))}
           </div>
+
+          <div className="border-t border-white/10 pt-3 space-y-1">
+            <div className="px-2 pb-1 text-[11px] font-medium text-[#7E8799]">For Businesses &amp; Developers</div>
+            {[
+              { id: 'woocommerce' as PageRoute, label: 'WooCommerce Plugin' },
+              { id: 'api-docs' as PageRoute, label: 'API & SDK Docs' },
+              { id: 'pricing' as PageRoute, label: 'Merchant Plans & Pricing' },
+              { id: 'security' as PageRoute, label: 'Security & Buyer Protection' },
+              { id: 'help' as PageRoute, label: 'Help Center & FAQ' },
+              { id: 'contact' as PageRoute, label: 'Contact Support' },
+            ].map((item) => (
+              <button
+                key={item.label}
+                type="button"
+                onClick={() => handleNav(item.id)}
+                className="flex min-h-[44px] w-full items-center rounded-md px-3 text-left text-sm font-medium text-[#D1D7E3] hover:bg-white/5 hover:text-white cursor-pointer"
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+
+          {(isMerchant || isAdmin || user) && (
+            <div className="border-t border-white/10 pt-3 space-y-2">
+              {(isMerchant || isAdmin) && (
+                <button
+                  type="button"
+                  onClick={() => handleNav('merchant-dashboard')}
+                  className="min-h-[44px] w-full rounded-md bg-[#D4AF37] px-4 py-2.5 text-center text-xs font-semibold text-[#0B0D12]"
+                >
+                  Open Merchant Portal
+                </button>
+              )}
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => handleNav('admin')}
+                  className="min-h-[44px] w-full rounded-md border border-[#D4AF37]/45 bg-[#D4AF37]/10 px-4 py-2.5 text-center text-xs font-semibold text-[#D4AF37]"
+                >
+                  Open Admin Console
+                </button>
+              )}
+              {user && (
+                <div className="pt-1">
+                  <PrivacyModeToggle />
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
     </header>

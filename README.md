@@ -1,25 +1,31 @@
-# PI TRADE CONNECT
+# TRADE CONNECT PI
 
 **Global Buyer–Seller Commerce & Pi Payment Integration Network (Cloudflare Workers + D1)**
 
-Repository: `https://github.com/AuthorFarhanFaiz/Pi_app`  
-Production URL: `https://pi-app.farhanfaiz-author.workers.dev/`
+- Repository: `https://github.com/AuthorFarhanFaiz/Pi_app`
+- Production URL: `https://pi-app.farhanfaiz-author.workers.dev/`
+- Pi App Slug: `trade-connect-pi-bcay`
+
+---
 
 ## Overview
 
-PI TRADE CONNECT connects e-commerce merchants, WooCommerce stores, service providers, and B2B platforms to authorized Pi Network payments on unified Cloudflare edge infrastructure.
+**TRADE CONNECT PI** connects shoppers, independent businesses, WooCommerce stores, and service providers using authorized Pi Network checkout flows on unified Cloudflare edge infrastructure.
 
 ### Core Modules
+- **Frontend SPA (`src/`)**: Modular React + TypeScript + Tailwind CSS storefront, shopper wallet/orders portal, 9-section Merchant Studio, and tabbed Admin Control Panel with mobile bottom navigation (`MobileBottomNav`), Privacy Mode masking, WebAuthn biometric step-up, and QR scanning.
 - **Edge Backend API (`apps/worker/`)**: TypeScript + Hono REST API (`/api/v1/*`) on Cloudflare Workers with Cloudflare D1 (`DB`), optional KV rate-limiting/caching (`KV_STORE`), optional R2 deliverable storage (`STORAGE_BUCKET`), Cron maintenance triggers (`scheduled()`), and Queue webhook retries (`queue()`).
-- **Cloudflare D1 Schema (`database/d1/migrations/`)**: Versioned SQL migrations (`0001..0007_*.sql`) using exact integer stroops + `decimal.js`, foreign keys, and immutable `audit_logs` hash-chain triggers.
+- **Cloudflare D1 Schema (`database/d1/migrations/`)**: Versioned SQL migrations (`0001..0008_*.sql`) using exact integer stroops + `decimal.js`, foreign keys, AI conversation history, and immutable `audit_logs` hash-chain triggers.
+- **TRADE CONNECT AI (`packages/ai-core/`, `/api/v1/ai/*`)**: Strictly read-only, role-aware, provider-independent AI commerce intelligence assistant with 10 verified platform knowledge domains, user-owned D1 conversation history, and server-side Gemini / OpenAI-compatible gateway.
 - **WooCommerce Gateway Plugin (`integrations/woocommerce/`)**: Independently installable WordPress/WooCommerce payment plugin with HPOS & Checkout Blocks compatibility.
 - **Pi Payment Core (`packages/payment-core/`)**: Official Pi Platform API v2 (`https://api.minepi.com/v2`) 3-phase lifecycle (`PENDING -> APPROVED -> COMPLETED`), commission engine, and strict state machine.
-- **Buyer–Seller Matching Engine (`packages/matching-engine/`)**: Matches genuine purchase requests against verified merchant inventory (zero synthetic listings or fake volume).
-- **Security & Risk Engine (`apps/worker/src/crypto.ts`, `packages/security/`)**: Web Crypto `PBKDF2-SHA256` (plus legacy `scrypt` verification), AES-256-GCM credential encryption, WebAuthn biometric passkeys, TOTP MFA, CSRF protection, RBAC, HMAC replay protection, and transaction risk gating.
+- **Security & Risk Engine (`apps/worker/src/crypto.ts`, `packages/security/`)**: Web Crypto `PBKDF2-SHA256`, AES-256-GCM credential encryption, WebAuthn biometric passkeys, TOTP MFA, CSRF protection, RBAC, HMAC replay protection, and transaction risk gating.
+
+---
 
 ## Quick Start
 
-### Local AI Studio / Node Preview
+### Local Development Preview
 ```bash
 npm install
 cp .env.example .env
@@ -28,8 +34,9 @@ npm run dev
 ```
 Open `http://localhost:3000`.
 
-### Cloudflare Workers + D1 Verification & Deployment
+### Full Quality & Cloudflare Verification
 ```bash
+bun install --frozen-lockfile
 npm run d1:migrate:local
 npm run lint
 npm test
@@ -37,7 +44,21 @@ npm run security:scan
 npm run build
 npm run worker:dry-run
 ```
-See `docs/DEPLOYMENT.md` and `docs/ENVIRONMENT_VARIABLES.md` for provisioning Cloudflare D1, secrets (`wrangler secret put`), KV/R2, and deploying to production.
+
+---
+
+## Documentation
+- [TRADE CONNECT AI Architecture](docs/TRADE_CONNECT_AI_ARCHITECTURE.md)
+- [User Overview Guide](docs/USER_GUIDE.md)
+- [Buyer (Shopper) Guide](docs/BUYER_GUIDE.md)
+- [Merchant (Seller) Guide](docs/MERCHANT_GUIDE.md)
+- [Administrator Guide](docs/ADMIN_GUIDE.md)
+- [Design System](docs/DESIGN_SYSTEM.md)
+- [Feature Inventory](docs/FEATURE_INVENTORY.md)
+- [Known Limitations](docs/KNOWN_LIMITATIONS.md)
+- [Deployment Guide](docs/DEPLOYMENT.md)
+- [Environment Variables](docs/ENVIRONMENT_VARIABLES.md)
+- [API Reference](docs/API_REFERENCE.md)
 
 ## License
 - **Core Platform, Frontend, & SDKs**: Apache License 2.0 (`LICENSE`)

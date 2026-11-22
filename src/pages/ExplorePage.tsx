@@ -2,32 +2,18 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   ArrowRight,
   Blocks,
-  Code2,
   Compass,
   PackageSearch,
+  PlugZap,
   ShieldCheck,
+  ShoppingBag,
   Store,
-  Users,
+  Wallet,
 } from 'lucide-react';
+import { AlertBanner, Button, EmptyState, LoadingGrid, PageHeader, StatusText } from '../components/ui';
 import { apiRequest, asArray, type AuthUser, type PageRoute } from '../lib/api';
-import { AlertBanner, EmptyState, LoadingGrid, PageHeader, StatusText } from '../components/ui';
-
-interface ExploreCategory {
-  id: string;
-  name: string;
-  slug: string;
-}
-
-interface ExploreProduct {
-  id: string;
-  title: string;
-  description: string;
-  price_stroops: number;
-  business_name: string;
-  verification_status: string;
-  category_name: string;
-  discount_percent_for_pi: number;
-}
+import { formatUserError } from '../lib/errors';
+import { formatInteger, formatPi, humanizeStatus } from '../lib/format';
 
 interface PublicMetrics {
   merchantsRegistered: number;
@@ -38,6 +24,24 @@ interface PublicMetrics {
   completedVolumePi: string;
 }
 
+interface CategoryItem {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+}
+
+interface FeaturedListing {
+  id: string;
+  title: string;
+  description: string;
+  price_stroops: number;
+  category_name: string;
+  category_slug: string;
+  business_name: string;
+  verification_status: string;
+}
+
 export function ExplorePage({
   user,
   onNavigate,
@@ -45,94 +49,133 @@ export function ExplorePage({
   user: AuthUser | null;
   onNavigate: (page: PageRoute, subTab?: string) => void;
 }) {
-  const [categories, setCategories] = useState<ExploreCategory[]>([]);
-  const [featuredProducts, setFeaturedProducts] = useState<ExploreProduct[]>([]);
   const [metrics, setMetrics] = useState<PublicMetrics | null>(null);
+  const [categories, setCategories] = useState<CategoryItem[]>([]);
+  const [featuredProducts, setFeaturedProducts] = useState<FeaturedListing[]>([]);
   const [selectedCat, setSelectedCat] = useState<string>('');
   const [loading, setLoading] = useState(true);
   const [apiError, setApiError] = useState('');
 
-  const loadExploreData = useCallback(async (categorySlug = selectedCat) => {
+  const loadExplore = useCallback(async (categorySlug: string) => {
     setLoading(true);
     setApiError('');
     try {
-      const qs = categorySlug ? `?category=${encodeURIComponent(categorySlug)}` : '';
-      const [catRes, listRes, metRes] = await Promise.all([
-        apiRequest<{ categories?: ExploreCategory[] }>('/api/v1/commerce/categories'),
-        apiRequest<{ products?: ExploreProduct[] }>(`/api/v1/commerce/listings${qs}`),
+      const catQuery = categorySlug ? `?category=${encodeURIComponent(categorySlug)}` : '';
+      const [mRes, cRes, lRes] = await Promise.allSettled([
         apiRequest<PublicMetrics>('/api/v1/commerce/public-metrics'),
+        apiRequest<{ categories?: CategoryItem[] }>('/api/v1/commerce/categories'),
+        apiRequest<{ products?: FeaturedListing[] }>(`/api/v1/commerce/listings${catQuery}`),
       ]);
-      setCategories(asArray<ExploreCategory>(catRes.categories));
-      setFeaturedProducts(asArray<ExploreProduct>(listRes.products).slice(0, 6));
-      setMetrics(metRes);
-    } catch (err) {
-      setApiError((err as Error).message || 'Unable to load live network discovery data.');
-      setCategories([]);
-      setFeaturedProducts([]);
+
+      if (mRes.status === 'fulfilled') setMetrics(mRes.value);
+      if (cRes.status === 'fulfilled') setCategories(asArray<CategoryItem>(cRes.value.categories));
+      if (lRes.status === 'fulfilled') {
+        setFeaturedProducts(asArray<FeaturedListing>(lRes.value.products).slice(0, 6));
+      } else {
+        setFeaturedProducts([]);
+      }
+
+      const firstRejected = [mRes, cRes, lRes].find((r) => r.status === 'rejected') as PromiseRejectedResult | undefined;
+      if (firstRejected) {
+        setApiError(formatUserError(firstRejected.reason, 'Live catalog data is currently unavailable.'));
+      }
     } finally {
       setLoading(false);
     }
-  }, [selectedCat]);
+  }, []);
 
   useEffect(() => {
-    void loadExploreData(selectedCat);
-  }, [loadExploreData, selectedCat]);
+    void loadExplore(selectedCat);
+  }, [selectedCat, loadExplore]);
+
+  const roleHubs = [
+    {
+      eyebrow: 'For Shoppers & Buyers',
+      title: 'Browse & Buy with Verified Receipts',
+      desc: 'Compare products and services priced clearly in Pi, pay through server-verified checkout, or submit a purchase request for sellers to respond to.',
+      icon: ShoppingBag,
+      primaryLabel: 'Open Marketplace',
+      primaryAction: () => onNavigate('listings', 'catalog'),
+      secondaryLabel: user ? 'My Orders & Receipts' : 'Post Purchase Request',
+      secondaryAction: () => onNavigate(user ? 'transactions' : 'listings', user ? undefined : 'matching'),
+    },
+    {
+      eyebrow: 'For Merchants & Store Owners',
+      title: 'Manage Stores, Listings & Invoices',
+      desc: 'Connect WooCommerce or custom stores, publish physical goods or services, send recurring invoices, and track every order with mandatory 2FA protection.',
+      icon: Store,
+      primaryLabel: user?.role === 'MERCHANT' ? 'Open Merchant Portal' : 'Start Selling with Pi',
+      primaryAction: () => onNavigate(user?.role === 'MERCHANT' ? 'merchant-dashboard' : 'register'),
+      secondaryLabel: 'Merchant Plans & Pricing',
+      secondaryAction: () => onNavigate('pricing'),
+    },
+    {
+      eyebrow: 'For Store Builders & Developers',
+      title: 'WooCommerce Plugin & REST API v1',
+      desc: 'Install our official WordPress gateway ZIP without editing code, or connect any custom app with REST API keys and HMAC-signed webhooks.',
+      icon: PlugZap,
+      primaryLabel: 'WooCommerce Plugin',
+      primaryAction: () => onNavigate('woocommerce'),
+      secondaryLabel: 'API & SDK Docs',
+      secondaryAction: () => onNavigate('api-docs'),
+    },
+  ];
 
   const connectors = [
     {
-      title: 'WooCommerce Plugin (PHP / Blocks / HPOS)',
-      status: 'Working · Testnet Ready',
+      title: 'WooCommerce Payment Gateway Plugin',
+      status: 'READY (ZIP)',
       tone: 'good' as const,
-      detail: 'Standalone installable WordPress gateway with server approval, completion verification, and HMAC-SHA256 webhooks.',
-      actionLabel: 'Open WooCommerce Setup',
+      detail: 'WordPress 6.2+ & WooCommerce 8–9 plugin with Classic + Checkout Blocks support, HPOS storage compatibility, and signed webhook verification.',
+      actionLabel: 'Install Guide & Download',
       page: 'woocommerce' as PageRoute,
     },
     {
-      title: 'REST API v1 + JavaScript & PHP SDKs',
-      status: 'Working · Open Source',
+      title: 'JavaScript & PHP Developer SDKs',
+      status: 'READY (v1 API)',
       tone: 'good' as const,
-      detail: 'Connect bespoke stores, booking portals, B2B procurement workflows, and external carts with idempotency keys.',
-      actionLabel: 'Read Developer Docs',
+      detail: 'Connect custom web stores, SaaS apps, or booking systems to server-verified Pi payment creation, approval, and blockchain completion.',
+      actionLabel: 'Open API Reference',
       page: 'api-docs' as PageRoute,
     },
     {
-      title: 'Buyer–Seller Catalog & Matching',
-      status: 'Working · Genuine Listings Only',
-      tone: 'good' as const,
-      detail: 'Real merchant products, services, and buyer purchase requests scored by category, budget, and KYB status.',
-      actionLabel: 'Open Live Marketplace',
+      title: 'Marketplace Catalog & Request Matching',
+      status: 'LIVE RELATIONAL DB',
+      tone: 'gold' as const,
+      detail: '100% genuine seller listings and buyer purchase requests scored by category, budget, stock availability, and delivery region.',
+      actionLabel: 'Open Marketplace',
       page: 'listings' as PageRoute,
     },
     {
-      title: 'Custodial A2U & Mainnet High-Value Mode',
-      status: 'Disabled Until KYB Approval',
+      title: 'Direct Merchant-Owned App Settlement',
+      status: 'NON-CUSTODIAL DEFAULT',
       tone: 'warn' as const,
-      detail: 'Automated App-to-User payouts and transactions exceeding policy caps remain gated behind verified Pi KYB and compliance sign-off.',
-      actionLabel: 'Review Compliance Policy',
+      detail: 'Customer Pi goes directly to your connected merchant wallet. High-value commercial tiers and facilitated payouts stay gated until KYB approval.',
+      actionLabel: 'Read Security & KYB Rules',
       page: 'security' as PageRoute,
     },
   ];
 
   return (
-    <div className="mx-auto max-w-7xl space-y-12 px-4 sm:px-6 py-12 sm:py-16">
+    <div className="mx-auto max-w-7xl space-y-12 px-4 sm:px-6 py-10 sm:py-12">
       <PageHeader
-        eyebrow="Ecosystem Discovery · Storefront Connectors · Verified Listings"
-        title="Explore PI TRADE CONNECT"
-        subtitle="Discover connected merchant ecosystems, verified marketplace categories, and production-ready integration pathways without fabricated inventory or synthetic metrics."
+        eyebrow="Ecosystem Directory & Store Connectors"
+        title="Explore TRADE CONNECT PI"
+        subtitle="Choose your path below — shop verified listings, launch your store checkout, or inspect live commerce categories."
         breadcrumbs={[
           { label: 'Home', page: 'home' },
           { label: 'Explore' },
         ]}
         onNavigate={onNavigate}
         actions={
-          <button
-            type="button"
-            onClick={() => onNavigate('listings', 'catalog')}
-            className="inline-flex items-center gap-2 rounded-md bg-[#D4AF37] px-4 py-2.5 text-xs font-semibold text-[#0B0D12] hover:bg-[#E5C158] cursor-pointer"
-          >
-            Browse Full Catalog
-            <ArrowRight className="h-3.5 w-3.5" />
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" variant="secondary" onClick={() => onNavigate('how-it-works')}>
+              How It Works
+            </Button>
+            <Button size="sm" onClick={() => onNavigate('listings', 'catalog')}>
+              Browse Marketplace
+            </Button>
+          </div>
         }
       />
 
@@ -140,104 +183,49 @@ export function ExplorePage({
         <AlertBanner
           variant="warning"
           message={apiError}
-          onRetry={() => void loadExploreData(selectedCat)}
+          onRetry={() => void loadExplore(selectedCat)}
+          onDismiss={() => setApiError('')}
         />
       )}
 
-      {/* Role-based Entry Paths */}
-      <section className="grid grid-cols-1 gap-5 md:grid-cols-3">
-        <div className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-4">
-          <div className="flex items-center gap-2 text-xs font-medium text-[#D4AF37]">
-            <Users className="h-4 w-4" />
-            For Buyers &amp; Pioneers
-          </div>
-          <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">Shop Verified Merchants</h2>
-          <p className="text-xs leading-relaxed text-[#A3ACBE]">
-            Browse genuine merchant stores offering Pi discounts, submit direct purchase requests, and manage receipts or evidence-backed disputes.
-          </p>
-          <div className="flex flex-wrap gap-3 pt-1">
-            <button
-              type="button"
-              onClick={() => onNavigate('listings', 'catalog')}
-              className="text-xs font-semibold text-[#D4AF37] hover:underline cursor-pointer"
-            >
-              Open Marketplace &rarr;
-            </button>
-            <button
-              type="button"
-              onClick={() => onNavigate('transactions')}
-              className="text-xs font-medium text-[#D1D7E3] hover:text-white cursor-pointer"
-            >
-              Order History
-            </button>
-          </div>
-        </div>
-
-        <div className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-4">
-          <div className="flex items-center gap-2 text-xs font-medium text-[#D4AF37]">
-            <Store className="h-4 w-4" />
-            For Existing Store Owners
-          </div>
-          <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">Connect Your Storefront</h2>
-          <p className="text-xs leading-relaxed text-[#A3ACBE]">
-            Install the WooCommerce plugin or issue API keys in minutes. Keep your own customer audience while accepting server-verified Pi payments.
-          </p>
-          <div className="flex flex-wrap gap-3 pt-1">
-            <button
-              type="button"
-              onClick={() => onNavigate(user?.role === 'MERCHANT' ? 'merchant-dashboard' : 'register')}
-              className="text-xs font-semibold text-[#D4AF37] hover:underline cursor-pointer"
-            >
-              {user?.role === 'MERCHANT' ? 'Open Merchant Portal' : 'Register Merchant'} &rarr;
-            </button>
-            <button
-              type="button"
-              onClick={() => onNavigate('pricing')}
-              className="text-xs font-medium text-[#D1D7E3] hover:text-white cursor-pointer"
-            >
-              View Fees
-            </button>
-          </div>
-        </div>
-
-        <div className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-4">
-          <div className="flex items-center gap-2 text-xs font-medium text-[#D4AF37]">
-            <Code2 className="h-4 w-4" />
-            For Platform Developers
-          </div>
-          <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">Integrate REST &amp; Webhooks</h2>
-          <p className="text-xs leading-relaxed text-[#A3ACBE]">
-            Use JS/PHP SDK helpers, HMAC webhook verification, idempotency protection, and Testnet reconciliation APIs with clear schema contracts.
-          </p>
-          <div className="flex flex-wrap gap-3 pt-1">
-            <button
-              type="button"
-              onClick={() => onNavigate('api-docs')}
-              className="text-xs font-semibold text-[#D4AF37] hover:underline cursor-pointer"
-            >
-              Developer Reference &rarr;
-            </button>
-            <button
-              type="button"
-              onClick={() => onNavigate('how-it-works')}
-              className="text-xs font-medium text-[#D1D7E3] hover:text-white cursor-pointer"
-            >
-              Architecture
-            </button>
-          </div>
-        </div>
+      {/* Role Pathways */}
+      <section className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+        {roleHubs.map((hub) => {
+          const Icon = hub.icon;
+          return (
+            <div key={hub.title} className="flex flex-col justify-between rounded-lg border border-white/10 bg-[#121620] p-6 space-y-6">
+              <div className="space-y-3">
+                <div className="flex items-center gap-2 text-xs font-medium text-[#D4AF37]">
+                  <Icon className="h-4 w-4 shrink-0" />
+                  <span>{hub.eyebrow}</span>
+                </div>
+                <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">{hub.title}</h2>
+                <p className="text-xs leading-relaxed text-[#A3ACBE]">{hub.desc}</p>
+              </div>
+              <div className="flex flex-wrap gap-2.5 pt-2 border-t border-white/10">
+                <Button size="sm" onClick={hub.primaryAction}>
+                  {hub.primaryLabel}
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </Button>
+                <Button size="sm" variant="secondary" onClick={hub.secondaryAction}>
+                  {hub.secondaryLabel}
+                </Button>
+              </div>
+            </div>
+          );
+        })}
       </section>
 
-      {/* Connector Matrix with Honest Implementation Status */}
+      {/* Connector Status Overview */}
       <section className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="space-y-1">
-            <h2 className="font-display text-xl font-semibold text-[#F1F3F7]">Integration &amp; Compliance Matrix</h2>
-            <p className="text-xs text-[#9AA3B5]">Transparent status of currently implemented connectors vs KYB-gated capabilities.</p>
+            <h2 className="font-display text-xl font-semibold text-[#F1F3F7]">Available Store Connectors &amp; Payment Modes</h2>
+            <p className="text-xs text-[#9AA3B5]">Clear implementation status so store owners know exactly what is ready today.</p>
           </div>
           {metrics && (
             <div className="font-mono text-xs text-[#9AA3B5] tabular-nums">
-              {metrics.merchantsRegistered} Merchants · {metrics.connectedStores} Stores · {metrics.activeListings} Active Listings
+              {formatInteger(metrics.merchantsRegistered)} Merchants · {formatInteger(metrics.connectedStores)} Stores · {formatInteger(metrics.activeListings)} Active Listings
             </div>
           )}
         </div>
@@ -270,19 +258,19 @@ export function ExplorePage({
         </div>
       </section>
 
-      {/* Live Category Explorer & Real Database Listings */}
+      {/* Live Category Filter & Featured Listings */}
       <section className="space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <Compass className="h-5 w-5 text-[#D4AF37]" />
-            <h2 className="font-display text-xl font-semibold text-[#F1F3F7]">Live Verified Categories &amp; Listings</h2>
+            <h2 className="font-display text-xl font-semibold text-[#F1F3F7]">Browse Categories &amp; Featured Listings</h2>
           </div>
           <button
             type="button"
             onClick={() => onNavigate('listings', 'matching')}
             className="text-xs font-semibold text-[#D4AF37] hover:underline cursor-pointer"
           >
-            Or post a Buyer Purchase Request &rarr;
+            Post a Buyer Purchase Request &rarr;
           </button>
         </div>
 
@@ -291,7 +279,7 @@ export function ExplorePage({
             <button
               type="button"
               onClick={() => setSelectedCat('')}
-              className={`min-h-[36px] rounded-md border px-3 py-1.5 text-xs font-medium cursor-pointer transition-colors ${
+              className={`min-h-[38px] rounded-md border px-3 py-1.5 text-xs font-medium cursor-pointer transition-colors ${
                 selectedCat === ''
                   ? 'border-[#D4AF37] bg-[#D4AF37]/15 text-[#D4AF37]'
                   : 'border-white/15 bg-[#121620] text-[#A3ACBE] hover:text-white'
@@ -304,7 +292,7 @@ export function ExplorePage({
                 key={c.id}
                 type="button"
                 onClick={() => setSelectedCat(c.slug)}
-                className={`min-h-[36px] rounded-md border px-3 py-1.5 text-xs font-medium cursor-pointer transition-colors ${
+                className={`min-h-[38px] rounded-md border px-3 py-1.5 text-xs font-medium cursor-pointer transition-colors ${
                   selectedCat === c.slug
                     ? 'border-[#D4AF37] bg-[#D4AF37]/15 text-[#D4AF37]'
                     : 'border-white/15 bg-[#121620] text-[#A3ACBE] hover:text-white'
@@ -321,14 +309,16 @@ export function ExplorePage({
         ) : featuredProducts.length === 0 ? (
           <EmptyState
             icon={<PackageSearch className="h-8 w-8" />}
-            title="No matching public catalog items loaded"
+            title="No matching public listings yet"
             description={
               apiError
-                ? 'Connect the backend API server to view live relational database listings and verified merchant offers.'
-                : 'No products are currently published in this category. Registered merchants can publish inventory from the Merchant Dashboard.'
+                ? 'Live catalog items will appear once the database migrations finish initializing.'
+                : 'No products have been published in this category yet. Merchants can publish new items from their Merchant Portal.'
             }
-            actionLabel="Open Marketplace & Matching"
+            actionLabel="Open Full Marketplace"
             onAction={() => onNavigate('listings', 'catalog')}
+            secondaryLabel="Start Selling"
+            onSecondaryAction={() => onNavigate('register')}
           />
         ) : (
           <div className="grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3">
@@ -338,7 +328,7 @@ export function ExplorePage({
                   <div className="flex items-center justify-between gap-2 text-xs">
                     <span className="text-[#9AA3B5]">{p.category_name}</span>
                     <StatusText tone={p.verification_status === 'VERIFIED' ? 'good' : 'gold'}>
-                      {p.verification_status}
+                      {humanizeStatus(p.verification_status)}
                     </StatusText>
                   </div>
                   <h3 className="font-display text-base font-semibold text-[#F1F3F7]">{p.title}</h3>
@@ -348,17 +338,14 @@ export function ExplorePage({
                 <div className="border-t border-white/10 pt-3 flex items-center justify-between gap-2">
                   <div>
                     <div className="font-mono text-base font-bold text-[#D4AF37] tabular-nums">
-                      {(Number(p.price_stroops || 0) / 1e7).toFixed(2)} Pi
+                      {formatPi(Number(p.price_stroops || 0) / 1e7, 2)}
                     </div>
                     <div className="text-[11px] text-[#7E8799] truncate max-w-[160px]">{p.business_name}</div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => onNavigate('listings', 'catalog')}
-                    className="rounded-md border border-[#D4AF37]/40 bg-[#D4AF37]/10 px-3 py-1.5 text-xs font-semibold text-[#D4AF37] hover:bg-[#D4AF37] hover:text-[#0B0D12] cursor-pointer"
-                  >
-                    Inspect &amp; Pay
-                  </button>
+                  <Button size="sm" onClick={() => onNavigate('listings', 'catalog')}>
+                    <Wallet className="h-3.5 w-3.5" />
+                    Order in Marketplace
+                  </Button>
                 </div>
               </div>
             ))}
@@ -370,19 +357,15 @@ export function ExplorePage({
         <div className="flex items-start gap-3">
           <ShieldCheck className="h-5 w-5 text-[#D4AF37] shrink-0 mt-0.5" />
           <div className="space-y-1">
-            <div className="text-sm font-semibold text-[#F1F3F7]">Security-First Architecture by Default</div>
+            <div className="text-sm font-semibold text-[#F1F3F7]">Built-In Security &amp; Buyer Protection</div>
             <div className="text-xs text-[#A3ACBE]">
-              Server-verified payment lifecycles, mandatory merchant TOTP 2FA, WebAuthn biometric step-up, and tamper-evident audit logs.
+              Server-verified payment checks, mandatory merchant 2FA, biometric step-up for high-value orders, and immutable transaction logs.
             </div>
           </div>
         </div>
-        <button
-          type="button"
-          onClick={() => onNavigate('security')}
-          className="shrink-0 rounded-md border border-white/15 bg-[#0B0D12] px-4 py-2 text-xs font-medium text-[#F1F3F7] hover:border-[#D4AF37] cursor-pointer"
-        >
+        <Button size="sm" variant="secondary" onClick={() => onNavigate('security')}>
           Security Overview
-        </button>
+        </Button>
       </div>
     </div>
   );
