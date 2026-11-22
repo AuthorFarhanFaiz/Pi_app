@@ -1,0 +1,340 @@
+import { Hono } from 'hono';
+import { cors } from 'hono/cors';
+import { secureHeaders } from 'hono/secure-headers';
+import { SUBSCRIPTION_PLANS } from '../../../packages/shared/src/pi-constants.ts';
+import {
+  buildConfigDiagnostics,
+  buildPublicClientConfig,
+  loadWorkerConfig,
+  resolveEffectivePiMode,
+  type WorkerRuntimeConfig,
+} from './config.ts';
+import { WorkerPiNetworkClient } from './pi-client.ts';
+import {
+  applyNoStoreHeaders,
+  attachAuthMiddleware,
+  createRateLimiter,
+  logStructured,
+  requestIdMiddleware,
+} from './security.ts';
+import { createAdminRoutes } from './routes/admin.ts';
+import { createAuthRoutes } from './routes/auth.ts';
+import { createCommerceRoutes } from './routes/commerce.ts';
+import { createMerchantsRoutes } from './routes/merchants.ts';
+import { createPaymentsRoutes } from './routes/payments.ts';
+import type { WebhookQueueMessage, WorkerEnv, WorkerVariables } from './types.ts';
+import { deliverSingleWebhook, dispatchMerchantWebhook } from './webhook-dispatcher.ts';
+
+export interface CreateWorkerAppOptions {
+  piClient?: WorkerPiNetworkClient;
+}
+
+export function createWorkerApp(options?: CreateWorkerAppOptions) {
+  const app = new Hono<{ Bindings: WorkerEnv; Variables: WorkerVariables }>();
+
+  const resolvePiClient = (c: { env: WorkerEnv; get: (k: 'runtimeConfig') => WorkerRuntimeConfig }): WorkerPiNetworkClient => {
+    if (options?.piClient) return options.piClient;
+    const cfg = c.get('runtimeConfig');
+    return new WorkerPiNetworkClient({
+      mode: cfg.piNetworkMode,
+      apiBaseUrl: cfg.piApiBaseUrl,
+      apiKey: cfg.piApiKey,
+    });
+  };
+
+  app.use('*', requestIdMiddleware);
+
+  app.use('*', async (c, next) => {
+    const cfg = loadWorkerConfig(c.env, c.req.url);
+    c.set('runtimeConfig', cfg);
+    await next();
+  });
+
+  app.use(
+    '*',
+    secureHeaders({
+      referrerPolicy: 'strict-origin-when-cross-origin',
+      permissionsPolicy: {
+        camera: ['self'],
+        geolocation: [],
+        microphone: [],
+        payment: ['self'],
+      },
+      contentSecurityPolicy: {
+        defaultSrc: ["'self'"],
+        scriptSrc: ["'self'", "'unsafe-inline'", 'https://sdk.minepi.com'],
+        styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+        fontSrc: ["'self'", 'https://fonts.gstatic.com'],
+        imgSrc: ["'self'", 'data:', 'blob:'],
+        connectSrc: ["'self'", 'https://api.minepi.com', 'https://sdk.minepi.com'],
+        frameAncestors: ["'self'"],
+      },
+    })
+  );
+
+  app.use('*', async (c, next) => {
+    const cfg = c.get('runtimeConfig');
+    const corsMiddleware = cors({
+      origin: (origin) => {
+        if (!origin) return undefined;
+        if (!cfg.isProduction || cfg.allowedOrigins.includes(origin)) {
+          return origin;
+        }
+        return undefined;
+      },
+      credentials: true,
+      allowHeaders: ['Content-Type', 'Authorization', 'X-CSRF-Token', 'Idempotency-Key', 'X-Session-Passive', 'X-Request-Id'],
+      allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    });
+    return corsMiddleware(c, next);
+  });
+
+  const apiLimiter = createRateLimiter({ windowMs: 60 * 1000, maxRequests: 180, keyPrefix: 'api' });
+  const paymentMutationLimiter = createRateLimiter({ windowMs: 60 * 1000, maxRequests: 60, keyPrefix: 'pay_mut' });
+
+  app.use('/api/*', async (c, next) => {
+    await next();
+    applyNoStoreHeaders(c.res.headers);
+  });
+  app.use('/api/*', attachAuthMiddleware);
+  app.use('/api/*', apiLimiter);
+
+  app.use('/api/v1/payments/create', paymentMutationLimiter);
+  app.use('/api/v1/payments/approve', paymentMutationLimiter);
+  app.use('/api/v1/payments/complete', paymentMutationLimiter);
+  app.use('/api/v1/payments/:piPaymentId/reconcile', paymentMutationLimiter);
+  app.use('/api/v1/payments/disputes', paymentMutationLimiter);
+  app.use('/api/v1/payments/refunds', paymentMutationLimiter);
+
+  app.get('/api/v1/config/public', async (c) => {
+    const cfg = c.get('runtimeConfig');
+    const piClient = resolvePiClient(c);
+    const pub = await buildPublicClientConfig(
+      cfg,
+      c.env.DB,
+      piClient.getMode(),
+      piClient.isSandboxHarnessActive()
+    );
+    return c.json(pub);
+  });
+
+  app.get('/api/v1/health', async (c) => {
+    const cfg = c.get('runtimeConfig');
+    const piClient = resolvePiClient(c);
+    const dbCheck = await c.env.DB.prepare('SELECT 1 as ok').first<{ ok: number }>().catch(() => ({ ok: 0 }));
+    const pub = await buildPublicClientConfig(
+      cfg,
+      c.env.DB,
+      piClient.getMode(),
+      piClient.isSandboxHarnessActive()
+    );
+    const diag = await buildConfigDiagnostics(
+      cfg,
+      c.env.DB,
+      c.env,
+      piClient.getMode(),
+      piClient.isSandboxHarnessActive()
+    );
+
+    return c.json({
+      status: dbCheck?.ok === 1 ? 'healthy' : 'degraded',
+      service: 'pi-trade-connect-worker',
+      runtime: 'cloudflare-workers-hono-d1',
+      version: '1.0.1',
+      piNetworkMode: pub.piNetworkMode,
+      piSdkSandboxMode: pub.piSdkSandboxMode,
+      sandboxHarnessActive: pub.sandboxHarnessActive,
+      piAppIdConfigured: pub.piCredentialsConfigured.appId,
+      highValuePaymentsEnabled: pub.highValuePaymentsEnabled,
+      custodialA2uPayoutsEnabled: pub.custodialA2uPayoutsEnabled,
+      configReady: diag.overallReady,
+      bindings: diag.runtime.bindings,
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  app.get('/api/v1/plans', (c) => {
+    return c.json({ plans: Object.values(SUBSCRIPTION_PLANS) });
+  });
+
+  app.route('/api/v1/auth', createAuthRoutes(resolvePiClient));
+  app.route('/api/v1/merchants', createMerchantsRoutes());
+  app.route('/api/v1/commerce', createCommerceRoutes());
+  app.route('/api/v1/payments', createPaymentsRoutes(resolvePiClient));
+  app.route('/api/v1/admin', createAdminRoutes(resolvePiClient));
+
+  // Cloudflare R2 archive download handler
+  app.get('/downloads/:filename', async (c) => {
+    const allowedFiles = new Set([
+      'PI-TRADE-CONNECT-COMPLETE.zip',
+      'PI-TRADE-CONNECT-WOOCOMMERCE-PLUGIN.zip',
+    ]);
+    const filename = c.req.param('filename');
+    if (!allowedFiles.has(filename)) {
+      return c.json({ error: 'FILE_NOT_FOUND' }, 404);
+    }
+
+    if (!c.env.STORAGE_BUCKET) {
+      return c.json(
+        {
+          error: 'R2_STORAGE_NOT_CONFIGURED',
+          message: `Bind Cloudflare R2 bucket STORAGE_BUCKET and upload ${filename} to serve deliverables from edge storage.`,
+        },
+        404
+      );
+    }
+
+    const obj = await c.env.STORAGE_BUCKET.get(filename);
+    if (!obj) {
+      return c.json(
+        {
+          error: 'ARCHIVE_NOT_IN_R2',
+          message: `Object ${filename} has not been uploaded to R2 bucket STORAGE_BUCKET yet.`,
+        },
+        404
+      );
+    }
+
+    const headers = new Headers();
+    obj.writeHttpMetadata(headers);
+    headers.set('Content-Type', 'application/zip');
+    headers.set('Content-Disposition', `attachment; filename="${filename}"`);
+    return new Response(obj.body, { status: 200, headers });
+  });
+
+  // Explicit JSON 404 for unmatched /api/* routes (never fall through to SPA index.html)
+  app.all('/api/*', (c) => {
+    return c.json(
+      {
+        error: 'API_ENDPOINT_NOT_FOUND',
+        message: `API endpoint ${c.req.method} ${c.req.path} does not exist.`,
+        requestId: c.get('requestId'),
+      },
+      404
+    );
+  });
+
+  // Static Frontend SPA assets fallback via Workers [assets] binding
+  app.all('*', async (c) => {
+    if (c.env.ASSETS) {
+      return c.env.ASSETS.fetch(c.req.raw);
+    }
+    return c.json({ error: 'ASSETS_BINDING_MISSING' }, 404);
+  });
+
+  app.onError((err, c) => {
+    const cfg = c.get('runtimeConfig');
+    logStructured('error', 'unhandled_worker_error', {
+      requestId: c.get('requestId'),
+      path: c.req.path,
+      method: c.req.method,
+      message: err.message,
+    });
+    return c.json(
+      {
+        error: 'INTERNAL_SERVER_ERROR',
+        requestId: c.get('requestId'),
+        message: cfg?.isProduction ? 'An unexpected error occurred' : err.message,
+      },
+      500
+    );
+  });
+
+  return app;
+}
+
+const workerApp = createWorkerApp();
+
+/**
+ * Cloudflare Workers Cron Trigger maintenance handler:
+ * - Expires stale PENDING payments older than expires_at
+ * - Purges expired sessions and WebAuthn challenges
+ * - Retries failed outbound merchant webhooks up to 3 attempts
+ */
+export async function runScheduledMaintenance(env: WorkerEnv): Promise<{
+  expiredPayments: number;
+  purgedSessions: number;
+  purgedChallenges: number;
+  retriedWebhooks: number;
+}> {
+  const db = env.DB;
+  const cfg = loadWorkerConfig(env);
+  const { effectiveMode } = await resolveEffectivePiMode(cfg, db);
+  cfg.piNetworkMode = effectiveMode;
+
+  const [expPayRes, expSesRes, expChalRes, failedWebhooksRes] = await Promise.all([
+    db
+      .prepare(
+        "UPDATE payments SET status = 'EXPIRED', updated_at = datetime('now') WHERE status = 'PENDING' AND datetime(expires_at) < datetime('now')"
+      )
+      .run(),
+    db.prepare("DELETE FROM sessions WHERE datetime(expires_at) <= datetime('now')").run(),
+    db.prepare("DELETE FROM webauthn_challenges WHERE datetime(expires_at) <= datetime('now')").run(),
+    db
+      .prepare(
+        `SELECT we.id, we.webhook_endpoint_id, we.event_type, we.payload_json, we.attempts,
+                wp.merchant_id
+         FROM webhook_events we
+         JOIN webhook_endpoints wp ON wp.id = we.webhook_endpoint_id
+         WHERE we.delivery_status = 'FAILED' AND we.attempts < 3 AND wp.is_active = 1
+         ORDER BY we.created_at ASC
+         LIMIT 20`
+      )
+      .all<{
+        id: string;
+        webhook_endpoint_id: string;
+        event_type: string;
+        payload_json: string;
+        attempts: number;
+        merchant_id: string;
+      }>(),
+  ]);
+
+  let retriedWebhooks = 0;
+  for (const row of failedWebhooksRes.results || []) {
+    try {
+      const parsed = JSON.parse(row.payload_json) as { data?: Record<string, unknown> };
+      await dispatchMerchantWebhook(env, cfg, row.merchant_id, row.event_type, parsed.data || {}, {
+        endpointIdFilter: row.webhook_endpoint_id,
+        preferQueue: false,
+      });
+      await db.prepare("UPDATE webhook_events SET delivery_status = 'DELIVERED' WHERE id = ?").bind(row.id).run().catch(() => {});
+      retriedWebhooks += 1;
+    } catch {
+      await db.prepare('UPDATE webhook_events SET attempts = attempts + 1 WHERE id = ?').bind(row.id).run();
+    }
+  }
+
+  return {
+    expiredPayments: expPayRes.meta.changes || 0,
+    purgedSessions: expSesRes.meta.changes || 0,
+    purgedChallenges: expChalRes.meta.changes || 0,
+    retriedWebhooks,
+  };
+}
+
+export default {
+  fetch(request: Request, env: WorkerEnv, ctx: ExecutionContext) {
+    return workerApp.fetch(request, env, ctx);
+  },
+
+  async scheduled(_controller: ScheduledController, env: WorkerEnv, ctx: ExecutionContext) {
+    ctx.waitUntil(
+      runScheduledMaintenance(env).then((summary) => {
+        logStructured('info', 'cron_maintenance_completed', summary);
+      })
+    );
+  },
+
+  async queue(batch: MessageBatch<WebhookQueueMessage>, env: WorkerEnv) {
+    const cfg = loadWorkerConfig(env);
+    for (const message of batch.messages) {
+      const result = await deliverSingleWebhook(env.DB, message.body, cfg.isProduction, 0);
+      if (result.status === 'DELIVERED') {
+        message.ack();
+      } else {
+        message.retry();
+      }
+    }
+  },
+};

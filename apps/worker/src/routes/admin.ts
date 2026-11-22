@@ -1,0 +1,502 @@
+import { Hono } from 'hono';
+import { z } from 'zod';
+import { stroopsToPi } from '../../../../packages/payment-core/src/decimal-money.ts';
+import { UserRole } from '../../../../packages/shared/src/types.ts';
+import { buildConfigDiagnostics } from '../config.ts';
+import { generateId } from '../crypto.ts';
+import type { WorkerPiNetworkClient } from '../pi-client.ts';
+import {
+  buildAuditInsertStatement,
+  getClientIp,
+  requireAuth,
+  requireRole,
+  verifyAuditLogChain,
+  writeAuditLog,
+} from '../security.ts';
+import type { WorkerEnv, WorkerVariables } from '../types.ts';
+
+export function createAdminRoutes(
+  getPiClient: (c: { env: WorkerEnv; get: (k: 'runtimeConfig') => import('../config.ts').WorkerRuntimeConfig }) => WorkerPiNetworkClient
+) {
+  const app = new Hono<{ Bindings: WorkerEnv; Variables: WorkerVariables }>();
+
+  app.use('*', requireAuth, requireRole(UserRole.ADMIN, UserRole.SUPER_ADMIN));
+
+  app.get('/config-status', async (c) => {
+    const cfg = c.get('runtimeConfig');
+    const piClient = getPiClient(c);
+    const diagnostics = await buildConfigDiagnostics(
+      cfg,
+      c.env.DB,
+      c.env,
+      piClient.getMode(),
+      piClient.isSandboxHarnessActive()
+    );
+    return c.json(diagnostics);
+  });
+
+  app.post('/pi-connectivity-check', async (c) => {
+    const cfg = c.get('runtimeConfig');
+    const piClient = getPiClient(c);
+    const baseUrl = piClient.getApiBaseUrl();
+    const mode = piClient.getMode();
+    const hasKey = piClient.hasApiKeyConfigured();
+    const auth = c.get('auth')!;
+
+    try {
+      const probeRes = await fetch(`${baseUrl}/me`, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(8_000),
+      });
+      const reachable = probeRes.status === 401 || probeRes.status === 200 || probeRes.status === 403;
+      await writeAuditLog(c.env.DB, {
+        actorUserId: auth.userId,
+        actorRole: auth.role,
+        action: 'ADMIN_PI_CONNECTIVITY_CHECKED',
+        entityType: 'system_config',
+        entityId: 'pi_platform_api',
+        natureOfChange: `Probed Pi Platform API host (${baseUrl}) -> HTTP ${probeRes.status}`,
+        metadata: { baseUrl, httpStatus: probeRes.status, reachable, mode, keyConfigured: hasKey },
+        ipAddress: getClientIp(c.req.raw.headers),
+      });
+      return c.json({
+        reachable,
+        httpStatus: probeRes.status,
+        apiBaseUrl: baseUrl,
+        mode,
+        appIdConfigured: Boolean(cfg.piAppId),
+        serverApiKeyConfigured: hasKey,
+        checkedAt: new Date().toISOString(),
+        note: reachable
+          ? 'Pi Platform API host responded cleanly to unauthenticated probe (401 expected without Pioneer Bearer token).'
+          : `Unexpected HTTP ${probeRes.status} from Pi Platform host.`,
+      });
+    } catch (err) {
+      return c.json(
+        {
+          reachable: false,
+          apiBaseUrl: baseUrl,
+          mode,
+          appIdConfigured: Boolean(cfg.piAppId),
+          serverApiKeyConfigured: hasKey,
+          checkedAt: new Date().toISOString(),
+          error: err instanceof Error ? err.message : 'Network unreachable',
+        },
+        502
+      );
+    }
+  });
+
+  app.get('/overview', async (c) => {
+    const db = c.env.DB;
+    const [
+      merchantStats,
+      storeStats,
+      paymentStats,
+      commissionStats,
+      subscriptionRevenue,
+      merchantsRes,
+      riskAlertsRes,
+      disputesRes,
+      auditLogsRes,
+      adminActionsRes,
+      systemSettingsRes,
+      chainVerification,
+    ] = await Promise.all([
+      db
+        .prepare(
+          `SELECT COUNT(*) as total,
+                  SUM(CASE WHEN verification_status = 'VERIFIED' THEN 1 ELSE 0 END) as verified,
+                  SUM(CASE WHEN verification_status = 'PENDING_REVIEW' THEN 1 ELSE 0 END) as pending_kyb
+           FROM merchants`
+        )
+        .first<Record<string, number>>(),
+      db
+        .prepare("SELECT COUNT(*) as active_stores FROM merchant_stores WHERE integration_status = 'CONNECTED'")
+        .first<{ active_stores: number }>(),
+      db
+        .prepare(
+          `SELECT
+             SUM(CASE WHEN status = 'COMPLETED' THEN 1 ELSE 0 END) as completed,
+             SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END) as failed,
+             COALESCE(SUM(CASE WHEN status = 'COMPLETED' THEN amount_stroops ELSE 0 END), 0) as volume_stroops
+           FROM payments`
+        )
+        .first<{ completed: number; failed: number; volume_stroops: number }>(),
+      db.prepare('SELECT COALESCE(SUM(fee_stroops), 0) as total_fees FROM commissions').first<{ total_fees: number }>(),
+      db
+        .prepare("SELECT COALESCE(SUM(monthly_fee_usd_cents), 0) as mrr_cents FROM subscriptions WHERE status = 'ACTIVE'")
+        .first<{ mrr_cents: number }>(),
+      db
+        .prepare(
+          `SELECT m.*, u.email, u.full_name,
+                  (SELECT document_reference FROM merchant_verifications mv WHERE mv.merchant_id = m.id ORDER BY submitted_at DESC LIMIT 1) as latest_kyb_doc
+           FROM merchants m
+           JOIN users u ON u.id = m.user_id
+           ORDER BY m.created_at DESC
+           LIMIT 50`
+        )
+        .all(),
+      db.prepare('SELECT * FROM risk_events ORDER BY created_at DESC LIMIT 30').all(),
+      db
+        .prepare(
+          `SELECT d.*, m.business_name, o.order_reference
+           FROM disputes d
+           JOIN merchants m ON m.id = d.merchant_id
+           JOIN orders o ON o.id = d.order_id
+           ORDER BY d.created_at DESC LIMIT 30`
+        )
+        .all(),
+      db.prepare('SELECT * FROM audit_logs ORDER BY rowid DESC LIMIT 50').all(),
+      db.prepare('SELECT * FROM admin_actions ORDER BY created_at DESC LIMIT 30').all(),
+      db.prepare('SELECT * FROM system_settings ORDER BY key ASC').all(),
+      verifyAuditLogChain(db),
+    ]);
+
+    return c.json({
+      overview: {
+        totalMerchants: merchantStats?.total || 0,
+        verifiedMerchants: merchantStats?.verified || 0,
+        pendingKyb: merchantStats?.pending_kyb || 0,
+        activeStores: storeStats?.active_stores || 0,
+        completedTransactions: paymentStats?.completed || 0,
+        failedPayments: paymentStats?.failed || 0,
+        transactionVolumePi: stroopsToPi(paymentStats?.volume_stroops || 0),
+        commissionRevenuePi: stroopsToPi(commissionStats?.total_fees || 0),
+        subscriptionMrrUsd: ((subscriptionRevenue?.mrr_cents || 0) / 100).toFixed(2),
+      },
+      merchants: merchantsRes.results || [],
+      riskAlerts: riskAlertsRes.results || [],
+      disputes: disputesRes.results || [],
+      auditLogs: auditLogsRes.results || [],
+      chainVerification,
+      adminActions: adminActionsRes.results || [],
+      systemSettings: systemSettingsRes.results || [],
+    });
+  });
+
+  app.get('/audit-logs', async (c) => {
+    const db = c.env.DB;
+    const action = (c.req.query('action') || '').trim();
+    const actorRole = (c.req.query('actorRole') || '').trim();
+    const entityType = (c.req.query('entityType') || '').trim();
+    const q = (c.req.query('q') || '').trim().toLowerCase();
+    const limit = Math.min(500, Math.max(10, Number(c.req.query('limit')) || 150));
+
+    const res = await db
+      .prepare('SELECT * FROM audit_logs ORDER BY rowid DESC LIMIT ?')
+      .bind(limit)
+      .all<Record<string, unknown>>();
+    let logs = res.results || [];
+
+    if (action) logs = logs.filter((l) => String(l.action) === action);
+    if (actorRole) logs = logs.filter((l) => String(l.actor_role || '') === actorRole);
+    if (entityType) logs = logs.filter((l) => String(l.entity_type || '') === entityType);
+    if (q) {
+      logs = logs.filter((l) =>
+        `${l.action} ${l.actor_user_id} ${l.actor_role} ${l.entity_type} ${l.entity_id} ${l.nature_of_change} ${l.ip_address}`
+          .toLowerCase()
+          .includes(q)
+      );
+    }
+
+    return c.json({
+      logs,
+      chainVerification: await verifyAuditLogChain(db),
+    });
+  });
+
+  app.post('/merchants/:id/review', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = z
+      .object({
+        decision: z.enum(['VERIFIED', 'REJECTED', 'SUSPENDED']),
+        notes: z.string().min(3).max(500),
+      })
+      .safeParse(body);
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
+
+    const db = c.env.DB;
+    const auth = c.get('auth')!;
+    const merchantId = c.req.param('id');
+    const merchant = await db
+      .prepare('SELECT * FROM merchants WHERE id = ?')
+      .bind(merchantId)
+      .first<Record<string, unknown>>();
+    if (!merchant) return c.json({ error: 'MERCHANT_NOT_FOUND' }, 404);
+
+    const actionId = generateId('adm');
+    const auditStmt = await buildAuditInsertStatement(db, {
+      actorUserId: auth.userId,
+      actorRole: auth.role,
+      action: 'ADMIN_MERCHANT_REVIEWED',
+      entityType: 'merchant',
+      entityId: merchantId,
+      natureOfChange: `Admin changed merchant KYB status from ${String(merchant.verification_status)} to ${parsed.data.decision}`,
+      metadata: { decision: parsed.data.decision, notes: parsed.data.notes },
+      ipAddress: getClientIp(c.req.raw.headers),
+    });
+
+    await db.batch([
+      db
+        .prepare("UPDATE merchants SET verification_status = ?, updated_at = datetime('now') WHERE id = ?")
+        .bind(parsed.data.decision, merchantId),
+      db
+        .prepare(
+          `UPDATE merchant_verifications
+           SET status = ?, reviewer_user_id = ?, review_notes = ?, reviewed_at = datetime('now')
+           WHERE merchant_id = ? AND status = 'PENDING_REVIEW'`
+        )
+        .bind(parsed.data.decision === 'VERIFIED' ? 'APPROVED' : 'REJECTED', auth.userId, parsed.data.notes, merchantId),
+      db
+        .prepare(
+          `INSERT INTO admin_actions (id, admin_user_id, action_type, target_type, target_id, reason, previous_state_json, new_state_json)
+           VALUES (?, ?, 'MERCHANT_KYB_REVIEW', 'merchant', ?, ?, ?, ?)`
+        )
+        .bind(
+          actionId,
+          auth.userId,
+          merchantId,
+          parsed.data.notes,
+          JSON.stringify({ verification_status: merchant.verification_status }),
+          JSON.stringify({ verification_status: parsed.data.decision })
+        ),
+      auditStmt.statement,
+    ]);
+
+    return c.json({ updated: true, verificationStatus: parsed.data.decision });
+  });
+
+  app.post('/disputes/:id/resolve', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = z
+      .object({
+        status: z.enum(['UNDER_ADMIN_REVIEW', 'RESOLVED_BUYER', 'RESOLVED_MERCHANT', 'CLOSED']),
+        resolutionNotes: z.string().min(5).max(1000),
+      })
+      .safeParse(body);
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
+
+    const db = c.env.DB;
+    const auth = c.get('auth')!;
+    const disputeId = c.req.param('id');
+    const dispute = await db
+      .prepare('SELECT * FROM disputes WHERE id = ?')
+      .bind(disputeId)
+      .first<Record<string, unknown>>();
+    if (!dispute) return c.json({ error: 'DISPUTE_NOT_FOUND' }, 404);
+
+    const auditStmt = await buildAuditInsertStatement(db, {
+      actorUserId: auth.userId,
+      actorRole: auth.role,
+      action: 'ADMIN_DISPUTE_RESOLVED',
+      entityType: 'dispute',
+      entityId: disputeId,
+      natureOfChange: `Admin resolved dispute from ${String(dispute.status)} to ${parsed.data.status}`,
+      metadata: { status: parsed.data.status },
+      ipAddress: getClientIp(c.req.raw.headers),
+    });
+
+    await db.batch([
+      db
+        .prepare("UPDATE disputes SET status = ?, resolution_notes = ?, updated_at = datetime('now') WHERE id = ?")
+        .bind(parsed.data.status, parsed.data.resolutionNotes, disputeId),
+      db
+        .prepare(
+          `INSERT INTO admin_actions (id, admin_user_id, action_type, target_type, target_id, reason, previous_state_json, new_state_json)
+           VALUES (?, ?, 'DISPUTE_RESOLUTION', 'dispute', ?, ?, ?, ?)`
+        )
+        .bind(
+          generateId('adm'),
+          auth.userId,
+          disputeId,
+          parsed.data.resolutionNotes,
+          JSON.stringify({ status: dispute.status }),
+          JSON.stringify({ status: parsed.data.status })
+        ),
+      auditStmt.statement,
+    ]);
+
+    return c.json({ updated: true, status: parsed.data.status });
+  });
+
+  app.post('/risk-events/:id/resolve', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = z.object({ notes: z.string().trim().min(5).max(500) }).safeParse(body);
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
+
+    const db = c.env.DB;
+    const auth = c.get('auth')!;
+    const eventId = c.req.param('id');
+    const event = await db
+      .prepare('SELECT * FROM risk_events WHERE id = ?')
+      .bind(eventId)
+      .first<Record<string, unknown>>();
+    if (!event) return c.json({ error: 'RISK_EVENT_NOT_FOUND' }, 404);
+
+    const auditStmt = await buildAuditInsertStatement(db, {
+      actorUserId: auth.userId,
+      actorRole: auth.role,
+      action: 'ADMIN_RISK_EVENT_RESOLVED',
+      entityType: 'risk_event',
+      entityId: eventId,
+      natureOfChange: `Resolved ${String(event.risk_level)} risk event (score ${String(event.risk_score)})`,
+      metadata: { riskLevel: event.risk_level, riskScore: event.risk_score },
+      ipAddress: getClientIp(c.req.raw.headers),
+    });
+
+    await db.batch([
+      db.prepare('UPDATE risk_events SET resolved = 1 WHERE id = ?').bind(eventId),
+      db
+        .prepare(
+          `INSERT INTO admin_actions (id, admin_user_id, action_type, target_type, target_id, reason, previous_state_json, new_state_json)
+           VALUES (?, ?, 'RISK_EVENT_RESOLVED', 'risk_event', ?, ?, ?, ?)`
+        )
+        .bind(
+          generateId('adm'),
+          auth.userId,
+          eventId,
+          parsed.data.notes,
+          JSON.stringify({ resolved: Number(event.resolved || 0) }),
+          JSON.stringify({ resolved: 1 })
+        ),
+      auditStmt.statement,
+    ]);
+
+    return c.json({ resolved: true, id: eventId });
+  });
+
+  app.patch('/settings', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = z
+      .object({
+        key: z.enum([
+          'high_value_payments_enabled',
+          'high_value_threshold_stroops',
+          'custodial_a2u_payouts_enabled',
+          'pi_network_mode',
+          'idle_session_timeout_seconds',
+          'idle_warning_seconds',
+        ]),
+        value: z.string().trim().min(1).max(120),
+        reason: z.string().trim().min(5).max(300),
+      })
+      .safeParse(body);
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
+
+    const { key, value } = parsed.data;
+    const cfg = c.get('runtimeConfig');
+    const piClient = getPiClient(c);
+
+    if (
+      (key === 'high_value_payments_enabled' || key === 'custodial_a2u_payouts_enabled') &&
+      value !== 'true' &&
+      value !== 'false'
+    ) {
+      return c.json({ error: 'INVALID_SETTING_VALUE', message: `${key} must be "true" or "false".` }, 400);
+    }
+    if (key === 'pi_network_mode') {
+      if (!['testnet_sandbox', 'testnet_live', 'mainnet'].includes(value)) {
+        return c.json(
+          { error: 'INVALID_SETTING_VALUE', message: 'pi_network_mode must be testnet_sandbox, testnet_live, or mainnet.' },
+          400
+        );
+      }
+      const hasKey = piClient.hasApiKeyConfigured();
+      if (value === 'testnet_live' && !hasKey) {
+        return c.json(
+          {
+            error: 'PI_LIVE_CREDENTIALS_REQUIRED',
+            message: 'Configure PI_API_KEY Worker secret before activating testnet_live mode.',
+          },
+          400
+        );
+      }
+      if (value === 'mainnet' && (!hasKey || !cfg.piAppId)) {
+        return c.json(
+          {
+            error: 'PI_MAINNET_CREDENTIALS_REQUIRED',
+            message: 'Configure both PI_API_KEY and PI_APP_ID before activating mainnet mode.',
+          },
+          400
+        );
+      }
+    }
+    if (key === 'high_value_threshold_stroops') {
+      const n = Number(value);
+      if (!Number.isSafeInteger(n) || n < 10_000_000 || n > 500_000_000_000) {
+        return c.json(
+          {
+            error: 'INVALID_SETTING_VALUE',
+            message: 'high_value_threshold_stroops must be an integer between 10000000 (1 Pi) and 500000000000 (50,000 Pi).',
+          },
+          400
+        );
+      }
+    }
+    if (key === 'idle_session_timeout_seconds') {
+      const n = Number(value);
+      if (!Number.isSafeInteger(n) || n < 10 || n > 86400) {
+        return c.json(
+          {
+            error: 'INVALID_SETTING_VALUE',
+            message: 'idle_session_timeout_seconds must be an integer between 10 and 86400.',
+          },
+          400
+        );
+      }
+    }
+    if (key === 'idle_warning_seconds') {
+      const n = Number(value);
+      if (!Number.isSafeInteger(n) || n < 5 || n > 600) {
+        return c.json(
+          { error: 'INVALID_SETTING_VALUE', message: 'idle_warning_seconds must be an integer between 5 and 600.' },
+          400
+        );
+      }
+    }
+
+    const db = c.env.DB;
+    const auth = c.get('auth')!;
+    const prev = await db.prepare('SELECT value FROM system_settings WHERE key = ?').bind(key).first<{ value: string }>();
+
+    const auditStmt = await buildAuditInsertStatement(db, {
+      actorUserId: auth.userId,
+      actorRole: auth.role,
+      action: 'ADMIN_SETTING_UPDATED',
+      entityType: 'system_setting',
+      entityId: key,
+      natureOfChange: `Updated system setting ${key}: ${prev?.value ?? 'unset'} -> ${value}`,
+      metadata: { previous: prev?.value ?? null, next: value, reason: parsed.data.reason },
+      ipAddress: getClientIp(c.req.raw.headers),
+    });
+
+    await db.batch([
+      db
+        .prepare(
+          `INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, datetime('now'))
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
+        )
+        .bind(key, value),
+      db
+        .prepare(
+          `INSERT INTO admin_actions (id, admin_user_id, action_type, target_type, target_id, reason, previous_state_json, new_state_json)
+           VALUES (?, ?, 'SYSTEM_SETTING_UPDATE', 'system_setting', ?, ?, ?, ?)`
+        )
+        .bind(
+          generateId('adm'),
+          auth.userId,
+          key,
+          parsed.data.reason,
+          JSON.stringify({ value: prev?.value ?? null }),
+          JSON.stringify({ value })
+        ),
+      auditStmt.statement,
+    ]);
+
+    return c.json({ updated: true, key, value });
+  });
+
+  return app;
+}

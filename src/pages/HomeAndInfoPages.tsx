@@ -633,7 +633,7 @@ export function PricingPage({ onNavigate }: { onNavigate: (p: PageRoute, subTab?
         <div className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-2 text-xs text-[#A3ACBE]">
           <div className="font-semibold text-[#F1F3F7]">Standard Schedule Reference (Offline Fallback)</div>
           <p>
-            FREE (1.50%), STARTER (1.00%), PROFESSIONAL (0.75%), and ENTERPRISE (0.50%). Connect to the Express API server at <span className="font-mono text-[#D4AF37]">/api/v1/plans</span> to inspect live tenant limits and select a billing tier.
+            FREE (1.50%), STARTER (1.00%), PROFESSIONAL (0.75%), and ENTERPRISE (0.50%). Connect to the platform API endpoint at <span className="font-mono text-[#D4AF37]">/api/v1/plans</span> to inspect live tenant limits and select a billing tier.
           </p>
         </div>
       ) : (

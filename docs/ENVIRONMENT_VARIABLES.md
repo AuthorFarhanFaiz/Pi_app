@@ -1,23 +1,65 @@
-# Environment Variables
+# Environment Variables & Cloudflare Configuration Audit
 
-| Variable | Default / Example | Description |
-|---|---|---|
-| `APP_URL` | `http://localhost:3000` | Public HTTPS application URL |
-| `PORT` | `3000` | HTTP port for Express + Vite |
-| `NODE_ENV` | `development` | `development` or `production` |
-| `DATABASE_PATH` | `./data/pi-trade-connect.db` | SQLite database file path |
-| `SESSION_SECRET` | 64-hex random string | Session signing secret |
-| `COOKIE_SECRET` | 64-hex random string | Cookie signing secret |
-| `WEBHOOK_SIGNING_SECRET` | 64-hex random string | HMAC-SHA256 webhook fallback secret & AES-256-GCM key derivation |
-| `WEBAUTHN_RP_ID` | `localhost` | WebAuthn Relying Party domain ID in production |
-| `WEBAUTHN_ORIGIN` | `http://localhost:3000` | Expected HTTPS WebAuthn origin in production |
-| `PI_NETWORK_MODE` | `testnet_sandbox` | `testnet_sandbox`, `testnet_live`, or `mainnet` |
-| `PI_API_BASE_URL` | `https://api.minepi.com/v2` | Official Pi Platform API v2 host |
-| `PI_API_KEY` | empty in sandbox | Server API Key from Pi Developer Portal |
-| `PI_APP_ID` | empty in sandbox | Registered Pi Developer Portal App ID |
-| `ENABLE_CUSTODIAL_A2U_PAYOUTS` | `false` | Must stay `false` until KYB & compliance approval |
-| `ENABLE_HIGH_VALUE_PAYMENTS` | `false` | Must stay `false` until KYB & liquidity verified |
-| `HIGH_VALUE_THRESHOLD_STROOPS` | `10000000000` | 1,000 Pi default high-value gate threshold |
-| `SINGLE_TX_MAX_STROOPS` | `50000000000` | 5,000 Pi maximum single-transaction cap |
-| `REQUIRE_MANUAL_REVIEW_ABOVE_STROOPS` | `5000000000` | 500 Pi manual risk review threshold |
-| `ALLOWED_ORIGINS` | `http://localhost:3000` | Comma-separated production CORS origins |
+PI TRADE CONNECT separates public configuration (`wrangler.toml [vars]`), infrastructure bindings (`DB`, `KV_STORE`, `STORAGE_BUCKET`, `WEBHOOK_QUEUE`, `ASSETS`), and encrypted Worker secrets (`npx wrangler secret put <NAME>`).
+
+Inspect **Admin Dashboard → Production Environment & Live Pi Configuration Audit** (`GET /api/v1/admin/config-status`) for a secret-free live diagnostic report, or run `npm run env:check` locally.
+
+---
+
+## 1. Cloudflare Bindings & Environment Inventory
+
+| Name | Scope | Production Requirement | Purpose & Source Audit |
+|---|---|---|---|
+| `DB` | `WORKER_BINDING` | **Required** | Cloudflare D1 relational SQL database (`pi-trade-connect-db`) storing integer stroops ledger, sessions, orders, and audit logs. |
+| `ASSETS` | `WORKER_BINDING` | **Required** | Cloudflare Workers Static Assets serving `./dist` and `/validation-key.txt`. |
+| `KV_STORE` | `WORKER_BINDING` | Optional (Free Tier) | Cloudflare KV namespace for distributed edge rate limiting & 60s catalog/metrics cache (in-isolate fallback when unbound). |
+| `STORAGE_BUCKET` | `WORKER_BINDING` | Optional (R2) | Cloudflare R2 bucket serving deliverable ZIPs (`/downloads/*.zip`) and merchant attachments. |
+| `WEBHOOK_QUEUE` | `WORKER_BINDING` | Optional (Workers Paid) | Cloudflare Queue for async webhook retries; falls back to `ctx.waitUntil` + Cron retries on Free Tier. |
+| `APP_URL` | `WORKER_VAR` | **Required (HTTPS)** | Canonical public Workers origin (`https://pi-app.farhanfaiz-author.workers.dev`); auto-derives `ALLOWED_ORIGINS`, `WEBAUTHN_ORIGIN`, `WEBAUTHN_RP_ID`. |
+| `ENVIRONMENT` | `WORKER_VAR` | **Required (`production`)** | Sets production cookie flags (`Secure; HttpOnly; SameSite=Lax`), strict CORS, and error message scrubbing. |
+| `SESSION_SECRET` | **Worker Secret** | **Required (64-hex unique)** | HMAC-SHA256 key binding session-scoped CSRF tokens (`csrfToken = <nonce>.<sig>`). |
+| `COOKIE_SECRET` | **Worker Secret** | **Required (64-hex unique)** | Cookie signing secret (must be independent from `SESSION_SECRET`, `WEBHOOK_SIGNING_SECRET`, `CREDENTIAL_ENCRYPTION_KEY`). |
+| `WEBHOOK_SIGNING_SECRET` | **Worker Secret** | **Required (64-hex unique)** | Fallback HMAC-SHA256 signing secret for outbound merchant webhooks. |
+| `CREDENTIAL_ENCRYPTION_KEY` | **Worker Secret** | **Required (64-hex unique)** | AES-256-GCM master encryption key for stored TOTP MFA & merchant webhook secrets (`v1.<iv>.<tag>.<ct>`). |
+| `CREDENTIAL_ENCRYPTION_LEGACY_KEYS` | **Worker Secret** | Optional | Comma-separated prior encryption keys accepted during decryption for zero-downtime key rotation. |
+| `WEBAUTHN_RP_ID` | `WORKER_VAR` | **Required** | Relying Party domain (`pi-app.farhanfaiz-author.workers.dev`; never `localhost` in production). |
+| `WEBAUTHN_ORIGIN` | `WORKER_VAR` | **Required (HTTPS)** | Exact browser origin verified during WebAuthn passkey registration & step-up assertions. |
+| `PI_NETWORK_MODE` | `WORKER_VAR` | **Required** | Active network mode: `testnet_sandbox`, `testnet_live`, or `mainnet`. |
+| `PI_API_BASE_URL` | `WORKER_VAR` | Optional | Official Pi Platform API v2 endpoint (`https://api.minepi.com/v2`). |
+| `PI_API_KEY` | **Worker Secret** | **Required for `testnet_live` & `mainnet`** | Pi Developer Portal Server API Key (`Authorization: Key ...`). **Never expose to browser or `wrangler.toml [vars]`.** |
+| `PI_APP_ID` | `WORKER_VAR` | **Required for `testnet_live` & `mainnet`** | Registered Pi Developer Portal App ID/Slug safely exposed to frontend via `GET /api/v1/config/public`. |
+| `ENABLE_CUSTODIAL_A2U_PAYOUTS` | `WORKER_VAR` | Optional (keep `false`) | Compliance gate blocking automated custodial App-to-User payouts until Pi Business KYB approval. |
+| `ENABLE_HIGH_VALUE_PAYMENTS` | `WORKER_VAR` | Optional (keep `false`) | Financial risk gate blocking payments above `HIGH_VALUE_THRESHOLD_STROOPS` until liquidity & compliance sign-off. |
+| `HIGH_VALUE_THRESHOLD_STROOPS` | `WORKER_VAR` | Optional | Default `10000000000` (1,000 Pi). |
+| `SINGLE_TX_MAX_STROOPS` | `WORKER_VAR` | Optional | Hard per-transaction limit (`50000000000` = 5,000 Pi). |
+| `REQUIRE_MANUAL_REVIEW_ABOVE_STROOPS` | `WORKER_VAR` | Optional | Manual risk review threshold (`5000000000` = 500 Pi). |
+| `ALLOWED_ORIGINS` | `WORKER_VAR` | **Required (no `*`)** | Comma-separated browser CORS origins. |
+| `VITE_API_BASE_URL` | Build / `WORKER_VAR` | Optional | Empty (`""`) for same-origin Cloudflare Workers + Assets full-stack deployments. |
+
+---
+
+## 2. Sandbox vs. Real Testnet vs. Mainnet Separation
+
+| Mode (`PI_NETWORK_MODE`) | Backend `PI_API_KEY` | Frontend `Pi.init({ sandbox })` | Deterministic Sandbox Harness | Required Conditions |
+|---|---|---|---|---|
+| `testnet_sandbox` | Not required (empty) | `sandbox: true` | **Active** (when `PI_API_KEY` is unset) | Local dev / automated CI sandbox verification only |
+| `testnet_live` | **Mandatory** (`Authorization: Key ...`) | `sandbox: true` (Official Pi Testnet) | **Disabled & Rejected** (`pi_sandbox_*` IDs and tokens return HTTP `400`) | Real Pi Developer Portal App + `PI_API_KEY` + `PI_APP_ID` + `/validation-key.txt` |
+| `mainnet` | **Mandatory** (`Authorization: Key ...`) | `sandbox: false` | **Disabled & Rejected** | Completed Pi Business KYB, Pi Portal Mainnet listing approval, and owner sign-off |
+
+---
+
+## 3. Generating Independent Production Secrets
+
+```bash
+node -e "for (const k of ['SESSION_SECRET','COOKIE_SECRET','WEBHOOK_SIGNING_SECRET','CREDENTIAL_ENCRYPTION_KEY']) console.log(k + '=' + require('crypto').randomBytes(32).toString('hex'))"
+```
+
+Push each generated value directly to Cloudflare Workers Secrets:
+```bash
+npx wrangler secret put SESSION_SECRET
+npx wrangler secret put COOKIE_SECRET
+npx wrangler secret put WEBHOOK_SIGNING_SECRET
+npx wrangler secret put CREDENTIAL_ENCRYPTION_KEY
+```
+
+For local `wrangler dev` testing only, place test values in git-ignored `.dev.vars` (never commit `.dev.vars` or `.env`).

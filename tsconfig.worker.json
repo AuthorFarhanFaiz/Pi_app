@@ -1,0 +1,25 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022"],
+    "types": ["@cloudflare/workers-types", "node"],
+    "strict": true,
+    "skipLibCheck": true,
+    "allowImportingTsExtensions": true,
+    "isolatedModules": true,
+    "noEmit": true
+  },
+  "include": [
+    "apps/worker/src/**/*.ts",
+    "packages/payment-core/src/commission-engine.ts",
+    "packages/payment-core/src/decimal-money.ts",
+    "packages/payment-core/src/state-machine.ts",
+    "packages/matching-engine/src/matcher.ts",
+    "packages/security/src/risk-engine.ts",
+    "packages/shared/src/**/*.ts",
+    "tests/integration/worker-d1.test.ts"
+  ],
+  "exclude": ["dist", "node_modules", "SOURCE-CODE", "DOCUMENTATION"]
+}

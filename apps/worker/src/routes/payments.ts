@@ -1,0 +1,1387 @@
+import { Hono } from 'hono';
+import { z } from 'zod';
+import { calculateCommission } from '../../../../packages/payment-core/src/commission-engine.ts';
+import { stroopsToPi } from '../../../../packages/payment-core/src/decimal-money.ts';
+import { assertValidPaymentTransition } from '../../../../packages/payment-core/src/state-machine.ts';
+import { evaluateTransactionRisk } from '../../../../packages/security/src/risk-engine.ts';
+import {
+  MerchantVerificationStatus,
+  PaymentStatus,
+  PlanTier,
+} from '../../../../packages/shared/src/types.ts';
+import type { WorkerRuntimeConfig } from '../config.ts';
+import { generateId } from '../crypto.ts';
+import type { WorkerPiNetworkClient } from '../pi-client.ts';
+import {
+  buildAuditInsertStatement,
+  checkHighValueWebAuthnRequirement,
+  getClientIp,
+  requireAuth,
+} from '../security.ts';
+import type { AuthenticatedContext, WorkerEnv, WorkerVariables } from '../types.ts';
+import { dispatchMerchantWebhook } from '../webhook-dispatcher.ts';
+
+function runInBackground(
+  c: { executionCtx?: { waitUntil: (promise: Promise<unknown>) => void } },
+  promise: Promise<unknown>
+) {
+  try {
+    c.executionCtx?.waitUntil(promise.catch(() => {}));
+  } catch {
+    void promise.catch(() => {});
+  }
+}
+
+export function createPaymentsRoutes(
+  getPiClient: (c: { env: WorkerEnv; get: (k: 'runtimeConfig') => WorkerRuntimeConfig }) => WorkerPiNetworkClient
+) {
+  const app = new Hono<{ Bindings: WorkerEnv; Variables: WorkerVariables }>();
+
+  async function getComplianceSettings(db: D1Database, cfg: WorkerRuntimeConfig, piClient: WorkerPiNetworkClient) {
+    const res = await db.prepare('SELECT key, value FROM system_settings').all<{ key: string; value: string }>();
+    const map = new Map((res.results || []).map((r) => [r.key, r.value]));
+    return {
+      highValueEnabled: (map.get('high_value_payments_enabled') || String(cfg.enableHighValuePayments)) === 'true',
+      highValueThresholdStroops: Number(map.get('high_value_threshold_stroops') || cfg.highValueThresholdStroops),
+      singleTxMaxStroops: cfg.singleTxMaxStroops,
+      manualReviewThresholdStroops: cfg.requireManualReviewAboveStroops,
+      custodialA2uEnabled:
+        (map.get('custodial_a2u_payouts_enabled') || String(cfg.enableCustodialA2uPayouts)) === 'true',
+      networkMode:
+        piClient.getMode() !== 'testnet_sandbox'
+          ? piClient.getMode()
+          : (map.get('pi_network_mode') || cfg.piNetworkMode),
+    };
+  }
+
+  function hasApiKeyMerchantMismatch(auth: AuthenticatedContext | undefined, targetMerchantId: string): boolean {
+    return Boolean(auth && auth.authType === 'API_KEY' && auth.merchantId && auth.merchantId !== targetMerchantId);
+  }
+
+  function hasBuyerSessionOrderMismatch(auth: AuthenticatedContext | undefined, order: Record<string, unknown>): boolean {
+    if (!auth || auth.authType !== 'SESSION' || auth.role !== 'BUYER') return false;
+    if (order.buyer_user_id && String(order.buyer_user_id) !== auth.userId) return true;
+    if (
+      !order.buyer_user_id &&
+      order.buyer_email &&
+      String(order.buyer_email).toLowerCase() !== auth.email.toLowerCase()
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function validateLivePiPaymentDto(
+    piClient: WorkerPiNetworkClient,
+    piDto: {
+      identifier?: string;
+      amount?: number;
+      network?: string;
+      transaction?: { txid?: string; verified?: boolean } | null;
+    },
+    expectedPaymentId: string,
+    expectedAmountStroops: number,
+    expectedTxid?: string
+  ) {
+    if (piClient.isSandboxHarnessActive()) return;
+    if (piDto.identifier && piDto.identifier !== expectedPaymentId) {
+      throw new Error(`Pi payment identifier mismatch: expected ${expectedPaymentId}, got ${piDto.identifier}`);
+    }
+    if (typeof piDto.amount === 'number' && piDto.amount > 0) {
+      const expectedPi = Number(stroopsToPi(expectedAmountStroops));
+      if (Math.abs(piDto.amount - expectedPi) > 0.0000001) {
+        throw new Error(`Pi amount mismatch: expected ${expectedPi}, got ${piDto.amount}`);
+      }
+    }
+    if (expectedTxid && piDto.transaction?.txid && piDto.transaction.txid !== expectedTxid) {
+      throw new Error(`Pi blockchain txid mismatch: expected ${expectedTxid}, got ${piDto.transaction.txid}`);
+    }
+    const mode = piClient.getMode();
+    if (piDto.network) {
+      if (mode === 'mainnet' && piDto.network !== 'Pi Network') {
+        throw new Error(`Pi network mismatch: Mainnet expected "Pi Network", got "${piDto.network}"`);
+      }
+      if ((mode === 'testnet_sandbox' || mode === 'testnet_live') && piDto.network !== 'Pi Testnet') {
+        throw new Error(`Pi network mismatch: Testnet expected "Pi Testnet", got "${piDto.network}"`);
+      }
+    }
+  }
+
+  app.post('/create', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = z
+      .object({
+        orderId: z.string().min(4),
+        piPaymentId: z.string().min(6).max(160),
+        payerPiUid: z.string().max(120).optional(),
+        idempotencyKey: z.string().min(8).max(128).optional(),
+      })
+      .safeParse(body);
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+
+    const { orderId, piPaymentId, payerPiUid } = parsed.data;
+    const piClient = getPiClient(c);
+    const db = c.env.DB;
+    const auth = c.get('auth');
+    const cfg = c.get('runtimeConfig');
+
+    if (piClient.getMode() !== 'testnet_sandbox') {
+      if (piPaymentId.startsWith('pi_sandbox_') || (payerPiUid && payerPiUid.startsWith('testnet_sandbox_'))) {
+        return c.json(
+          {
+            error: 'SANDBOX_PAYLOAD_REJECTED_IN_LIVE_MODE',
+            message: `Sandbox payment IDs and simulated payer UIDs are disabled when PI_NETWORK_MODE="${piClient.getMode()}".`,
+          },
+          400
+        );
+      }
+      if (!piClient.hasApiKeyConfigured()) {
+        return c.json(
+          {
+            error: 'PI_API_KEY_NOT_CONFIGURED',
+            message: `PI_API_KEY must be configured on the Worker before creating ${piClient.getMode()} payments.`,
+          },
+          503
+        );
+      }
+    }
+
+    const idempotencyKey =
+      parsed.data.idempotencyKey || c.req.header('idempotency-key') || `idem_${orderId}_${piPaymentId}`;
+
+    const existingIdem = await db
+      .prepare('SELECT response_status, response_body_json FROM idempotency_keys WHERE idempotency_key = ?')
+      .bind(idempotencyKey)
+      .first<{ response_status: number; response_body_json: string }>();
+    if (existingIdem) {
+      return c.json(JSON.parse(existingIdem.response_body_json) as Record<string, unknown>, existingIdem.response_status as 201);
+    }
+
+    const order = await db
+      .prepare(
+        `SELECT o.*, m.verification_status, m.created_at as merchant_created_at
+         FROM orders o
+         JOIN merchants m ON m.id = o.merchant_id
+         WHERE o.id = ? OR o.order_reference = ?`
+      )
+      .bind(orderId, orderId)
+      .first<Record<string, unknown>>();
+
+    if (!order) return c.json({ error: 'ORDER_NOT_FOUND' }, 404);
+    if (hasApiKeyMerchantMismatch(auth, String(order.merchant_id))) {
+      return c.json(
+        { error: 'MERCHANT_SCOPE_MISMATCH', message: 'API key is not authorized for another merchant order.' },
+        403
+      );
+    }
+    if (hasBuyerSessionOrderMismatch(auth, order)) {
+      return c.json({ error: 'FORBIDDEN', message: 'Order belongs to another buyer account.' }, 403);
+    }
+    if (order.status === 'PAID' || order.status === 'FULFILLED') {
+      return c.json({ error: 'ORDER_ALREADY_PAID', message: 'Order has already been paid' }, 409);
+    }
+
+    const duplicatePayment = await db.prepare('SELECT id FROM payments WHERE pi_payment_id = ?').bind(piPaymentId).first();
+    if (duplicatePayment) return c.json({ error: 'DUPLICATE_PI_PAYMENT_ID' }, 409);
+
+    const webauthnCheck = await checkHighValueWebAuthnRequirement(db, auth, Number(order.total_stroops));
+    if (webauthnCheck.required && !webauthnCheck.satisfied) {
+      return c.json(
+        {
+          error: 'WEBAUTHN_STEP_UP_REQUIRED',
+          requiresWebAuthnStepUp: true,
+          message: 'High-value transaction (>= 100 Pi) requires biometric WebAuthn verification.',
+        },
+        403
+      );
+    }
+
+    const [settings, recentTxRow, recentFailedRow] = await Promise.all([
+      getComplianceSettings(db, cfg, piClient),
+      db
+        .prepare("SELECT COUNT(*) as cnt FROM payments WHERE merchant_id = ? AND created_at > datetime('now', '-1 hour')")
+        .bind(String(order.merchant_id))
+        .first<{ cnt: number }>(),
+      db
+        .prepare(
+          "SELECT COUNT(*) as cnt FROM payments WHERE merchant_id = ? AND status = 'FAILED' AND created_at > datetime('now', '-1 hour')"
+        )
+        .bind(String(order.merchant_id))
+        .first<{ cnt: number }>(),
+    ]);
+
+    const ageHours = Math.max(0, (Date.now() - new Date(String(order.merchant_created_at)).getTime()) / (1000 * 60 * 60));
+    const risk = evaluateTransactionRisk({
+      amountStroops: Number(order.total_stroops),
+      merchantVerificationStatus: String(order.verification_status) as MerchantVerificationStatus,
+      merchantAccountAgeHours: ageHours,
+      recentTxCountLastHour: recentTxRow?.cnt || 0,
+      recentFailedCountLastHour: recentFailedRow?.cnt || 0,
+      duplicateIdempotencyAttempt: false,
+      highValueEnabled: settings.highValueEnabled,
+      highValueThresholdStroops: settings.highValueThresholdStroops,
+      singleTxMaxStroops: settings.singleTxMaxStroops,
+      manualReviewThresholdStroops: settings.manualReviewThresholdStroops,
+    });
+
+    if (!risk.allowed) {
+      await db
+        .prepare(
+          `INSERT INTO risk_events (id, merchant_id, risk_score, risk_level, reasons_json)
+           VALUES (?, ?, ?, ?, ?)`
+        )
+        .bind(generateId('rsk'), String(order.merchant_id), risk.score, risk.level, JSON.stringify(risk.reasons))
+        .run();
+
+      return c.json(
+        {
+          error: 'RISK_OR_COMPLIANCE_BLOCKED',
+          riskLevel: risk.level,
+          riskScore: risk.score,
+          reasons: risk.reasons,
+        },
+        403
+      );
+    }
+
+    const paymentId = generateId('pay');
+    const networkEnv = settings.networkMode === 'mainnet' ? 'MAINNET' : 'TESTNET';
+
+    const responseBody = {
+      payment: {
+        id: paymentId,
+        orderId: order.id,
+        piPaymentId,
+        amountStroops: Number(order.total_stroops),
+        amountPi: stroopsToPi(Number(order.total_stroops)),
+        status: PaymentStatus.PENDING,
+        networkEnvironment: networkEnv,
+        riskLevel: risk.level,
+      },
+    };
+
+    const statements: D1PreparedStatement[] = [
+      db
+        .prepare(
+          `INSERT INTO payments (id, order_id, merchant_id, pi_payment_id, network_environment, amount_stroops, status, payer_pi_uid, idempotency_key, risk_score, risk_level, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, datetime('now', '+30 minutes'))`
+        )
+        .bind(
+          paymentId,
+          String(order.id),
+          String(order.merchant_id),
+          piPaymentId,
+          networkEnv,
+          Number(order.total_stroops),
+          payerPiUid ?? null,
+          idempotencyKey,
+          risk.score,
+          risk.level
+        ),
+      db
+        .prepare(
+          `INSERT INTO payment_events (id, payment_id, previous_status, new_status, event_source, payload_json)
+           VALUES (?, ?, NULL, 'PENDING', 'SERVER_CREATE', ?)`
+        )
+        .bind(generateId('pev'), paymentId, JSON.stringify({ orderId: order.id, piPaymentId, riskScore: risk.score })),
+      db
+        .prepare(
+          `INSERT INTO idempotency_keys (idempotency_key, scope, response_status, response_body_json)
+           VALUES (?, 'payment.create', 201, ?)`
+        )
+        .bind(idempotencyKey, JSON.stringify(responseBody)),
+    ];
+
+    if (risk.requiresManualReview || risk.score >= 30) {
+      statements.push(
+        db
+          .prepare(
+            `INSERT INTO risk_events (id, merchant_id, payment_id, risk_score, risk_level, reasons_json)
+             VALUES (?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            generateId('rsk'),
+            String(order.merchant_id),
+            paymentId,
+            risk.score,
+            risk.level,
+            JSON.stringify(risk.reasons)
+          )
+      );
+    }
+
+    await db.batch(statements);
+    return c.json(responseBody, 201);
+  });
+
+  app.post('/approve', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = z.object({ piPaymentId: z.string().min(6) }).safeParse(body);
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
+
+    const db = c.env.DB;
+    const auth = c.get('auth');
+    const piClient = getPiClient(c);
+
+    const payment = await db
+      .prepare('SELECT * FROM payments WHERE pi_payment_id = ?')
+      .bind(parsed.data.piPaymentId)
+      .first<Record<string, unknown>>();
+
+    if (!payment) return c.json({ error: 'PAYMENT_NOT_FOUND' }, 404);
+    if (hasApiKeyMerchantMismatch(auth, String(payment.merchant_id))) {
+      return c.json({ error: 'MERCHANT_SCOPE_MISMATCH' }, 403);
+    }
+
+    if (payment.status === PaymentStatus.APPROVED) {
+      return c.json({ status: PaymentStatus.APPROVED, piPaymentId: payment.pi_payment_id, idempotent: true });
+    }
+
+    if (new Date(String(payment.expires_at)).getTime() < Date.now()) {
+      await db
+        .prepare("UPDATE payments SET status = 'EXPIRED', updated_at = datetime('now') WHERE id = ?")
+        .bind(String(payment.id))
+        .run();
+      return c.json({ error: 'PAYMENT_EXPIRED' }, 410);
+    }
+
+    try {
+      assertValidPaymentTransition(payment.status as PaymentStatus, PaymentStatus.APPROVED);
+      const piDto = await piClient.approvePayment(String(payment.pi_payment_id));
+      validateLivePiPaymentDto(piClient, piDto, String(payment.pi_payment_id), Number(payment.amount_stroops));
+
+      await db.batch([
+        db
+          .prepare(
+            "UPDATE payments SET status = 'APPROVED', approved_at = datetime('now'), updated_at = datetime('now') WHERE id = ? AND status = 'PENDING'"
+          )
+          .bind(String(payment.id)),
+        db
+          .prepare(
+            `INSERT INTO payment_events (id, payment_id, previous_status, new_status, event_source, payload_json)
+             VALUES (?, ?, 'PENDING', 'APPROVED', 'PI_SERVER_APPROVE', ?)`
+          )
+          .bind(
+            generateId('pev'),
+            String(payment.id),
+            JSON.stringify({ piNetwork: piDto.network, developerApproved: piDto.status.developer_approved })
+          ),
+      ]);
+
+      return c.json({
+        approved: true,
+        status: PaymentStatus.APPROVED,
+        piPaymentId: payment.pi_payment_id,
+        network: piDto.network,
+      });
+    } catch (err) {
+      await db
+        .prepare(
+          `INSERT INTO payment_events (id, payment_id, previous_status, new_status, event_source, payload_json)
+           VALUES (?, ?, ?, 'FAILED', 'PI_APPROVE_ERROR', ?)`
+        )
+        .bind(
+          generateId('pev'),
+          String(payment.id),
+          String(payment.status),
+          JSON.stringify({ error: err instanceof Error ? err.message : 'Approve failed' })
+        )
+        .run();
+
+      return c.json(
+        {
+          error: 'PAYMENT_APPROVAL_FAILED',
+          message: err instanceof Error ? err.message : 'Approval error',
+        },
+        400
+      );
+    }
+  });
+
+  app.post('/complete', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = z
+      .object({
+        piPaymentId: z.string().min(6),
+        txid: z.string().min(12).max(160),
+      })
+      .safeParse(body);
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+
+    const { piPaymentId, txid } = parsed.data;
+    const db = c.env.DB;
+    const auth = c.get('auth');
+    const cfg = c.get('runtimeConfig');
+    const piClient = getPiClient(c);
+
+    const payment = await db
+      .prepare('SELECT * FROM payments WHERE pi_payment_id = ?')
+      .bind(piPaymentId)
+      .first<Record<string, unknown>>();
+
+    if (!payment) return c.json({ error: 'PAYMENT_NOT_FOUND' }, 404);
+    if (hasApiKeyMerchantMismatch(auth, String(payment.merchant_id))) {
+      return c.json({ error: 'MERCHANT_SCOPE_MISMATCH' }, 403);
+    }
+
+    const existingTxid = await db
+      .prepare('SELECT id, pi_payment_id FROM payments WHERE pi_txid = ? AND id != ?')
+      .bind(txid, String(payment.id))
+      .first();
+    if (existingTxid) {
+      return c.json(
+        { error: 'DUPLICATE_TXID_BLOCKED', message: 'Blockchain transaction ID already bound to another payment' },
+        409
+      );
+    }
+
+    if (payment.status === PaymentStatus.COMPLETED && payment.pi_txid === txid) {
+      return c.json({
+        completed: true,
+        status: PaymentStatus.COMPLETED,
+        orderStatus: 'PAID',
+        piPaymentId,
+        txid,
+        idempotent: true,
+      });
+    }
+
+    try {
+      assertValidPaymentTransition(payment.status as PaymentStatus, PaymentStatus.COMPLETED);
+      const piDto = await piClient.completePayment(piPaymentId, txid);
+      validateLivePiPaymentDto(piClient, piDto, piPaymentId, Number(payment.amount_stroops), txid);
+
+      if (!piDto.status.developer_completed || !piDto.status.transaction_verified) {
+        throw new Error('Pi Platform did not verify completion and blockchain transaction');
+      }
+
+      const [order, merchant, monthlyVolRow, settings, itemsRes] = await Promise.all([
+        db.prepare('SELECT * FROM orders WHERE id = ?').bind(String(payment.order_id)).first<Record<string, unknown>>(),
+        db.prepare('SELECT * FROM merchants WHERE id = ?').bind(String(payment.merchant_id)).first<Record<string, unknown>>(),
+        db
+          .prepare(
+            `SELECT COALESCE(SUM(amount_stroops), 0) as vol
+             FROM payments
+             WHERE merchant_id = ? AND status = 'COMPLETED' AND completed_at >= datetime('now', '-30 days')`
+          )
+          .bind(String(payment.merchant_id))
+          .first<{ vol: number }>(),
+        getComplianceSettings(db, cfg, piClient),
+        db
+          .prepare("SELECT item_id, quantity FROM order_items WHERE order_id = ? AND item_type = 'PRODUCT'")
+          .bind(String(payment.order_id))
+          .all<{ item_id: string | null; quantity: number }>(),
+      ]);
+
+      const commission = calculateCommission({
+        grossStroops: Number(payment.amount_stroops),
+        planTier: String(merchant!.plan_tier) as PlanTier,
+        merchantMonthlyVolumeStroops: monthlyVolRow?.vol ?? 0,
+        merchantOverride: merchant!.custom_fee_bps
+          ? { feePercentageBps: Number(merchant!.custom_fee_bps) }
+          : undefined,
+      });
+
+      // Atomic conditional claim so concurrent /complete requests never double-insert ledger rows
+      const claimResult = await db
+        .prepare(
+          `UPDATE payments
+           SET status = 'COMPLETED', pi_txid = ?, verified_by_pi_api = 1, completed_at = datetime('now'), updated_at = datetime('now')
+           WHERE id = ? AND status = 'APPROVED'`
+        )
+        .bind(txid, String(payment.id))
+        .run();
+
+      if ((claimResult.meta.changes || 0) === 0) {
+        throw new Error('Race condition prevented: payment status changed concurrently');
+      }
+
+      const txId = generateId('txn');
+      const commId = generateId('com');
+      const settlementMode = settings.custodialA2uEnabled
+        ? 'FACILITATED_LEDGER_PENDING_KYB'
+        : 'DIRECT_MERCHANT_APP';
+
+      const statements: D1PreparedStatement[] = [
+        db.prepare("UPDATE orders SET status = 'PAID', updated_at = datetime('now') WHERE id = ?").bind(String(order!.id)),
+      ];
+
+      for (const item of itemsRes.results || []) {
+        if (item.item_id) {
+          statements.push(
+            db
+              .prepare(
+                "UPDATE inventory SET quantity_available = MAX(0, quantity_available - ?), updated_at = datetime('now') WHERE product_id = ?"
+              )
+              .bind(item.quantity, item.item_id)
+          );
+        }
+      }
+
+      const auditStmt = await buildAuditInsertStatement(db, {
+        actorUserId: auth?.userId,
+        actorRole: auth?.role,
+        action: 'PAYMENT_COMPLETED',
+        entityType: 'payment',
+        entityId: String(payment.id),
+        natureOfChange: `Completed Pi payment (${stroopsToPi(Number(payment.amount_stroops))} Pi) for order ${String(order!.order_reference)}`,
+        metadata: { orderId: order!.id, txid, amountStroops: payment.amount_stroops },
+        ipAddress: getClientIp(c.req.raw.headers),
+      });
+
+      statements.push(
+        db
+          .prepare("UPDATE merchants SET completed_order_count = completed_order_count + 1, updated_at = datetime('now') WHERE id = ?")
+          .bind(String(merchant!.id)),
+        db
+          .prepare(
+            `INSERT INTO transactions (id, payment_id, order_id, merchant_id, tx_type, gross_stroops, fee_stroops, net_stroops, blockchain_txid, settlement_mode)
+             VALUES (?, ?, ?, ?, 'PAYMENT_CAPTURE', ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            txId,
+            String(payment.id),
+            String(order!.id),
+            String(merchant!.id),
+            commission.grossStroops,
+            commission.feeStroops,
+            commission.netSellerStroops,
+            txid,
+            settlementMode
+          ),
+        db
+          .prepare(
+            `INSERT INTO commissions (id, transaction_id, merchant_id, plan_tier, rule_applied, gross_stroops, fee_stroops, net_seller_stroops, effective_rate_bps)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            commId,
+            txId,
+            String(merchant!.id),
+            String(merchant!.plan_tier),
+            commission.ruleApplied,
+            commission.grossStroops,
+            commission.feeStroops,
+            commission.netSellerStroops,
+            commission.effectiveRateBps
+          ),
+        db
+          .prepare(
+            `INSERT INTO payment_events (id, payment_id, previous_status, new_status, event_source, payload_json)
+             VALUES (?, ?, 'APPROVED', 'COMPLETED', 'PI_SERVER_COMPLETE', ?)`
+          )
+          .bind(generateId('pev'), String(payment.id), JSON.stringify({ txid, settlementMode, feeStroops: commission.feeStroops })),
+        auditStmt.statement
+      );
+
+      await db.batch(statements);
+
+      runInBackground(
+        c,
+        dispatchMerchantWebhook(
+          c.env,
+          cfg,
+          String(merchant!.id),
+          'payment.completed',
+          {
+            paymentId: payment.id,
+            piPaymentId,
+            txid,
+            orderId: order!.id,
+            orderReference: order!.order_reference,
+            externalOrderId: order!.external_order_id,
+            amountPi: stroopsToPi(Number(payment.amount_stroops)),
+            status: PaymentStatus.COMPLETED,
+          },
+          { preferQueue: Boolean(c.env.WEBHOOK_QUEUE) }
+        )
+      );
+
+      return c.json({
+        completed: true,
+        status: PaymentStatus.COMPLETED,
+        orderStatus: 'PAID',
+        paymentId: payment.id,
+        piPaymentId,
+        txid,
+        orderId: order!.id,
+        orderReference: order!.order_reference,
+        receipt: {
+          grossPi: commission.grossPi,
+          feePi: commission.feePi,
+          netSellerPi: commission.netSellerPi,
+          network: piDto.network,
+          verifiedByPiApi: true,
+        },
+      });
+    } catch (err) {
+      return c.json(
+        {
+          error: 'PAYMENT_COMPLETION_FAILED',
+          message: err instanceof Error ? err.message : 'Completion error',
+        },
+        400
+      );
+    }
+  });
+
+  app.post('/cancel', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = z.object({ piPaymentId: z.string().min(6), reason: z.string().max(200).optional() }).safeParse(body);
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
+
+    const db = c.env.DB;
+    const auth = c.get('auth');
+    const piClient = getPiClient(c);
+
+    const payment = await db
+      .prepare('SELECT * FROM payments WHERE pi_payment_id = ?')
+      .bind(parsed.data.piPaymentId)
+      .first<Record<string, unknown>>();
+    if (!payment) return c.json({ error: 'PAYMENT_NOT_FOUND' }, 404);
+    if (hasApiKeyMerchantMismatch(auth, String(payment.merchant_id))) {
+      return c.json({ error: 'MERCHANT_SCOPE_MISMATCH' }, 403);
+    }
+
+    try {
+      assertValidPaymentTransition(payment.status as PaymentStatus, PaymentStatus.CANCELLED);
+      await piClient.cancelPayment(parsed.data.piPaymentId);
+
+      const auditStmt = await buildAuditInsertStatement(db, {
+        actorUserId: auth?.userId,
+        actorRole: auth?.role,
+        action: 'PAYMENT_CANCELLED',
+        entityType: 'payment',
+        entityId: String(payment.id),
+        natureOfChange: `Cancelled Pi payment ${parsed.data.piPaymentId}`,
+        metadata: { reason: parsed.data.reason || 'Cancelled' },
+        ipAddress: getClientIp(c.req.raw.headers),
+      });
+
+      await db.batch([
+        db.prepare("UPDATE payments SET status = 'CANCELLED', updated_at = datetime('now') WHERE id = ?").bind(String(payment.id)),
+        db.prepare("UPDATE orders SET status = 'CANCELLED', updated_at = datetime('now') WHERE id = ?").bind(String(payment.order_id)),
+        db
+          .prepare(
+            `INSERT INTO payment_events (id, payment_id, previous_status, new_status, event_source, payload_json)
+             VALUES (?, ?, ?, 'CANCELLED', 'CLIENT_OR_MERCHANT_CANCEL', ?)`
+          )
+          .bind(generateId('pev'), String(payment.id), String(payment.status), JSON.stringify({ reason: parsed.data.reason || 'Cancelled' })),
+        auditStmt.statement,
+      ]);
+
+      return c.json({ cancelled: true, status: PaymentStatus.CANCELLED });
+    } catch (err) {
+      return c.json({ error: 'CANCEL_FAILED', message: err instanceof Error ? err.message : 'Cannot cancel' }, 400);
+    }
+  });
+
+  app.post('/:piPaymentId/reconcile', requireAuth, async (c) => {
+    const db = c.env.DB;
+    const auth = c.get('auth')!;
+    const piClient = getPiClient(c);
+    const paymentKey = c.req.param('piPaymentId');
+
+    const payment = await db
+      .prepare('SELECT * FROM payments WHERE pi_payment_id = ? OR id = ?')
+      .bind(paymentKey, paymentKey)
+      .first<Record<string, unknown>>();
+    if (!payment) return c.json({ error: 'PAYMENT_NOT_FOUND' }, 404);
+
+    if (hasApiKeyMerchantMismatch(auth, String(payment.merchant_id))) {
+      return c.json({ error: 'MERCHANT_SCOPE_MISMATCH' }, 403);
+    }
+
+    const order = await db.prepare('SELECT * FROM orders WHERE id = ?').bind(String(payment.order_id)).first<Record<string, unknown>>();
+    const canReconcile =
+      auth.role === 'ADMIN' ||
+      auth.role === 'SUPER_ADMIN' ||
+      (auth.merchantId && auth.merchantId === String(payment.merchant_id)) ||
+      (order?.buyer_user_id && String(order.buyer_user_id) === auth.userId) ||
+      String(order?.buyer_email || '').toLowerCase() === auth.email.toLowerCase();
+
+    if (!canReconcile) return c.json({ error: 'FORBIDDEN' }, 403);
+
+    try {
+      const piDto = await piClient.getPayment(String(payment.pi_payment_id));
+      validateLivePiPaymentDto(piClient, piDto, String(payment.pi_payment_id), Number(payment.amount_stroops));
+
+      let reconciledStatus = String(payment.status);
+      let actionTaken = 'NO_CHANGE';
+
+      if (
+        (piDto.status.cancelled || piDto.status.user_cancelled) &&
+        (payment.status === PaymentStatus.PENDING || payment.status === PaymentStatus.APPROVED)
+      ) {
+        const auditStmt = await buildAuditInsertStatement(db, {
+          actorUserId: auth.userId,
+          actorRole: auth.role,
+          action: 'PAYMENT_RECONCILED_CANCELLED',
+          entityType: 'payment',
+          entityId: String(payment.id),
+          natureOfChange: `Reconciled payment ${String(payment.pi_payment_id)} as CANCELLED from Pi API`,
+          ipAddress: getClientIp(c.req.raw.headers),
+        });
+        await db.batch([
+          db.prepare("UPDATE payments SET status = 'CANCELLED', updated_at = datetime('now') WHERE id = ?").bind(String(payment.id)),
+          db.prepare("UPDATE orders SET status = 'CANCELLED', updated_at = datetime('now') WHERE id = ?").bind(String(payment.order_id)),
+          db
+            .prepare(
+              `INSERT INTO payment_events (id, payment_id, previous_status, new_status, event_source, payload_json)
+               VALUES (?, ?, ?, 'CANCELLED', 'PI_RECONCILE', ?)`
+            )
+            .bind(
+              generateId('pev'),
+              String(payment.id),
+              String(payment.status),
+              JSON.stringify({ userCancelled: piDto.status.user_cancelled, cancelled: piDto.status.cancelled })
+            ),
+          auditStmt.statement,
+        ]);
+        reconciledStatus = PaymentStatus.CANCELLED;
+        actionTaken = 'MARKED_CANCELLED';
+      } else if (piDto.status.developer_approved && payment.status === PaymentStatus.PENDING) {
+        const auditStmt = await buildAuditInsertStatement(db, {
+          actorUserId: auth.userId,
+          actorRole: auth.role,
+          action: 'PAYMENT_RECONCILED_APPROVED',
+          entityType: 'payment',
+          entityId: String(payment.id),
+          natureOfChange: `Reconciled payment ${String(payment.pi_payment_id)} as APPROVED from Pi API`,
+          ipAddress: getClientIp(c.req.raw.headers),
+        });
+        await db.batch([
+          db
+            .prepare("UPDATE payments SET status = 'APPROVED', approved_at = COALESCE(approved_at, datetime('now')), updated_at = datetime('now') WHERE id = ?")
+            .bind(String(payment.id)),
+          db
+            .prepare(
+              `INSERT INTO payment_events (id, payment_id, previous_status, new_status, event_source, payload_json)
+               VALUES (?, ?, 'PENDING', 'APPROVED', 'PI_RECONCILE', ?)`
+            )
+            .bind(generateId('pev'), String(payment.id), JSON.stringify({ developerApproved: true })),
+          auditStmt.statement,
+        ]);
+        reconciledStatus = PaymentStatus.APPROVED;
+        actionTaken = 'MARKED_APPROVED';
+      }
+
+      return c.json({
+        reconciled: true,
+        actionTaken,
+        localStatus: reconciledStatus,
+        piStatus: piDto.status,
+        txid: piDto.transaction?.txid ?? payment.pi_txid ?? null,
+        transactionVerified: Boolean(piDto.status.transaction_verified),
+      });
+    } catch (err) {
+      return c.json(
+        { error: 'RECONCILE_FAILED', message: err instanceof Error ? err.message : 'Unable to reconcile with Pi API' },
+        400
+      );
+    }
+  });
+
+  app.get('/history/me', requireAuth, async (c) => {
+    const db = c.env.DB;
+    const auth = c.get('auth')!;
+    const [paymentsRes, favoritesRes] = await Promise.all([
+      db
+        .prepare(
+          `SELECT p.*, o.order_reference, o.status as order_status, m.business_name,
+                  m.pi_app_wallet_public as recipient_address,
+                  m.support_email as merchant_support_email,
+                  (SELECT t.id FROM transactions t WHERE t.payment_id = p.id AND t.tx_type = 'PAYMENT_CAPTURE' LIMIT 1) as transaction_id,
+                  COALESCE(tn.label, '') as private_label,
+                  COALESCE(tn.note, '') as private_note,
+                  d.id as dispute_id,
+                  d.status as dispute_status,
+                  d.reason_category as dispute_reason_category,
+                  d.description as dispute_description,
+                  d.evidence_json as dispute_evidence_json,
+                  d.merchant_response as dispute_merchant_response,
+                  d.updated_at as dispute_updated_at
+           FROM payments p
+           JOIN orders o ON o.id = p.order_id
+           JOIN merchants m ON m.id = p.merchant_id
+           LEFT JOIN transaction_notes tn ON tn.payment_id = p.id AND tn.user_id = ?
+           LEFT JOIN disputes d ON d.payment_id = p.id
+           WHERE o.buyer_user_id = ? OR LOWER(o.buyer_email) = LOWER(?)
+           ORDER BY p.created_at DESC
+           LIMIT 50`
+        )
+        .bind(auth.userId, auth.userId, auth.email)
+        .all<Record<string, unknown>>(),
+      db
+        .prepare(
+          `SELECT id, wallet_address, label, merchant_id, business_name, created_at
+           FROM favorite_wallets
+           WHERE user_id = ?
+           ORDER BY created_at DESC`
+        )
+        .bind(auth.userId)
+        .all<Record<string, unknown>>(),
+    ]);
+
+    const favorites = favoritesRes.results || [];
+    const favoriteSet = new Set(favorites.map((f) => String(f.wallet_address).toLowerCase()));
+
+    return c.json({
+      payments: (paymentsRes.results || []).map((r) => {
+        const addr = String(r.recipient_address || r.merchant_support_email || '');
+        return {
+          ...r,
+          amountPi: stroopsToPi(Number(r.amount_stroops)),
+          is_favorite_wallet: addr ? favoriteSet.has(addr.toLowerCase()) : false,
+        };
+      }),
+      favorites,
+    });
+  });
+
+  app.get('/favorites', requireAuth, async (c) => {
+    const auth = c.get('auth')!;
+    const res = await c.env.DB
+      .prepare(
+        `SELECT id, wallet_address, label, merchant_id, business_name, created_at
+         FROM favorite_wallets
+         WHERE user_id = ?
+         ORDER BY created_at DESC`
+      )
+      .bind(auth.userId)
+      .all();
+    return c.json({ favorites: res.results || [] });
+  });
+
+  app.post('/favorites', requireAuth, async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = z
+      .object({
+        walletAddress: z.string().trim().min(3).max(160),
+        label: z.string().trim().max(80).default(''),
+        merchantId: z.string().trim().max(80).optional(),
+        businessName: z.string().trim().max(150).default(''),
+      })
+      .safeParse(body);
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR', issues: parsed.error.issues }, 400);
+
+    const db = c.env.DB;
+    const auth = c.get('auth')!;
+    const { walletAddress, label, merchantId, businessName } = parsed.data;
+    const existing = await db
+      .prepare('SELECT id FROM favorite_wallets WHERE user_id = ? AND LOWER(wallet_address) = LOWER(?)')
+      .bind(auth.userId, walletAddress)
+      .first<{ id: string }>();
+
+    if (existing) {
+      await db
+        .prepare(
+          `UPDATE favorite_wallets
+           SET label = COALESCE(NULLIF(?, ''), label),
+               business_name = COALESCE(NULLIF(?, ''), business_name)
+           WHERE id = ?`
+        )
+        .bind(label, businessName, existing.id)
+        .run();
+      const updated = await db.prepare('SELECT * FROM favorite_wallets WHERE id = ?').bind(existing.id).first();
+      return c.json({ favorite: updated, favorited: true });
+    }
+
+    const id = generateId('fav');
+    await db
+      .prepare(
+        `INSERT INTO favorite_wallets (id, user_id, wallet_address, label, merchant_id, business_name)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .bind(id, auth.userId, walletAddress, label || businessName || 'Saved Wallet', merchantId || null, businessName)
+      .run();
+
+    const created = await db.prepare('SELECT * FROM favorite_wallets WHERE id = ?').bind(id).first();
+    return c.json({ favorite: created, favorited: true }, 201);
+  });
+
+  app.post('/favorites/toggle', requireAuth, async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = z
+      .object({
+        walletAddress: z.string().trim().min(3).max(160),
+        label: z.string().trim().max(80).default(''),
+        merchantId: z.string().trim().max(80).optional(),
+        businessName: z.string().trim().max(150).default(''),
+      })
+      .safeParse(body);
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR', issues: parsed.error.issues }, 400);
+
+    const db = c.env.DB;
+    const auth = c.get('auth')!;
+    const { walletAddress, label, merchantId, businessName } = parsed.data;
+    const existing = await db
+      .prepare('SELECT id FROM favorite_wallets WHERE user_id = ? AND LOWER(wallet_address) = LOWER(?)')
+      .bind(auth.userId, walletAddress)
+      .first<{ id: string }>();
+
+    if (existing) {
+      await db.prepare('DELETE FROM favorite_wallets WHERE id = ?').bind(existing.id).run();
+      return c.json({ favorited: false, walletAddress });
+    }
+
+    const id = generateId('fav');
+    await db
+      .prepare(
+        `INSERT INTO favorite_wallets (id, user_id, wallet_address, label, merchant_id, business_name)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .bind(id, auth.userId, walletAddress, label || businessName || 'Saved Wallet', merchantId || null, businessName)
+      .run();
+    const created = await db.prepare('SELECT * FROM favorite_wallets WHERE id = ?').bind(id).first();
+    return c.json({ favorited: true, favorite: created, walletAddress }, 201);
+  });
+
+  app.delete('/favorites/:walletAddress', requireAuth, async (c) => {
+    const auth = c.get('auth')!;
+    const walletAddress = decodeURIComponent(c.req.param('walletAddress') || '').trim();
+    if (!walletAddress) return c.json({ error: 'VALIDATION_ERROR' }, 400);
+    const info = await c.env.DB
+      .prepare('DELETE FROM favorite_wallets WHERE user_id = ? AND LOWER(wallet_address) = LOWER(?)')
+      .bind(auth.userId, walletAddress)
+      .run();
+    return c.json({ removed: (info.meta.changes || 0) > 0, walletAddress });
+  });
+
+  app.put('/:paymentId/note', requireAuth, async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = z
+      .object({
+        label: z.string().trim().max(60).default(''),
+        note: z.string().trim().max(500).default(''),
+      })
+      .safeParse(body);
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR', issues: parsed.error.issues }, 400);
+
+    const db = c.env.DB;
+    const auth = c.get('auth')!;
+    const owned = await db
+      .prepare(
+        `SELECT p.id
+         FROM payments p
+         JOIN orders o ON o.id = p.order_id
+         WHERE p.id = ? AND (o.buyer_user_id = ? OR o.buyer_email = ?)`
+      )
+      .bind(c.req.param('paymentId'), auth.userId, auth.email)
+      .first<{ id: string }>();
+
+    if (!owned) {
+      return c.json({ error: 'PAYMENT_NOT_FOUND', message: 'Transaction not found for this account.' }, 404);
+    }
+
+    const { label, note } = parsed.data;
+    if (!label && !note) {
+      await db.prepare('DELETE FROM transaction_notes WHERE user_id = ? AND payment_id = ?').bind(auth.userId, owned.id).run();
+      return c.json({ paymentId: owned.id, privateLabel: '', privateNote: '' });
+    }
+
+    const existing = await db
+      .prepare('SELECT id FROM transaction_notes WHERE user_id = ? AND payment_id = ?')
+      .bind(auth.userId, owned.id)
+      .first<{ id: string }>();
+
+    if (existing) {
+      await db
+        .prepare("UPDATE transaction_notes SET label = ?, note = ?, updated_at = datetime('now') WHERE id = ?")
+        .bind(label, note, existing.id)
+        .run();
+    } else {
+      await db
+        .prepare(
+          `INSERT INTO transaction_notes (id, user_id, payment_id, label, note)
+           VALUES (?, ?, ?, ?, ?)`
+        )
+        .bind(generateId('tnote'), auth.userId, owned.id, label, note)
+        .run();
+    }
+
+    return c.json({ paymentId: owned.id, privateLabel: label, privateNote: note });
+  });
+
+  app.get('/:piPaymentId', async (c) => {
+    const db = c.env.DB;
+    const auth = c.get('auth');
+    const idOrPiId = c.req.param('piPaymentId');
+
+    const payment = await db
+      .prepare(
+        `SELECT p.*, o.order_reference, o.external_order_id, o.status as order_status, o.buyer_user_id, o.buyer_email, m.business_name
+         FROM payments p
+         JOIN orders o ON o.id = p.order_id
+         JOIN merchants m ON m.id = p.merchant_id
+         WHERE p.pi_payment_id = ? OR p.id = ?`
+      )
+      .bind(idOrPiId, idOrPiId)
+      .first<Record<string, unknown>>();
+
+    if (!payment) return c.json({ error: 'PAYMENT_NOT_FOUND' }, 404);
+    if (hasApiKeyMerchantMismatch(auth, String(payment.merchant_id))) {
+      return c.json({ error: 'MERCHANT_SCOPE_MISMATCH' }, 403);
+    }
+
+    const eventsRes = await db
+      .prepare('SELECT * FROM payment_events WHERE payment_id = ? ORDER BY created_at ASC')
+      .bind(String(payment.id))
+      .all();
+
+    const isPrivilegedViewer =
+      Boolean(auth) &&
+      (auth!.role === 'ADMIN' ||
+        auth!.role === 'SUPER_ADMIN' ||
+        (auth!.merchantId && auth!.merchantId === String(payment.merchant_id)) ||
+        (payment.buyer_user_id && auth!.userId === String(payment.buyer_user_id)) ||
+        String(payment.buyer_email || '').toLowerCase() === auth!.email.toLowerCase());
+
+    const safePayment = { ...payment };
+    delete safePayment.buyer_user_id;
+    delete safePayment.buyer_email;
+    if (!isPrivilegedViewer) {
+      delete safePayment.payer_pi_uid;
+    }
+
+    return c.json({
+      payment: {
+        ...safePayment,
+        amountPi: stroopsToPi(Number(payment.amount_stroops)),
+      },
+      events: eventsRes.results || [],
+    });
+  });
+
+  app.post('/refunds', requireAuth, async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = z.object({ orderId: z.string().min(4), reason: z.string().trim().min(5).max(500) }).safeParse(body);
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
+
+    const db = c.env.DB;
+    const auth = c.get('auth')!;
+    const cfg = c.get('runtimeConfig');
+    const piClient = getPiClient(c);
+
+    const order = await db.prepare('SELECT * FROM orders WHERE id = ?').bind(parsed.data.orderId).first<Record<string, unknown>>();
+    if (!order) return c.json({ error: 'ORDER_NOT_FOUND' }, 404);
+
+    const isOwner =
+      (order.buyer_user_id && String(order.buyer_user_id) === auth.userId) ||
+      String(order.buyer_email || '').toLowerCase() === auth.email.toLowerCase() ||
+      (auth.merchantId && String(order.merchant_id) === auth.merchantId);
+
+    if (!isOwner && auth.role !== 'ADMIN' && auth.role !== 'SUPER_ADMIN') {
+      return c.json({ error: 'FORBIDDEN', message: 'Only the buyer or merchant on this order may request a refund.' }, 403);
+    }
+
+    const payment = await db
+      .prepare("SELECT * FROM payments WHERE order_id = ? AND status = 'COMPLETED'")
+      .bind(String(order.id))
+      .first<Record<string, unknown>>();
+    if (!payment) {
+      return c.json(
+        { error: 'NO_COMPLETED_PAYMENT', message: 'Refunds can only be requested on verified completed payments' },
+        400
+      );
+    }
+
+    const existingRefund = await db.prepare('SELECT id FROM refunds WHERE payment_id = ?').bind(String(payment.id)).first();
+    if (existingRefund) {
+      return c.json({ error: 'REFUND_ALREADY_REQUESTED', message: 'A refund request already exists for this payment.' }, 409);
+    }
+
+    const [merchant, settings] = await Promise.all([
+      db.prepare('SELECT user_id FROM merchants WHERE id = ?').bind(String(order.merchant_id)).first<{ user_id: string }>(),
+      getComplianceSettings(db, cfg, piClient),
+    ]);
+
+    const refundId = generateId('ref');
+    const note = settings.custodialA2uEnabled
+      ? 'Queued for Pi App-to-User (A2U) refund settlement'
+      : 'Merchant direct-refund review required (automated custodial A2U payouts disabled pending KYB/Mainnet approval)';
+
+    const auditStmt = await buildAuditInsertStatement(db, {
+      actorUserId: auth.userId,
+      actorRole: auth.role,
+      action: 'REFUND_REQUESTED',
+      entityType: 'refund',
+      entityId: refundId,
+      natureOfChange: `Requested refund of ${stroopsToPi(Number(payment.amount_stroops))} Pi for order ${String(order.order_reference)}`,
+      metadata: {
+        orderId: String(order.id),
+        orderReference: String(order.order_reference),
+        amountStroops: Number(payment.amount_stroops),
+      },
+      ipAddress: getClientIp(c.req.raw.headers),
+    });
+
+    const statements: D1PreparedStatement[] = [
+      db
+        .prepare(
+          `INSERT INTO refunds (id, payment_id, order_id, merchant_id, requested_by_user_id, amount_stroops, reason, status, notes)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'REFUND_PENDING', ?)`
+        )
+        .bind(refundId, String(payment.id), String(order.id), String(order.merchant_id), auth.userId, Number(payment.amount_stroops), parsed.data.reason, note),
+      db.prepare("UPDATE payments SET status = 'REFUND_PENDING', updated_at = datetime('now') WHERE id = ?").bind(String(payment.id)),
+      db.prepare("UPDATE orders SET status = 'REFUND_PENDING', updated_at = datetime('now') WHERE id = ?").bind(String(order.id)),
+    ];
+
+    if (merchant) {
+      statements.push(
+        db
+          .prepare(
+            `INSERT INTO notifications (id, user_id, category, title, body, is_read)
+             VALUES (?, ?, 'REFUND', ?, ?, 0)`
+          )
+          .bind(
+            generateId('ntf'),
+            merchant.user_id,
+            `Refund Requested: Order ${String(order.order_reference)}`,
+            `${auth.email} requested a refund of ${stroopsToPi(Number(payment.amount_stroops))} Pi. Reason: ${parsed.data.reason.slice(0, 140)}`
+          )
+      );
+    }
+    statements.push(auditStmt.statement);
+
+    await db.batch(statements);
+
+    return c.json(
+      {
+        refundId,
+        status: 'REFUND_PENDING',
+        automatedA2uEnabled: settings.custodialA2uEnabled,
+        note,
+      },
+      201
+    );
+  });
+
+  app.post('/disputes', requireAuth, async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = z
+      .object({
+        orderId: z.string().min(4),
+        reasonCategory: z.enum([
+          'NON_DELIVERY',
+          'SIGNIFICANTLY_NOT_AS_DESCRIBED',
+          'UNAUTHORIZED_CHARGE',
+          'SERVICE_INCOMPLETE',
+        ]),
+        description: z.string().trim().min(10).max(2000),
+        evidence: z.string().trim().max(4000).optional(),
+        evidenceUrls: z.array(z.string().trim().max(500)).max(5).optional(),
+      })
+      .safeParse(body);
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR', issues: parsed.error.issues }, 400);
+
+    const db = c.env.DB;
+    const auth = c.get('auth')!;
+    const cfg = c.get('runtimeConfig');
+
+    const order = await db.prepare('SELECT * FROM orders WHERE id = ?').bind(parsed.data.orderId).first<Record<string, unknown>>();
+    if (!order) return c.json({ error: 'ORDER_NOT_FOUND' }, 404);
+
+    const isBuyerOwner =
+      (order.buyer_user_id && String(order.buyer_user_id) === auth.userId) ||
+      String(order.buyer_email || '').toLowerCase() === auth.email.toLowerCase();
+    if (!isBuyerOwner) {
+      return c.json({ error: 'FORBIDDEN', message: 'Only the buyer on this order can open a dispute.' }, 403);
+    }
+
+    const payment = await db.prepare('SELECT * FROM payments WHERE order_id = ?').bind(String(order.id)).first<Record<string, unknown>>();
+    if (!payment || payment.status !== 'COMPLETED') {
+      return c.json({ error: 'DISPUTE_REQUIRES_COMPLETED_PAYMENT' }, 400);
+    }
+
+    const existingDispute = await db.prepare('SELECT id FROM disputes WHERE payment_id = ?').bind(String(payment.id)).first();
+    if (existingDispute) {
+      return c.json(
+        { error: 'DISPUTE_ALREADY_EXISTS', message: 'A dispute has already been submitted for this transaction.' },
+        409
+      );
+    }
+
+    const evidenceItems: Array<{ type: string; content: string; submittedAt: string }> = [];
+    const nowIso = new Date().toISOString();
+    if (parsed.data.evidence && parsed.data.evidence.length > 0) {
+      evidenceItems.push({ type: 'BUYER_STATEMENT_EVIDENCE', content: parsed.data.evidence, submittedAt: nowIso });
+    }
+    for (const ref of parsed.data.evidenceUrls || []) {
+      if (ref.trim()) {
+        evidenceItems.push({ type: 'SUPPORTING_REFERENCE', content: ref.trim(), submittedAt: nowIso });
+      }
+    }
+
+    const merchant = await db
+      .prepare('SELECT id, user_id, business_name FROM merchants WHERE id = ?')
+      .bind(String(order.merchant_id))
+      .first<{ id: string; user_id: string; business_name: string }>();
+
+    const disputeId = generateId('dsp');
+    const auditStmt = await buildAuditInsertStatement(db, {
+      actorUserId: auth.userId,
+      actorRole: auth.role,
+      action: 'ORDER_DISPUTED',
+      entityType: 'dispute',
+      entityId: disputeId,
+      natureOfChange: `Buyer disputed order ${String(order.order_reference)} (${parsed.data.reasonCategory})`,
+      metadata: {
+        orderId: String(order.id),
+        orderReference: String(order.order_reference),
+        reasonCategory: parsed.data.reasonCategory,
+        evidenceCount: evidenceItems.length,
+      },
+      ipAddress: getClientIp(c.req.raw.headers),
+    });
+
+    const statements: D1PreparedStatement[] = [
+      db
+        .prepare(
+          `INSERT INTO disputes (id, order_id, payment_id, buyer_user_id, merchant_id, reason_category, description, evidence_json, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'OPEN')`
+        )
+        .bind(
+          disputeId,
+          String(order.id),
+          String(payment.id),
+          auth.userId,
+          String(order.merchant_id),
+          parsed.data.reasonCategory,
+          parsed.data.description,
+          JSON.stringify(evidenceItems)
+        ),
+      db.prepare("UPDATE payments SET status = 'DISPUTED', updated_at = datetime('now') WHERE id = ?").bind(String(payment.id)),
+      db.prepare("UPDATE orders SET status = 'DISPUTED', updated_at = datetime('now') WHERE id = ?").bind(String(order.id)),
+    ];
+
+    if (merchant) {
+      statements.push(
+        db
+          .prepare(
+            `INSERT INTO notifications (id, user_id, category, title, body, is_read)
+             VALUES (?, ?, 'DISPUTE', ?, ?, 0)`
+          )
+          .bind(
+            generateId('ntf'),
+            merchant.user_id,
+            `Dispute Opened: Order ${String(order.order_reference)}`,
+            `Buyer ${auth.email} marked payment (${stroopsToPi(Number(payment.amount_stroops))} Pi) as DISPUTED (${parsed.data.reasonCategory}). ${parsed.data.evidence ? `Evidence provided: ${parsed.data.evidence.slice(0, 160)}` : parsed.data.description.slice(0, 160)}`
+          )
+      );
+    }
+    statements.push(auditStmt.statement);
+
+    await db.batch(statements);
+
+    runInBackground(
+      c,
+      dispatchMerchantWebhook(
+        c.env,
+        cfg,
+        String(order.merchant_id),
+        'order.disputed',
+        {
+          disputeId,
+          orderId: String(order.id),
+          orderReference: String(order.order_reference),
+          paymentId: String(payment.id),
+          reasonCategory: parsed.data.reasonCategory,
+          description: parsed.data.description,
+          evidence: evidenceItems,
+        },
+        { preferQueue: Boolean(c.env.WEBHOOK_QUEUE) }
+      )
+    );
+
+    return c.json(
+      {
+        disputeId,
+        status: 'OPEN',
+        paymentStatus: 'DISPUTED',
+        merchantNotified: Boolean(merchant),
+        evidenceCount: evidenceItems.length,
+      },
+      201
+    );
+  });
+
+  app.post('/reviews', requireAuth, async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = z
+      .object({
+        orderId: z.string().min(4),
+        rating: z.number().int().min(1).max(5),
+        comment: z.string().min(5).max(1000),
+      })
+      .safeParse(body);
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
+
+    const db = c.env.DB;
+    const auth = c.get('auth')!;
+    const order = await db
+      .prepare("SELECT * FROM orders WHERE id = ? AND status IN ('PAID', 'FULFILLED')")
+      .bind(parsed.data.orderId)
+      .first<Record<string, unknown>>();
+
+    if (!order) {
+      return c.json(
+        { error: 'VERIFIED_PURCHASE_REQUIRED', message: 'Reviews can only be submitted for verified paid orders.' },
+        403
+      );
+    }
+
+    const isOrderBuyer =
+      (order.buyer_user_id && String(order.buyer_user_id) === auth.userId) ||
+      String(order.buyer_email || '').toLowerCase() === auth.email.toLowerCase();
+    if (!isOrderBuyer) {
+      return c.json(
+        { error: 'FORBIDDEN', message: 'Only the verified buyer on this order may submit a review.' },
+        403
+      );
+    }
+
+    const existingReview = await db.prepare('SELECT id FROM reviews WHERE order_id = ?').bind(String(order.id)).first();
+    if (existingReview) {
+      return c.json(
+        { error: 'REVIEW_ALREADY_SUBMITTED', message: 'A verified review has already been recorded for this order.' },
+        409
+      );
+    }
+
+    const reviewId = generateId('rev');
+    await db
+      .prepare(
+        `INSERT INTO reviews (id, order_id, merchant_id, buyer_user_id, rating, comment, verified_purchase)
+         VALUES (?, ?, ?, ?, ?, ?, 1)`
+      )
+      .bind(reviewId, String(order.id), String(order.merchant_id), auth.userId, parsed.data.rating, parsed.data.comment)
+      .run();
+
+    const avg = await db
+      .prepare('SELECT AVG(rating) as avg_rating FROM reviews WHERE merchant_id = ?')
+      .bind(String(order.merchant_id))
+      .first<{ avg_rating: number }>();
+
+    const auditStmt = await buildAuditInsertStatement(db, {
+      actorUserId: auth.userId,
+      actorRole: auth.role,
+      action: 'VERIFIED_REVIEW_CREATED',
+      entityType: 'review',
+      entityId: reviewId,
+      natureOfChange: `Verified buyer submitted ${parsed.data.rating}/5 review for merchant ${String(order.merchant_id)}`,
+      ipAddress: getClientIp(c.req.raw.headers),
+    });
+
+    await db.batch([
+      db
+        .prepare('UPDATE merchants SET reputation_avg_x100 = ? WHERE id = ?')
+        .bind(Math.round((avg?.avg_rating || 0) * 100), String(order.merchant_id)),
+      auditStmt.statement,
+    ]);
+
+    return c.json({ reviewId, verifiedPurchase: true }, 201);
+  });
+
+  return app;
+}

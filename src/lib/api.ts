@@ -79,7 +79,7 @@ export async function apiRequest<T = unknown>(
 
   if (looksLikeHtml) {
     throw new ApiError(
-      'Backend API service is unavailable at this origin (received HTML page instead of JSON). Run the Express server or configure VITE_API_BASE_URL.',
+      'Backend API service is unavailable at this origin (received HTML page instead of JSON). Verify your Cloudflare Worker + D1 deployment or local server.',
       {
         code: 'API_BACKEND_UNREACHABLE',
         status: res.ok ? 503 : res.status,
@@ -129,7 +129,7 @@ export async function triggerVerifiedDownload(
     const res = await fetch(resolveApiUrl(downloadPath), { credentials: 'include' });
     const contentType = (res.headers.get('content-type') || '').toLowerCase();
     if (!res.ok || contentType.includes('text/html') || contentType.includes('application/json')) {
-      let reason = `Archive ${filename} is not served on this static origin. Build or run via Express backend (npm run package:zips && npm start) or download directly from the repository release.`;
+      let reason = `Archive ${filename} is not served on this origin yet (upload deliverables to Cloudflare R2 STORAGE_BUCKET or run npm run package:zips locally).`;
       if (contentType.includes('application/json')) {
         const json = (await res.json().catch(() => null)) as { message?: string } | null;
         if (json?.message) reason = json.message;

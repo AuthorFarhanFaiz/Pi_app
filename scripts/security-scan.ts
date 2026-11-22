@@ -9,6 +9,7 @@ const IGNORE_DIRS = new Set([
   'data',
   'SOURCE-CODE',
   'DOCUMENTATION',
+  '.wrangler',
 ]);
 const SECRET_PATTERNS: Array<{ name: string; regex: RegExp }> = [
   { name: 'Private Key Header', regex: /-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----/ },
@@ -27,7 +28,7 @@ function walk(dir: string) {
       walk(full);
       continue;
     }
-    if (entry.name === '.env' || entry.name.endsWith('.db') || entry.name.endsWith('.zip')) continue;
+    if (entry.name === '.env' || entry.name === '.dev.vars' || entry.name.endsWith('.db') || entry.name.endsWith('.zip')) continue;
     if (!/\.(ts|tsx|js|jsx|php|json|md|sql|yml|yaml|html|css|txt)$/.test(entry.name)) continue;
     const rel = path.relative(ROOT, full);
     if (rel === 'scripts/security-scan.ts') continue;

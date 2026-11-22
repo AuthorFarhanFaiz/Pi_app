@@ -10,6 +10,7 @@ const EXCLUDE_TOP = new Set([
   'data',
   'SOURCE-CODE',
   'DOCUMENTATION',
+  '.wrangler',
   'PI-TRADE-CONNECT-COMPLETE.zip',
   'PI-TRADE-CONNECT-WOOCOMMERCE-PLUGIN.zip',
 ]);
@@ -20,6 +21,7 @@ function copyFilteredDir(src: string, dest: string) {
     if (EXCLUDE_TOP.has(entry.name)) continue;
     if (
       entry.name === '.env' ||
+      entry.name === '.dev.vars' ||
       entry.name.endsWith('.db') ||
       entry.name.endsWith('.db-wal') ||
       entry.name.endsWith('.db-shm') ||
