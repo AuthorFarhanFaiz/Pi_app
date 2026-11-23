@@ -20,7 +20,7 @@ describe('Real Environment Configuration, Secret Decoupling & Strict Pi Mode Sep
 
     const placeholderEnv: Record<string, string> = {
       NODE_ENV: 'production',
-      APP_URL: 'https://pi-app.farhanfaiz-author.workers.dev',
+      APP_URL: 'https://testnet.pi-trade-connect.site',
       SESSION_SECRET: 'replace-with-unique-64-hex-session-secret',
       COOKIE_SECRET: 'a'.repeat(64),
       WEBHOOK_SIGNING_SECRET: 'a'.repeat(64), // Reused secret with COOKIE_SECRET!
@@ -31,9 +31,9 @@ describe('Real Environment Configuration, Secret Decoupling & Strict Pi Mode Sep
     };
 
     const badCfg = loadRuntimeConfig(placeholderEnv);
-    expect(badCfg.allowedOrigins).toContain('https://pi-app.farhanfaiz-author.workers.dev');
-    expect(badCfg.webauthnOrigin).toBe('https://pi-app.farhanfaiz-author.workers.dev');
-    expect(badCfg.webauthnRpId).toBe('pi-app.farhanfaiz-author.workers.dev');
+    expect(badCfg.allowedOrigins).toContain('https://testnet.pi-trade-connect.site');
+    expect(badCfg.webauthnOrigin).toBe('https://testnet.pi-trade-connect.site');
+    expect(badCfg.webauthnRpId).toBe('testnet.pi-trade-connect.site');
     expect(badCfg.piApiKey).toBe('');
 
     const badDiag = buildConfigDiagnostics(badCfg, undefined, placeholderEnv);
@@ -48,7 +48,7 @@ describe('Real Environment Configuration, Secret Decoupling & Strict Pi Mode Sep
     const validEnv: Record<string, string> = {
       NODE_ENV: 'production',
       APP_URL: 'https://api.pitradeconnect.example',
-      ALLOWED_ORIGINS: 'https://pi-app.farhanfaiz-author.workers.dev,https://api.pitradeconnect.example',
+      ALLOWED_ORIGINS: 'https://testnet.pi-trade-connect.site,https://api.pitradeconnect.example',
       DATABASE_PATH: '/app/data/pi-trade-connect.db',
       SESSION_SECRET: crypto.randomBytes(32).toString('hex'),
       COOKIE_SECRET: crypto.randomBytes(32).toString('hex'),
