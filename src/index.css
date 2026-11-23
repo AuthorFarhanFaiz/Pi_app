@@ -21,21 +21,43 @@
     color: #F1F3F7;
     scroll-behavior: smooth;
     -webkit-tap-highlight-color: transparent;
+    text-size-adjust: 100%;
+    -webkit-text-size-adjust: 100%;
   }
 
   body {
     font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+    font-size: 15px;
+    line-height: 1.65;
     background-color: #0B0D12;
     color: #F1F3F7;
     min-height: 100dvh;
     overflow-x: hidden;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+    font-kerning: normal;
+    font-optical-sizing: auto;
+    word-spacing: 0.015em;
+  }
+
+  p {
+    line-height: 1.75;
+    text-wrap: pretty;
   }
 
   h1, h2, h3, h4, .font-display {
     font-family: "Outfit", system-ui, -apple-system, sans-serif;
-    letter-spacing: -0.02em;
+    letter-spacing: -0.025em;
+    line-height: 1.16;
+    text-wrap: balance;
+  }
+
+  h1 { letter-spacing: -0.035em; }
+  h2 { letter-spacing: -0.03em; }
+
+  button, input, select, textarea {
+    font: inherit;
   }
 
   button:focus-visible,
@@ -44,8 +66,21 @@
   select:focus-visible,
   textarea:focus-visible {
     outline: 2px solid #D4AF37;
-    outline-offset: 2px;
+    outline-offset: 3px;
   }
+
+  ::selection {
+    background: rgb(212 175 55 / 28%);
+    color: #fff;
+  }
+}
+
+/* Shared readability rhythm: keep compact UI labels legible without
+   changing the intentional size hierarchy of headings and data. */
+@layer utilities {
+  .text-xs { line-height: 1.55; }
+  .text-sm { line-height: 1.65; }
+  .leading-relaxed { line-height: 1.75; }
 }
 
 .pb-safe {
