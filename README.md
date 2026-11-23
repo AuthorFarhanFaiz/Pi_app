@@ -3,7 +3,7 @@
 **Global Buyer–Seller Commerce & Pi Payment Integration Network (Cloudflare Workers + D1)**
 
 - Repository: `https://github.com/AuthorFarhanFaiz/Pi_app`
-- Production URL: `https://pi-app.farhanfaiz-author.workers.dev/`
+- Testnet URL: `https://testnet.pi-trade-connect.site/`
 - Pi App Slug: `trade-connect-pi-bcay`
 
 ---
