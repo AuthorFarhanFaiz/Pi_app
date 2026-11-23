@@ -80,10 +80,10 @@ npx wrangler deploy
 ---
 
 ## 3. Post-Deploy Verification Endpoints
-- `GET https://pi-app.farhanfaiz-author.workers.dev/validation-key.txt` — Returns Pi Network domain verification key (`HTTP 200`).
-- `GET https://pi-app.farhanfaiz-author.workers.dev/api/v1/health` — Returns D1 connectivity, active `piNetworkMode`, binding availability, and compliance gates (`HTTP 200`).
-- `GET https://pi-app.farhanfaiz-author.workers.dev/api/v1/config/public` — Returns safe public Pi SDK bootstrap data.
-- `GET https://pi-app.farhanfaiz-author.workers.dev/api/v1/admin/config-status` (Admin RBAC) — Returns secret-free readiness audit across Worker bindings, secrets, and variables.
+- `GET https://testnet.pi-trade-connect.site/validation-key.txt` — Returns Pi Network domain verification key (`HTTP 200`).
+- `GET https://testnet.pi-trade-connect.site/api/v1/health` — Returns D1 connectivity, active `piNetworkMode`, binding availability, and compliance gates (`HTTP 200`).
+- `GET https://testnet.pi-trade-connect.site/api/v1/config/public` — Returns safe public Pi SDK bootstrap data.
+- `GET https://testnet.pi-trade-connect.site/api/v1/admin/config-status` (Admin RBAC) — Returns secret-free readiness audit across Worker bindings, secrets, and variables.
 
 ---
 
