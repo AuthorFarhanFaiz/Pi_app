@@ -973,6 +973,198 @@ export function HelpCenterPage({ onNavigate }: { onNavigate: (p: PageRoute, subT
   );
 }
 
+const privacySections: Array<{ title: string; paragraphs: string[]; bullets?: string[] }> = [
+  { title: '1. Who We Are and Scope', paragraphs: [
+    'TRADE CONNECT PI (the “Platform”, “we”, “us” or “our”) is a global commerce and Pi payment-integration service intended to help buyers discover sellers and merchants, and help merchants connect eligible online stores and commerce workflows. This Policy explains how personal information is handled when you visit the Platform, create or use an account, publish or purchase an offering, contact support, connect a store, or interact with a payment or integration feature.',
+    'This Policy applies to the Platform website, account areas, marketplace features, merchant tools, APIs, and integrations that expressly link to it. A third-party website, marketplace, wallet, browser, or service may have its own privacy notice and acts under its own terms.'
+  ]},
+  { title: '2. Information We Collect', paragraphs: [
+    'The information collected depends on the features you use, the choices you make, and the information supplied by other participants or service providers. We aim to collect information relevant to operating, securing, and supporting the requested service.'
+  ], bullets: [
+    'Account and identity details: name, email address, account role, login identifiers, verification status, and information you submit when registering or updating an account.',
+    'Business and merchant details: business or trading name, country or region, entity type, website, support contact, storefront details, verification submissions, and merchant configuration.',
+    'Commerce information: product or service listings, descriptions, prices, stock or availability details, purchase requests, quotes, orders, invoices, delivery or fulfilment updates, reviews, refund requests, and dispute evidence.',
+    'Pi and payment information: Pi username or UID, public wallet address where supplied or made available through an authorized Pi flow, payment identifier, amount, network, transaction identifier, payment status, timestamps, and verification or reconciliation records.',
+    'Technical and security information: IP address, device and browser characteristics, operating system, approximate region derived from network information, access timestamps, session identifiers, authentication events, security logs, and diagnostic information.',
+    'Integration information: store URL, plugin or API configuration, webhook endpoint and delivery metadata, API-key identifiers or cryptographic hashes, and records needed to connect and secure an integration. Secret API credentials should not be submitted except through an expressly designated secure credential field.',
+    'Support and communications: the contents of messages, attachments, feedback, and correspondence you choose to send to us.'
+  ]},
+  { title: '3. Information We Do Not Request', paragraphs: [
+    'We do not ask you to disclose your Pi wallet passphrase, private keys, recovery phrase, or seed phrase. Never provide these to TRADE CONNECT PI, a merchant, a support representative, or anyone claiming to act for the Platform. Pi wallet authorization should take place through the official Pi interface and only after you review the requested action.',
+    'We do not need your bank-card PIN, online banking password, or unrelated account passwords to provide Pi commerce features. If a third party requests such information while claiming to represent us, do not provide it and report the incident.'
+  ]},
+  { title: '4. How We Use Information', paragraphs: [
+    'We use information for legitimate, proportionate purposes connected with the Platform, including to:'
+  ], bullets: [
+    'create, authenticate, maintain, and secure buyer and merchant accounts;',
+    'display listings, facilitate buyer-seller discovery, route purchase requests and quotes, and manage orders;',
+    'initiate, verify, reconcile, record, and support authorized Pi payment workflows;',
+    'support merchant onboarding and verification, risk review, fraud prevention, abuse detection, and platform integrity;',
+    'operate APIs, plugins, webhooks, receipts, invoices, subscriptions, and connected-store functions that are available to you;',
+    'respond to support requests, investigate disputes, enforce Platform rules, and communicate material service or security notices;',
+    'monitor performance, troubleshoot errors, improve usability, and develop or maintain Platform features;',
+    'comply with applicable laws, lawful requests, recordkeeping duties, and the protection of our rights, users, and the public.'
+  ]},
+  { title: '5. Legal Bases and Regional Rights', paragraphs: [
+    'Where privacy law requires a legal basis, we process information as necessary to perform a contract or take steps at your request, to pursue legitimate interests such as security and service operation, to comply with legal obligations, or on the basis of your consent where consent is required. You may withdraw consent where processing relies on consent; withdrawal does not affect processing already lawfully carried out.',
+    'Depending on your location, you may have rights to request access, correction, deletion, restriction, portability, objection, or withdrawal of consent, and to complain to a competent data-protection authority. These rights are subject to applicable legal conditions, exemptions, identity checks, and the rights of others. Mandatory local rights are not excluded by this Policy.'
+  ]},
+  { title: '6. Pi Network, Wallets and Blockchain', paragraphs: [
+    'The Platform may interact with Pi Network services and the Pi SDK to authenticate a user, request wallet-related permissions, or support payment flows. The exact information made available depends on the Pi feature, permissions displayed to you, network environment, and Pi Network rules. Review the Pi Network privacy and developer terms separately.',
+    'A blockchain transaction may be publicly visible, persistent, and difficult or impossible to alter or erase. If a transaction identifier or public wallet address is associated with your order, that information may be used to verify or explain the transaction. We cannot delete or modify information stored on a public blockchain, and blockchain data may be accessible to independent network participants.',
+    'A payment shown as submitted, approved, pending, completed, failed, or refunded in the Platform is subject to the actual payment protocol and verification records. A Platform record does not give us the ability to reverse a completed blockchain transfer or guarantee recovery of funds.'
+  ]},
+  { title: '7. Cookies, Local Storage and Similar Technologies', paragraphs: [
+    'The Platform may use strictly necessary browser storage, session cookies, security tokens, and similar technologies to keep you signed in, protect requests, remember essential preferences, and maintain service functionality. The browser may also store temporary state needed for authentication or checkout.',
+    'You can control cookies and site storage through your browser settings. Blocking essential technologies may prevent sign-in, checkout, or other features from working. If analytics or optional tracking technologies are introduced, the relevant notice and consent controls will be provided where required by law.'
+  ]},
+  { title: '8. When We Share Information', paragraphs: [
+    'We do not sell personal information for money. We may disclose relevant information only where reasonably necessary for the purposes described in this Policy, including to:'
+  ], bullets: [
+    'Pi Network and its relevant services, to support Pi authentication, wallet authorization, payment processing, and transaction verification;',
+    'infrastructure, hosting, database, security, email, monitoring, and technical service providers acting to provide services to the Platform;',
+    'merchants, buyers, and counterparties, to the extent needed to display an order, fulfil a transaction, communicate about delivery, or resolve a dispute;',
+    'store owners and integration providers, where you intentionally connect a store, plugin, API, or webhook and authorize the relevant data flow;',
+    'professional advisers, auditors, insurers, or payment and compliance partners where reasonably necessary and legally permitted;',
+    'law-enforcement agencies, regulators, courts, or other parties where disclosure is required by law, legal process, or necessary to protect people, rights, and security;',
+    'a successor or transaction counterparty in connection with a merger, restructuring, financing, or transfer of the Platform, subject to appropriate safeguards.'
+  ]},
+  { title: '9. Third-Party Services and Independent Merchants', paragraphs: [
+    'The Platform may link to or interoperate with Pi Network, WooCommerce, WordPress, external marketplaces, merchant websites, hosting providers, and other third-party services. Those services may collect information directly from you under their own privacy notices and terms. We do not control their independent practices, availability, security, or content.',
+    'A merchant is generally responsible for its own products, fulfilment, customer communications, and any personal information it independently collects. When you buy from or communicate with a merchant, that merchant may process your information as a separate controller or business under applicable law. Review the merchant’s privacy notice before sharing additional information.'
+  ]},
+  { title: '10. International Data Transfers', paragraphs: [
+    'Because the Platform is designed for international use, information may be processed in countries other than the country where you live. Those countries may have different data-protection laws. Where required, we will use an appropriate transfer mechanism or safeguard, such as contractual protections or another mechanism recognized by applicable law.'
+  ]},
+  { title: '11. Data Security', paragraphs: [
+    'We use technical and organizational safeguards intended to protect information against unauthorized access, loss, misuse, alteration, or disclosure. Depending on the feature, safeguards may include access controls, role-based permissions, password hashing, session and request protections, encryption for selected credentials, API-key hashing, webhook signature verification, rate limiting, audit records, and security monitoring.',
+    'No website, network, storage system, or transmission method is completely secure. We cannot promise absolute security. You are responsible for using a unique strong password, protecting your devices and email account, enabling available additional authentication controls, keeping API credentials confidential, and promptly reporting suspected compromise.'
+  ]},
+  { title: '12. Retention and Deletion', paragraphs: [
+    'We retain information only for as long as reasonably necessary for the purposes described in this Policy, including account operation, order and payment records, dispute handling, security, legal obligations, and legitimate business records. Retention periods may differ by information type and jurisdiction.',
+    'Some records may need to be retained after account closure, including transaction references, audit and fraud-prevention records, tax or compliance records, and information required to establish or defend legal claims. Public blockchain records cannot be deleted by us. Backup copies may persist for a limited period before being overwritten or securely disposed of.',
+    'You may request account closure or deletion through the contact details below. We may need to verify your identity, explain any information that must be retained, and restrict or anonymize information where deletion is not legally or technically possible.'
+  ]},
+  { title: '13. Children and Minimum Age', paragraphs: [
+    'The Platform is intended for people who are legally able to enter into binding agreements in their jurisdiction and is not directed to children. Do not create an account or make a purchase if you are below the age required by applicable law. If we learn that we have collected a child’s personal information in circumstances where it should not have been collected, we will take appropriate steps in accordance with applicable law.'
+  ]},
+  { title: '14. Automated Checks and Risk Decisions', paragraphs: [
+    'We may use automated rules and technical signals to detect suspicious activity, enforce transaction limits, identify unusual access, prioritize reviews, or protect accounts and payments. These controls may temporarily delay, restrict, or reject an action. Where applicable law grants you a right to request human review or challenge a significant automated decision, you may contact us using the details below.'
+  ]},
+  { title: '15. Changes to This Policy', paragraphs: [
+    'We may update this Policy as the Platform, applicable law, or our data practices change. The revised version will be posted on this page with an updated “Last Updated” date. Where required by law, we will provide additional notice or obtain consent. Your continued use after an effective update is subject to applicable law and does not remove any rights that cannot legally be waived.'
+  ]},
+  { title: '16. Contact and Privacy Requests', paragraphs: [
+    'For privacy questions, access or correction requests, deletion requests, or concerns about the handling of personal information, contact us at author.farhanfaiz@gmail.com. Include “Privacy Request” in the subject and describe the request and the account email associated with it. Do not send passwords, wallet passphrases, private keys, or recovery phrases.',
+    'We may ask for reasonable information to verify your identity and will respond within the period required by applicable law. If you are not satisfied, you may have the right to contact your local data-protection or consumer-protection authority.'
+  ]}
+];
+
+const termsSections: Array<{ title: string; paragraphs: string[]; bullets?: string[] }> = [
+  { title: '1. Agreement and Acceptance', paragraphs: [
+    'These Terms of Use (“Terms”) govern access to and use of TRADE CONNECT PI (the “Platform”, “we”, “us” or “our”), including its website, marketplace, account services, merchant tools, APIs, plugins, and Pi payment-related features. By accessing or using the Platform, creating an account, connecting a store, publishing an offering, or placing an order, you agree to these Terms and the Privacy Policy.',
+    'If you use the Platform for a company or other organization, you represent that you are authorized to bind that organization. If you do not agree, do not access or use the Platform.'
+  ]},
+  { title: '2. Platform Role and Marketplace Structure', paragraphs: [
+    'TRADE CONNECT PI provides digital commerce discovery, buyer-seller connection, merchant tooling, store integration, and Pi payment workflow and verification infrastructure. The Platform may allow buyers to view listings, submit purchase requests, receive quotes, place orders, and communicate with merchants.',
+    'Unless a specific written agreement expressly states otherwise, the contract for the goods or services is between the buyer and the relevant merchant or seller. The merchant—not the Platform—is responsible for the accuracy, legality, quality, safety, availability, pricing, fulfilment, delivery, warranties, and after-sales support for its offering.',
+    'The Platform is not the manufacturer, importer, exporter, carrier, insurer, professional adviser, or seller of third-party goods merely because a listing or transaction is displayed through the Platform. We do not take ownership of a merchant’s goods and do not guarantee that any buyer or seller will complete a transaction.'
+  ]},
+  { title: '3. Eligibility and Geographic Restrictions', paragraphs: [
+    'You may use the Platform only if you have legal capacity to enter into a binding agreement and your use is lawful where you are located. If you act for a business, you must have authority to represent it.',
+    'The Platform is intended for international use, but availability is not a representation that every feature, merchant, product, payment flow, or service is lawful or available in every country. You must comply with applicable export controls, sanctions, import and customs rules, consumer laws, licensing requirements, tax rules, and Pi Network restrictions. We may block, limit, or discontinue access in a jurisdiction or for a person where required by law, risk controls, or third-party platform rules.'
+  ]},
+  { title: '4. Accounts, Credentials and Security', paragraphs: [
+    'You must provide accurate, current, and complete registration information and keep it updated. You are responsible for activity performed through your account, except to the extent caused by our breach or otherwise allocated by mandatory law.',
+    'Keep passwords, one-time codes, passkeys, API credentials, recovery methods, and devices secure. Do not share accounts or bypass security controls. Notify us promptly if you suspect unauthorized access. We may require additional verification, multi-factor authentication, or security checks before allowing sensitive actions.',
+    'The Platform may offer email/password authentication and other authentication or identity-linking options where available. A Pi identity link does not automatically replace every account credential or grant payment permissions. Authentication methods and Pi Network permissions are distinct and may change as integrations evolve.'
+  ]},
+  { title: '5. Merchant Onboarding and Verification', paragraphs: [
+    'Merchants must submit truthful business, ownership, contact, location, and verification information when requested. Verification status may be pending, unverified, approved, rejected, suspended, or subject to further review. A verification badge or status is limited to the checks actually performed and is not a guarantee of solvency, product quality, legal compliance, or future performance.',
+    'We may request additional evidence, conduct ongoing reviews, restrict listings or payment functionality, or suspend merchant privileges where information is incomplete, inconsistent, expired, or presents legal, fraud, security, or consumer-protection concerns. Merchants remain responsible for obtaining all licenses, registrations, tax accounts, permits, and approvals required for their business.'
+  ]},
+  { title: '6. Listings, Offers and Purchase Requests', paragraphs: [
+    'Sellers must ensure that listings, photographs, descriptions, specifications, prices, stock information, delivery estimates, warranties, and claims are accurate, lawful, and not misleading. Buyers must review listing details, seller identity, delivery conditions, total price, and any applicable taxes or fees before placing an order.',
+    'A purchase request or quote is not a completed sale unless and until the parties accept the terms and the required order and payment steps are completed. We may remove, reject, correct, or restrict content that violates these Terms, applicable law, third-party rights, or Platform safety rules.'
+  ]},
+  { title: '7. Pi Network and Wallet Authorization', paragraphs: [
+    'Pi-related features are subject to Pi Network’s own protocols, availability, developer terms, policies, and technical requirements. You must use an official and supported Pi interface and carefully review each wallet prompt before approving it.',
+    'Never disclose your Pi passphrase, seed phrase, or private keys. TRADE CONNECT PI does not need those secrets to verify a transaction. You are responsible for confirming the recipient, amount, network, and transaction details shown in your wallet before authorizing a payment.',
+    'A Pi username, public wallet address, or account link is not proof that a user owns a particular off-platform identity, business, or asset unless an applicable verification process expressly establishes that fact.'
+  ]},
+  { title: '8. Payments, Network Fees and Finality', paragraphs: [
+    'Where enabled, checkout uses Pi Network payment flows. The Platform may create an order, request wallet authorization, communicate with Pi services, and verify payment status using server-side records. An order is not considered paid merely because a user clicks a button, submits a payment request, or shows an unverified screenshot.',
+    'A payment is recognized by the Platform only after the required verification steps report the relevant successful status. Network congestion, outages, wallet issues, incorrect details, or third-party service failures may delay or prevent processing. Pi network fees, if any, are governed by the relevant network and wallet process and may be outside our control.',
+    'Blockchain transactions may be irreversible or practically irreversible. We cannot guarantee that a completed on-chain transfer can be cancelled, reversed, or recovered. A Platform refund record, merchant promise, or dispute decision does not itself reverse a blockchain transaction.'
+  ]},
+  { title: '9. Prices, Fees, Taxes and Currency', paragraphs: [
+    'Prices and fees must be reviewed at checkout and in the applicable merchant or plan description. Any Platform commission, subscription charge, service fee, or promotional pricing applies only where it is expressly displayed or agreed. We may change future fees with notice where required by law or contract; changes will not retroactively alter a completed order except as legally permitted.',
+    'You are responsible for determining and paying taxes, duties, customs charges, and other governmental amounts applicable to your activity, unless the law requires another party to collect or pay them. A Pi-denominated price does not guarantee a stable exchange value against any fiat currency.'
+  ]},
+  { title: '10. Delivery, Fulfilment and Consumer Rights', paragraphs: [
+    'The merchant is responsible for processing and fulfilling orders, providing accurate delivery or service timelines, packaging and shipping where applicable, and communicating delays. Buyers must provide accurate delivery details and cooperate reasonably with fulfilment.',
+    'Nothing in these Terms excludes, limits, or replaces mandatory consumer rights, statutory warranties, cancellation rights, refund rights, or other protections that cannot lawfully be waived in your country. Where mandatory law gives you a right against the merchant or Platform, that right remains available.'
+  ]},
+  { title: '11. Cancellations, Refunds and Disputes', paragraphs: [
+    'Cancellation and refund eligibility may depend on the type of product or service, fulfilment status, merchant policy, payment status, and mandatory consumer law. The merchant is ordinarily responsible for responding to buyer requests and fulfilling any refund obligation arising from the sale.',
+    'The Platform may provide tools to submit a refund request, open a dispute, exchange evidence, or record a decision. We may review available order, payment, communication, and fulfilment records, but unless expressly stated in a separate written agreement, we are not an insurer, arbitrator, or guarantor of either party’s performance. A Platform review does not prevent a party from using rights or remedies available under applicable law.',
+    'Do not submit false, altered, misleading, or irrelevant evidence. We may reject abusive or unsupported claims and may restrict accounts involved in repeated fraud or misuse. Any refund transfer must use a supported and lawful process; we do not promise that an on-chain payment can be reversed.'
+  ]},
+  { title: '12. Third-Party Marketplaces and Integrations', paragraphs: [
+    'The Platform may provide connectors, plugins, APIs, webhooks, or documentation for third-party commerce systems, including WooCommerce and other supported services. Availability and compatibility depend on the relevant third party, software version, permissions, and configuration.',
+    'You are responsible for your third-party accounts, licenses, hosting, backups, security, plugin updates, and compliance with the third party’s terms. We do not control and are not responsible for changes, suspension, outages, data loss, or actions taken by third-party providers. Integration does not mean that a third party endorses or guarantees TRADE CONNECT PI.'
+  ]},
+  { title: '13. Acceptable Use and Prohibited Conduct', paragraphs: [
+    'You must use the Platform lawfully, honestly, and only for its intended commerce and integration purposes. You must not, directly or indirectly:'
+  ], bullets: [
+    'engage in fraud, deception, impersonation, money laundering, terrorist financing, sanctions evasion, or other unlawful activity;',
+    'list, sell, request, or promote illegal, counterfeit, stolen, restricted, dangerous, or infringing goods or services;',
+    'misrepresent product origin, quality, certification, ownership, availability, price, delivery, or business verification status;',
+    'manipulate reviews, orders, payment confirmations, transaction identifiers, disputes, marketplace rankings, or platform metrics;',
+    'use stolen payment credentials, exploit wallet or API weaknesses, or submit fabricated or replayed payment instructions;',
+    'attempt unauthorized access, probe or disrupt systems, introduce malware, scrape or harvest data unlawfully, or bypass rate limits or security controls;',
+    'upload content that infringes intellectual property, violates privacy, is abusive or threatening, or contains unlawful material;',
+    'use another person’s account, disclose another person’s data without authority, or interfere with another user’s rights;',
+    'circumvent geographic restrictions, identity checks, merchant verification, transaction limits, or other compliance safeguards.'
+  ]},
+  { title: '14. Intellectual Property and User Content', paragraphs: [
+    'The Platform, its software, design, branding, documentation, and original content are owned by or licensed to the relevant rights holders and are protected by intellectual-property laws. Subject to these Terms, we grant you a limited, revocable, non-exclusive, non-transferable right to use the Platform for its intended purpose.',
+    'You retain rights in content you submit. You grant us a worldwide, non-exclusive, royalty-free license to host, store, reproduce, adapt for technical formatting, display, and transmit that content only as reasonably necessary to operate, secure, promote, and improve the Platform and the services you request. You represent that you have the rights and permissions needed to provide the content.',
+    'You must not copy, reverse engineer, resell, sublicense, or exploit the Platform except where applicable law expressly permits or we give written permission. We may remove content alleged or reasonably believed to violate these Terms or another person’s rights.'
+  ]},
+  { title: '15. Availability, Changes and Beta Features', paragraphs: [
+    'We may modify, suspend, restrict, or discontinue any feature, integration, listing category, or part of the Platform for maintenance, security, legal compliance, operational reasons, or changes imposed by third-party providers. We will use reasonable efforts to provide notice of material changes where practicable and legally required.',
+    'Some features may be experimental, in testing, unavailable in certain regions, or dependent on Testnet or other non-production environments. Testnet assets and simulated transactions have no representation of Mainnet value and must not be treated as real payment or investment value.'
+  ]},
+  { title: '16. Suspension and Termination', paragraphs: [
+    'You may stop using the Platform and request account closure. We may suspend, limit, investigate, or terminate access where reasonably necessary to protect users, comply with law, enforce these Terms, respond to suspected fraud or security incidents, collect amounts owed, or address material risk. Where appropriate and lawful, we may provide notice and an opportunity to respond.',
+    'Termination does not erase obligations or rights arising before termination, including payment, refund, dispute, recordkeeping, confidentiality, intellectual-property, or liability provisions that by their nature should survive. We may retain records as described in the Privacy Policy and as required by law.'
+  ]},
+  { title: '17. Disclaimers', paragraphs: [
+    'To the maximum extent permitted by law, the Platform is provided on an “as available” and “as is” basis. We do not warrant uninterrupted, error-free, secure, or universally available operation, or that listings, merchants, buyers, third-party integrations, or network services will meet your expectations.',
+    'We do not guarantee sales, buyer traffic, merchant revenue, product availability, delivery, business outcomes, Pi token value, exchange rates, investment returns, or uninterrupted Pi Network services. The Platform is not a bank, payment institution, escrow agent, custodian, insurer, investment adviser, broker, or legal or tax adviser merely by providing the features described here.'
+  ]},
+  { title: '18. Limitation of Liability', paragraphs: [
+    'Nothing in these Terms excludes or limits liability that cannot lawfully be excluded or limited, including liability for fraud, fraudulent misrepresentation, death or personal injury caused by negligence, or any mandatory consumer right.',
+    'To the maximum extent permitted by applicable law, we will not be liable for indirect, incidental, special, exemplary, punitive, or consequential loss, or for loss of profits, revenue, business opportunity, goodwill, data, or anticipated savings, arising from or connected with use of the Platform, third-party conduct, network interruption, or a transaction between buyer and merchant.',
+    'To the maximum extent permitted by law, our aggregate liability for claims arising out of or relating to the Platform will be limited to the amount, if any, you paid directly to us for the Platform service giving rise to the claim during the three months immediately before the event. If you paid nothing directly to us for that service, the limit will be the minimum amount permitted by applicable law. This clause does not reduce rights that cannot legally be limited.'
+  ]},
+  { title: '19. Indemnity', paragraphs: [
+    'To the extent permitted by applicable law, you agree to indemnify and hold harmless the Platform operator and its personnel from third-party claims, liabilities, damages, and reasonable costs arising from your unlawful use of the Platform, your content, your breach of these Terms, your infringement of another person’s rights, or your business, products, services, or fulfilment. This obligation does not apply to the extent a claim results from our own unlawful conduct or liability that cannot legally be shifted to you.'
+  ]},
+  { title: '20. Governing Law and Dispute Resolution', paragraphs: [
+    'The Platform is intended for international use and users may be protected by mandatory laws in their country of residence. Nothing in these Terms is intended to deprive a consumer of a mandatory right to bring a claim before a court or authority that has jurisdiction under applicable law.',
+    'Any dispute should first be raised with us at author.farhanfaiz@gmail.com so the parties can attempt an informal resolution. If it is not resolved, the dispute may be brought before a court or other competent forum with jurisdiction under the applicable law. No exclusive governing-law or court-selection clause is imposed by this version of the Terms. A governing-law and operator-jurisdiction provision may be added once the Platform’s operating legal entity and establishment are formally confirmed.'
+  ]},
+  { title: '21. Changes to These Terms', paragraphs: [
+    'We may revise these Terms to reflect changes to the Platform, law, security requirements, or business operations. We will post the revised Terms and update the “Last Updated” date. Where required, we will give additional notice or seek renewed acceptance. Changes will not remove mandatory rights or retroactively alter a completed transaction except as permitted by law.'
+  ]},
+  { title: '22. General Provisions and Contact', paragraphs: [
+    'If any provision is found unenforceable, it will be modified to the minimum extent necessary or severed, and the remaining provisions will continue to apply. Our failure to enforce a provision is not a waiver. You may not transfer your rights or obligations without our prior written consent; we may transfer our rights and obligations as part of a lawful business reorganization or transfer, subject to applicable law. These Terms and the Privacy Policy form the agreement concerning your use of the Platform, together with any additional terms expressly presented for a particular feature.',
+    'For questions, notices, or complaints about these Terms, contact author.farhanfaiz@gmail.com. Do not send passwords, Pi wallet passphrases, private keys, or recovery phrases.'
+  ]}
+];
+
 export function LegalPage({
   mode,
   onNavigate,
@@ -980,30 +1172,57 @@ export function LegalPage({
   mode: 'privacy' | 'terms';
   onNavigate?: (p: PageRoute, subTab?: string) => void;
 }) {
+  const isPrivacy = mode === 'privacy';
+  const sections = isPrivacy ? privacySections : termsSections;
   return (
-    <div className="mx-auto max-w-4xl space-y-6 px-4 sm:px-6 py-10 sm:py-14">
+    <div className="mx-auto max-w-4xl space-y-7 px-4 sm:px-6 py-10 sm:py-14">
       <PageHeader
-        eyebrow="Platform Governance"
-        title={mode === 'privacy' ? 'Privacy Policy' : 'Terms of Service'}
+        eyebrow="Platform Governance · International Policy"
+        title={isPrivacy ? 'Privacy Policy' : 'Terms of Use'}
+        subtitle={isPrivacy
+          ? 'How TRADE CONNECT PI collects, uses, protects, shares, and retains personal information.'
+          : 'The rules, responsibilities, and legal conditions governing access to and use of TRADE CONNECT PI.'}
         breadcrumbs={[
           { label: 'Home', page: 'home' },
-          { label: mode === 'privacy' ? 'Privacy Policy' : 'Terms of Service' },
+          { label: isPrivacy ? 'Privacy Policy' : 'Terms of Use' },
         ]}
         onNavigate={onNavigate}
       />
-      {mode === 'privacy' ? (
-        <div className="rounded-lg border border-white/10 bg-[#121620] p-6 sm:p-8 space-y-4 text-sm leading-relaxed text-[#A3ACBE]">
-          <p>TRADE CONNECT PI collects only the account, business, and order details required to authenticate users, verify KYB status, process authorized Pi payment lifecycles, and prevent fraud.</p>
-          <p>We never ask for, process, or store Pioneer wallet passphrases or private keys. Passwords are protected using salted scrypt hashing, and merchant API keys are stored only as cryptographic hashes.</p>
-          <p>Audit trails and verified transaction logs are retained for reconciliation, buyer dispute resolution, and regulatory compliance.</p>
+      <div className="rounded-lg border border-white/10 bg-[#121620] p-5 sm:p-7 space-y-3 text-sm leading-relaxed text-[#A3ACBE]">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="font-semibold tracking-wide text-[#D4AF37]">TRADE CONNECT PI · GLOBAL COMMERCE</span>
+          <span className="text-[#7E8799]">Version 2.0 · Last Updated: 23 November 2026</span>
         </div>
-      ) : (
-        <div className="rounded-lg border border-white/10 bg-[#121620] p-6 sm:p-8 space-y-4 text-sm leading-relaxed text-[#A3ACBE]">
-          <p>TRADE CONNECT PI provides Pi commerce payment verification and buyer–seller matching infrastructure. We do not guarantee sales volume, buyer traffic, or Pi token market value.</p>
-          <p>Merchants must follow all applicable regional laws, storefront platform terms (such as WooCommerce terms), and official Pi Network Developer rules.</p>
-          <p>Refunds and disputes are reviewed based on verifiable payment completion and merchant fulfillment records. Custodial automated payouts stay disabled unless explicitly authorized via verified KYB.</p>
-        </div>
-      )}
+        <p>
+          {isPrivacy
+            ? 'This Privacy Policy is designed to explain our current approach to information handling. It should be read together with the terms and notices presented when you use a particular feature.'
+            : 'Please read these Terms carefully before creating an account, listing goods or services, connecting a store, or placing an order.'}
+        </p>
+        <p className="text-xs text-[#7E8799]">
+          {isPrivacy
+            ? 'International notice: privacy rights and obligations vary by jurisdiction. Mandatory local law takes precedence where it applies.'
+            : 'International notice: access is subject to applicable local laws, consumer protections, sanctions, export controls, and Pi Network requirements.'}
+        </p>
+      </div>
+      <div className="rounded-lg border border-white/10 bg-[#121620] p-5 sm:p-8 space-y-7">
+        {sections.map((section) => (
+          <section key={section.title} className="space-y-3">
+            <h2 className="font-display text-base sm:text-lg font-semibold text-[#F1F3F7]">{section.title}</h2>
+            {section.paragraphs.map((paragraph, index) => (
+              <p key={index} className="text-sm leading-relaxed text-[#A3ACBE]">{paragraph}</p>
+            ))}
+            {section.bullets && (
+              <ul className="list-disc space-y-2 pl-5 text-sm leading-relaxed text-[#A3ACBE]">
+                {section.bullets.map((item) => <li key={item}>{item}</li>)}
+              </ul>
+            )}
+          </section>
+        ))}
+      </div>
+      <div className="rounded-lg border border-[#D4AF37]/25 bg-[#121620] p-5 text-xs leading-relaxed text-[#9AA3B5]">
+        <strong className="text-[#D4AF37]">Important legal notice.</strong>{' '}
+        These documents are a comprehensive product-level draft, not a legal opinion or a certification of compliance in every country. Before enabling public international transactions, the Platform operator should have qualified counsel review the documents, identify the operating legal entity and registered address, select an appropriate governing-law framework, and verify the live data flows, retention periods, merchant terms, refund process, and all enabled features. Nothing here removes non-waivable statutory rights.
+      </div>
     </div>
   );
 }
