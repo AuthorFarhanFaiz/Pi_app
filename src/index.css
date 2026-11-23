@@ -27,8 +27,8 @@
 
   body {
     font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
-    font-size: 15px;
-    line-height: 1.65;
+    font-size: 16px;
+    line-height: 1.7;
     background-color: #0B0D12;
     color: #F1F3F7;
     min-height: 100dvh;
@@ -38,23 +38,25 @@
     text-rendering: optimizeLegibility;
     font-kerning: normal;
     font-optical-sizing: auto;
-    word-spacing: 0.015em;
+    letter-spacing: 0.005em;
+    word-spacing: 0.055em;
   }
 
   p {
-    line-height: 1.75;
+    line-height: 1.8;
+    word-spacing: 0.06em;
     text-wrap: pretty;
   }
 
   h1, h2, h3, h4, .font-display {
     font-family: "Outfit", system-ui, -apple-system, sans-serif;
-    letter-spacing: -0.025em;
-    line-height: 1.16;
+    letter-spacing: -0.015em;
+    line-height: 1.2;
     text-wrap: balance;
   }
 
-  h1 { letter-spacing: -0.035em; }
-  h2 { letter-spacing: -0.03em; }
+  h1 { letter-spacing: -0.025em; }
+  h2 { letter-spacing: -0.02em; }
 
   button, input, select, textarea {
     font: inherit;
@@ -78,9 +80,25 @@
 /* Shared readability rhythm: keep compact UI labels legible without
    changing the intentional size hierarchy of headings and data. */
 @layer utilities {
-  .text-xs { line-height: 1.55; }
-  .text-sm { line-height: 1.65; }
-  .leading-relaxed { line-height: 1.75; }
+  .text-xs { font-size: 0.8125rem; line-height: 1.55; }
+  .text-sm { font-size: 0.9375rem; line-height: 1.7; }
+  .leading-relaxed { line-height: 1.8; }
+
+  /* Keep long-form copy comfortable on both narrow and wide screens. */
+  :where(p, li, dd, dt, blockquote) {
+    overflow-wrap: break-word;
+    hyphens: auto;
+  }
+
+  :where(input, textarea, select, button) {
+    letter-spacing: 0;
+    word-spacing: normal;
+  }
+
+  @media (max-width: 640px) {
+    body { font-size: 16px; line-height: 1.72; }
+    p { line-height: 1.82; }
+  }
 }
 
 .pb-safe {
