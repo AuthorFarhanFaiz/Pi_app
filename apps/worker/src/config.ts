@@ -152,7 +152,7 @@ export function loadWorkerConfig(env: Partial<WorkerEnv>, requestUrl?: string): 
   const isProduction = environment === 'production';
 
   const parsedAppUrl = parseValidUrlOrigin(env.APP_URL) || parseValidUrlOrigin(requestUrl);
-  const appUrl = parsedAppUrl?.origin || 'https://pi-app.farhanfaiz-author.workers.dev';
+  const appUrl = parsedAppUrl?.origin || 'https://testnet.pi-trade-connect.site';
 
   const eph = getEphemeralSecrets();
   const rawSession = strVal(env.SESSION_SECRET);
