@@ -24,5 +24,5 @@ This inventory documents verified production features implemented across the Rea
 - **Billing & Payout Tools**: Recurring plans, shopper invoice creation, saved Pi wallet recipients, and merchant-scoped CSV audit exports.
 
 ## 5. Authentication, Security & Admin Governance
-- **Auth & Sessions**: Email/password (`PBKDF2-SHA256`), email verification, Pi Browser identity linking, mandatory Merchant TOTP 2FA, WebAuthn biometric passkeys, active session revocation, password rotation, and configurable idle logout (`IdleSessionManager`).
-- **Admin Governance (`/admin`)**: Merchant KYB queue, dispute arbitration, system compliance switches with audit reasons and confirmation dialogs, live Pi API connectivity probe, and SHA-256 hash-chained audit logs.
+- **Auth & Sessions**: Email/password (`PBKDF2-SHA256`), email verification, Pi Browser identity linking, mandatory Merchant TOTP 2FA, WebAuthn biometric passkeys, active session revocation, password rotation, HMAC-signed guest checkout authorization (`X-Guest-Checkout-Token`), URL scheme sanitization, and configurable idle logout (`IdleSessionManager`).
+- **Admin & Super Admin Governance (`/admin`)**: Sole verified Super Admin identity (`author.farhanfaiz@gmail.com`) with MFA & per-action step-up verification (`mfaCode` / `reauthPassword` / WebAuthn), User Governance role management (`BUYER <-> ADMIN` with session revocation), Merchant KYB queue, dispute arbitration, system compliance switches with audit reasons and confirmation dialogs, live Pi API connectivity probe, and SHA-256 hash-chained audit logs.

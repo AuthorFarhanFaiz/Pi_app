@@ -7,6 +7,7 @@ import {
   generateQrSvgDataUrl,
   generateTotpSecret,
   hashPasswordAsync,
+  isSafeHttpUrl,
   sha256HexAsync,
   validatePasswordStrength,
   verifyPasswordAsync,
@@ -31,7 +32,7 @@ const registerSchema = z.object({
   email: z.string().email().max(254),
   password: z.string().min(8).max(128),
   fullName: z.string().min(2).max(120),
-  accountType: z.enum(['BUYER', 'MERCHANT', 'ADMIN_BOOTSTRAP']).default('BUYER'),
+  accountType: z.enum(['BUYER', 'MERCHANT']).default('BUYER'),
   businessName: z.string().min(2).max(150).optional(),
   legalEntityType: z
     .enum(['INDIVIDUAL', 'SOLE_PROPRIETOR', 'LLC', 'CORPORATION', 'PARTNERSHIP'])
@@ -75,6 +76,13 @@ export function createAuthRoutes(
       return c.json({ error: 'EMAIL_EXISTS', message: 'An account with this email already exists' }, 409);
     }
 
+    if (data.websiteUrl && data.websiteUrl.trim()) {
+      const urlCheck = isSafeHttpUrl(data.websiteUrl);
+      if (!urlCheck.valid) {
+        return c.json({ error: 'INVALID_WEBSITE_URL', message: urlCheck.reason }, 400);
+      }
+    }
+
     let role: UserRole = UserRole.BUYER;
     if (data.accountType === 'MERCHANT') {
       if (!data.businessName) {
@@ -84,20 +92,6 @@ export function createAuthRoutes(
         );
       }
       role = UserRole.MERCHANT;
-    } else if (data.accountType === 'ADMIN_BOOTSTRAP') {
-      const adminCount = await db
-        .prepare("SELECT COUNT(*) as cnt FROM users WHERE role IN ('ADMIN', 'SUPER_ADMIN')")
-        .first<{ cnt: number }>();
-      if ((adminCount?.cnt || 0) > 0) {
-        return c.json(
-          {
-            error: 'ADMIN_BOOTSTRAP_CLOSED',
-            message: 'An administrator account already exists. Privileged roles must be assigned by an existing Super Admin.',
-          },
-          403
-        );
-      }
-      role = UserRole.SUPER_ADMIN;
     }
 
     const userId = generateId('usr');

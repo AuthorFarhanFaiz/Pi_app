@@ -26,7 +26,7 @@ describe('End-to-End Merchant Onboarding -> Buyer Purchase -> Commission Ledger'
   });
 
   it('executes complete merchant + buyer + admin KYB + Testnet settlement flow', async () => {
-    // 1. Bootstrap initial Super Admin
+    // 1. Register & promote platform Admin (ADMIN_BOOTSTRAP registration is removed)
     const adminReg = await fetch(`${baseUrl}/api/v1/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -34,12 +34,16 @@ describe('End-to-End Merchant Onboarding -> Buyer Purchase -> Commission Ledger'
         email: 'admin@pitradeconnect.test',
         password: 'AdminPassword123!',
         fullName: 'Platform Admin',
-        accountType: 'ADMIN_BOOTSTRAP',
+        accountType: 'BUYER',
       }),
     });
     expect(adminReg.status).toBe(201);
     const adminCookie = adminReg.headers.get('set-cookie')!;
-    const { csrfToken: adminCsrf } = (await adminReg.json()) as { csrfToken: string };
+    const { csrfToken: adminCsrf, user: adminUser } = (await adminReg.json()) as {
+      csrfToken: string;
+      user: { id: string };
+    };
+    db.prepare("UPDATE users SET role = 'ADMIN' WHERE id = ?").run(adminUser.id);
 
     // 2. Register Merchant & verify email
     const merchReg = await fetch(`${baseUrl}/api/v1/auth/register`, {
@@ -128,23 +132,30 @@ describe('End-to-End Merchant Onboarding -> Buyer Purchase -> Commission Ledger'
       }),
     });
     expect(orderRes.status).toBe(201);
-    const { order } = (await orderRes.json()) as { order: { id: string; totalPi: string } };
+    const { order } = (await orderRes.json()) as {
+      order: { id: string; totalPi: string; guestCheckoutToken?: string };
+    };
     expect(order.totalPi).toBe('100');
+    expect(typeof order.guestCheckoutToken).toBe('string');
 
+    const guestHeaders = {
+      'Content-Type': 'application/json',
+      'X-Guest-Checkout-Token': order.guestCheckoutToken!,
+    };
     const piPaymentId = `pi_e2e_${crypto.randomBytes(6).toString('hex')}`;
     await fetch(`${baseUrl}/api/v1/payments/create`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: guestHeaders,
       body: JSON.stringify({ orderId: order.id, piPaymentId }),
     });
     await fetch(`${baseUrl}/api/v1/payments/approve`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: guestHeaders,
       body: JSON.stringify({ piPaymentId }),
     });
     const compRes = await fetch(`${baseUrl}/api/v1/payments/complete`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: guestHeaders,
       body: JSON.stringify({
         piPaymentId,
         txid: `tx_e2e_${crypto.randomBytes(12).toString('hex')}`,

@@ -50,8 +50,7 @@ export function AuthRegisterPage({
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [fullName, setFullName] = useState('');
-  const [accountType, setAccountType] = useState<'MERCHANT' | 'BUYER' | 'ADMIN_BOOTSTRAP'>('BUYER');
-  const [showAdminSetup, setShowAdminSetup] = useState(false);
+  const [accountType, setAccountType] = useState<'MERCHANT' | 'BUYER'>('BUYER');
   const [businessName, setBusinessName] = useState('');
   const [legalEntityType, setLegalEntityType] = useState('LLC');
   const [country, setCountry] = useState('US');
@@ -718,33 +717,8 @@ export function AuthRegisterPage({
             )}
 
             <Button type="submit" disabled={submitting} className="w-full" size="lg">
-              {submitting ? 'Creating Account...' : `Create ${accountType === 'MERCHANT' ? 'Merchant' : accountType === 'ADMIN_BOOTSTRAP' ? 'Admin' : 'Shopper'} Account`}
+              {submitting ? 'Creating Account...' : `Create ${accountType === 'MERCHANT' ? 'Merchant' : 'Shopper'} Account`}
             </Button>
-
-            <div className="pt-2 border-t border-white/10 flex items-center justify-between text-[11px] text-[#7E8799]">
-              <button
-                type="button"
-                onClick={() => {
-                  const next = !showAdminSetup;
-                  setShowAdminSetup(next);
-                  if (!next && accountType === 'ADMIN_BOOTSTRAP') setAccountType('BUYER');
-                }}
-                className="hover:text-[#D4AF37] cursor-pointer"
-              >
-                {showAdminSetup ? 'Hide platform setup options' : 'First-time platform admin setup?'}
-              </button>
-              {showAdminSetup && (
-                <button
-                  type="button"
-                  onClick={() => setAccountType('ADMIN_BOOTSTRAP')}
-                  className={`font-mono cursor-pointer ${
-                    accountType === 'ADMIN_BOOTSTRAP' ? 'text-[#D4AF37] font-semibold' : 'text-[#9AA3B5]'
-                  }`}
-                >
-                  Select Initial Super Admin
-                </button>
-              )}
-            </div>
           </form>
         </Card>
       ) : (

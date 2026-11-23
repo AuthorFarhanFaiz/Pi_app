@@ -15,11 +15,11 @@
 ### Core Modules
 - **Frontend SPA (`src/`)**: Modular React + TypeScript + Tailwind CSS storefront, shopper wallet/orders portal, 9-section Merchant Studio, and tabbed Admin Control Panel with mobile bottom navigation (`MobileBottomNav`), Privacy Mode masking, WebAuthn biometric step-up, and QR scanning.
 - **Edge Backend API (`apps/worker/`)**: TypeScript + Hono REST API (`/api/v1/*`) on Cloudflare Workers with Cloudflare D1 (`DB`), optional KV rate-limiting/caching (`KV_STORE`), optional R2 deliverable storage (`STORAGE_BUCKET`), Cron maintenance triggers (`scheduled()`), and Queue webhook retries (`queue()`).
-- **Cloudflare D1 Schema (`database/d1/migrations/`)**: Versioned SQL migrations (`0001..0008_*.sql`) using exact integer stroops + `decimal.js`, foreign keys, AI conversation history, and immutable `audit_logs` hash-chain triggers.
-- **TRADE CONNECT AI (`packages/ai-core/`, `/api/v1/ai/*`)**: Strictly read-only, role-aware, provider-independent AI commerce intelligence assistant with 10 verified platform knowledge domains, user-owned D1 conversation history, and server-side Gemini / OpenAI-compatible gateway.
+- **Cloudflare D1 Schema (`database/d1/migrations/`)**: Versioned SQL migrations (`0001..0009_*.sql`) using exact integer stroops + `decimal.js`, foreign keys, single-Super-Admin uniqueness enforcement, duplicate ledger guards, AI conversation history, and immutable `audit_logs` hash-chain triggers.
+- **TRADE CONNECT AI (`packages/ai-core/`, `/api/v1/ai/*`)**: Strictly read-only, role-aware, provider-independent AI commerce intelligence assistant with 10 verified platform knowledge domains, bounded input length guards, outbound secret redaction, user-owned D1 conversation history, and server-side Gemini / OpenAI-compatible gateway.
 - **WooCommerce Gateway Plugin (`integrations/woocommerce/`)**: Independently installable WordPress/WooCommerce payment plugin with HPOS & Checkout Blocks compatibility.
-- **Pi Payment Core (`packages/payment-core/`)**: Official Pi Platform API v2 (`https://api.minepi.com/v2`) 3-phase lifecycle (`PENDING -> APPROVED -> COMPLETED`), commission engine, and strict state machine.
-- **Security & Risk Engine (`apps/worker/src/crypto.ts`, `packages/security/`)**: Web Crypto `PBKDF2-SHA256`, AES-256-GCM credential encryption, WebAuthn biometric passkeys, TOTP MFA, CSRF protection, RBAC, HMAC replay protection, and transaction risk gating.
+- **Pi Payment Core (`packages/payment-core/`)**: Official Pi Platform API v2 (`https://api.minepi.com/v2`) 3-phase lifecycle (`PENDING -> APPROVED -> COMPLETED`), atomic inventory & payment settlement guards, commission engine, and strict state machine.
+- **Security & Risk Engine (`apps/worker/src/crypto.ts`, `packages/security/`)**: Web Crypto `PBKDF2-SHA256`, AES-256-GCM credential encryption, HMAC guest checkout tokens (`X-Guest-Checkout-Token`), WebAuthn biometric passkeys, TOTP MFA, Super Admin step-up governance (`author.farhanfaiz@gmail.com`), CSRF protection, RBAC, URL scheme validation, and transaction risk gating.
 
 ---
 

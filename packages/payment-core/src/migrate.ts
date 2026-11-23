@@ -20,7 +20,14 @@ export function runMigrations(db: Database.Database = getDb()): string[] {
   const files = fs
     .readdirSync(migrationsDir)
     .filter((f) => f.endsWith('.sql'))
-    .sort();
+    .sort((a, b) => {
+      const na = parseInt(a, 10);
+      const nb = parseInt(b, 10);
+      if (Number.isFinite(na) && Number.isFinite(nb) && na !== nb) {
+        return na - nb;
+      }
+      return a.localeCompare(b);
+    });
 
   const appliedRows = db.prepare('SELECT version FROM schema_migrations').all() as Array<{ version: string }>;
   const applied = new Set(appliedRows.map((r) => r.version));

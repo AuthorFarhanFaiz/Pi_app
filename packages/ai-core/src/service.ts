@@ -29,9 +29,11 @@ function generateAiId(prefix: string): string {
   return `${prefix}_${hex}`;
 }
 
-function redactPossibleSecrets(text: string): string {
+export function redactPossibleSecrets(text: string): string {
   return text
-    .replace(/ptc_live_[0-9a-zA-Z_-]{16,}/g, '[REDACTED_API_KEY]')
+    .replace(/ptc_(?:live|test)_[0-9a-zA-Z_-]{12,}/g, '[REDACTED_API_KEY]')
+    .replace(/whsec_[0-9a-zA-Z_-]{12,}/g, '[REDACTED_WEBHOOK_SECRET]')
+    .replace(/otpauth:\/\/[^\s"'<>]+/gi, '[REDACTED_MFA_URI]')
     .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_KEY]')
     .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]');
 }
@@ -233,7 +235,10 @@ export class TradeConnectAiService {
     pageContext?: string;
     languageCode?: string;
   }): Promise<AiChatResponse> {
-    const cleanQuery = sanitizeUntrustedInput(params.message);
+    if (params.message.length > 4000) {
+      throw new Error('MESSAGE_TOO_LONG');
+    }
+    const cleanQuery = sanitizeUntrustedInput(params.message).slice(0, 4000);
     if (!cleanQuery) {
       throw new Error('EMPTY_MESSAGE');
     }
@@ -250,7 +255,7 @@ export class TradeConnectAiService {
       .slice(-10)
       .map((h) => ({
         role: (h.role === 'assistant' ? 'assistant' : 'user') as AiChatTurn['role'],
-        content: sanitizeUntrustedInput(h.content),
+        content: sanitizeUntrustedInput(String(h.content || '').slice(0, 2000)),
       }))
       .filter((h) => Boolean(h.content));
 

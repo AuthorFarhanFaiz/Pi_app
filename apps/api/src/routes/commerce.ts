@@ -6,6 +6,8 @@ import { piToStroops, stroopsToPi, multiplyBpsStroops, subStroops } from '../../
 import { calculateCommission } from '../../../../packages/payment-core/src/commission-engine.ts';
 import { matchPurchaseRequestToListings } from '../../../../packages/matching-engine/src/matcher.ts';
 import { PlanTier, UserRole } from '../../../../packages/shared/src/types.ts';
+import { createGuestCheckoutToken, verifyGuestCheckoutToken } from '../../../../packages/security/src/crypto.ts';
+import { getSessionSecret } from '../config/env.ts';
 import { requireAuth, requireRole, writeAuditLog } from '../middleware/security.ts';
 
 export function createCommerceRouter(db: Database.Database): Router {
@@ -45,7 +47,7 @@ export function createCommerceRouter(db: Database.Database): Router {
          JOIN inventory i ON i.product_id = p.id
          JOIN merchants m ON m.id = p.merchant_id
          JOIN categories c ON c.id = p.category_id
-         WHERE p.is_active = 1
+         WHERE p.is_active = 1 AND m.verification_status NOT IN ('SUSPENDED', 'REJECTED')
          ORDER BY p.created_at DESC`
       )
       .all() as Array<Record<string, unknown>>;
@@ -56,7 +58,7 @@ export function createCommerceRouter(db: Database.Database): Router {
          FROM services s
          JOIN merchants m ON m.id = s.merchant_id
          JOIN categories c ON c.id = s.category_id
-         WHERE s.is_active = 1
+         WHERE s.is_active = 1 AND m.verification_status NOT IN ('SUSPENDED', 'REJECTED')
          ORDER BY s.created_at DESC`
       )
       .all() as Array<Record<string, unknown>>;
@@ -159,7 +161,7 @@ export function createCommerceRouter(db: Database.Database): Router {
 
     const requestId = `req_${crypto.randomUUID().replace(/-/g, '')}`;
 
-    // Gather genuine active listings to match against
+    // Gather genuine active listings from active merchants to match against
     const productRows = db
       .prepare(
         `SELECT p.id, p.merchant_id, p.category_id, p.title, p.description, p.price_stroops, p.delivery_regions_json,
@@ -167,7 +169,7 @@ export function createCommerceRouter(db: Database.Database): Router {
          FROM products p
          JOIN inventory i ON i.product_id = p.id
          JOIN merchants m ON m.id = p.merchant_id
-         WHERE p.is_active = 1`
+         WHERE p.is_active = 1 AND m.verification_status NOT IN ('SUSPENDED', 'REJECTED')`
       )
       .all() as Array<Record<string, unknown>>;
 
@@ -177,7 +179,7 @@ export function createCommerceRouter(db: Database.Database): Router {
                 m.verification_status, m.reputation_avg_x100
          FROM services s
          JOIN merchants m ON m.id = s.merchant_id
-         WHERE s.is_active = 1`
+         WHERE s.is_active = 1 AND m.verification_status NOT IN ('SUSPENDED', 'REJECTED')`
       )
       .all() as Array<Record<string, unknown>>;
 
@@ -381,10 +383,20 @@ export function createCommerceRouter(db: Database.Database): Router {
         return res.status(400).json({ error: 'EXTERNAL_ORDER_DETAILS_REQUIRED' });
       }
       merchantId = req.auth.merchantId;
-      const merch = db.prepare('SELECT plan_tier, custom_fee_bps FROM merchants WHERE id = ?').get(merchantId) as {
-        plan_tier: PlanTier;
-        custom_fee_bps: number | null;
-      };
+      const merch = db.prepare('SELECT plan_tier, custom_fee_bps, verification_status FROM merchants WHERE id = ?').get(merchantId) as
+        | {
+            plan_tier: PlanTier;
+            custom_fee_bps: number | null;
+            verification_status: string;
+          }
+        | undefined;
+      if (!merch) return res.status(404).json({ error: 'MERCHANT_NOT_FOUND' });
+      if (merch.verification_status === 'SUSPENDED' || merch.verification_status === 'REJECTED') {
+        return res.status(403).json({
+          error: 'MERCHANT_UNAVAILABLE',
+          message: 'This merchant account is currently suspended or unavailable.',
+        });
+      }
       planTier = merch.plan_tier;
       customFeeBps = merch.custom_fee_bps;
       unitPriceStroops = piToStroops(d.externalAmountPi);
@@ -394,7 +406,7 @@ export function createCommerceRouter(db: Database.Database): Router {
       if (!d.listingId) return res.status(400).json({ error: 'LISTING_ID_REQUIRED' });
       const prod = db
         .prepare(
-          `SELECT p.*, i.quantity_available, m.plan_tier, m.custom_fee_bps
+          `SELECT p.*, i.quantity_available, m.plan_tier, m.custom_fee_bps, m.verification_status
            FROM products p
            JOIN inventory i ON i.product_id = p.id
            JOIN merchants m ON m.id = p.merchant_id
@@ -403,6 +415,12 @@ export function createCommerceRouter(db: Database.Database): Router {
         .get(d.listingId) as Record<string, unknown> | undefined;
 
       if (!prod) return res.status(404).json({ error: 'PRODUCT_NOT_FOUND' });
+      if (prod.verification_status === 'SUSPENDED' || prod.verification_status === 'REJECTED') {
+        return res.status(403).json({
+          error: 'MERCHANT_UNAVAILABLE',
+          message: 'This merchant account is currently suspended or unavailable.',
+        });
+      }
       if (Number(prod.quantity_available) < d.quantity) {
         return res.status(409).json({ error: 'INSUFFICIENT_INVENTORY', message: 'Requested quantity exceeds available inventory' });
       }
@@ -419,7 +437,7 @@ export function createCommerceRouter(db: Database.Database): Router {
       if (!d.listingId) return res.status(400).json({ error: 'LISTING_ID_REQUIRED' });
       const srv = db
         .prepare(
-          `SELECT s.*, m.plan_tier, m.custom_fee_bps
+          `SELECT s.*, m.plan_tier, m.custom_fee_bps, m.verification_status
            FROM services s
            JOIN merchants m ON m.id = s.merchant_id
            WHERE s.id = ? AND s.is_active = 1`
@@ -427,6 +445,12 @@ export function createCommerceRouter(db: Database.Database): Router {
         .get(d.listingId) as Record<string, unknown> | undefined;
 
       if (!srv) return res.status(404).json({ error: 'SERVICE_NOT_FOUND' });
+      if (srv.verification_status === 'SUSPENDED' || srv.verification_status === 'REJECTED') {
+        return res.status(403).json({
+          error: 'MERCHANT_UNAVAILABLE',
+          message: 'This merchant account is currently suspended or unavailable.',
+        });
+      }
 
       merchantId = String(srv.merchant_id);
       planTier = srv.plan_tier as PlanTier;
@@ -495,6 +519,8 @@ export function createCommerceRouter(db: Database.Database): Router {
       .prepare('SELECT id, business_name, verification_status, country, support_email FROM merchants WHERE id = ?')
       .get(merchantId);
 
+    const guestCheckoutToken = createGuestCheckoutToken(orderId, merchantId, getSessionSecret());
+
     return res.status(201).json({
       order: {
         id: orderId,
@@ -510,6 +536,7 @@ export function createCommerceRouter(db: Database.Database): Router {
         netSellerPi: commission.netSellerPi,
         effectiveRateBps: commission.effectiveRateBps,
         status: 'AWAITING_PAYMENT',
+        guestCheckoutToken,
         merchant: merchantInfo,
       },
     });
@@ -527,40 +554,55 @@ export function createCommerceRouter(db: Database.Database): Router {
 
     if (!order) return res.status(404).json({ error: 'ORDER_NOT_FOUND' });
 
+    const rawGuestToken =
+      (typeof req.headers['x-guest-checkout-token'] === 'string'
+        ? req.headers['x-guest-checkout-token'].trim()
+        : undefined) ||
+      (typeof req.query.guestCheckoutToken === 'string'
+        ? req.query.guestCheckoutToken.trim()
+        : undefined);
+    const guestCheck = verifyGuestCheckoutToken(rawGuestToken, String(order.id), getSessionSecret());
+
+    const isAuthorizedDetailViewer =
+      guestCheck.valid ||
+      (Boolean(req.auth) &&
+        (req.auth!.role === UserRole.ADMIN ||
+          req.auth!.role === UserRole.SUPER_ADMIN ||
+          (req.auth!.merchantId && req.auth!.merchantId === String(order.merchant_id)) ||
+          (order.buyer_user_id && req.auth!.userId === String(order.buyer_user_id)) ||
+          (!order.buyer_user_id &&
+            order.buyer_email &&
+            String(order.buyer_email).toLowerCase() === req.auth!.email.toLowerCase())));
+
+    if (!isAuthorizedDetailViewer) {
+      if (!req.auth) {
+        return res.status(401).json({
+          error: 'AUTHENTICATION_OR_CHECKOUT_TOKEN_REQUIRED',
+          message: 'Sign in or provide a valid guest checkout token to view order details.',
+        });
+      }
+      return res.status(403).json({
+        error: 'FORBIDDEN',
+        message: 'You do not have permission to view this order.',
+      });
+    }
+
     const items = db.prepare('SELECT * FROM order_items WHERE order_id = ?').all(String(order.id));
     const payment = db.prepare('SELECT * FROM payments WHERE order_id = ? ORDER BY created_at DESC LIMIT 1').get(String(order.id)) as Record<string, unknown> | undefined;
 
-    const isAuthorizedDetailViewer =
-      Boolean(req.auth) &&
-      (req.auth!.role === UserRole.ADMIN ||
-        req.auth!.role === UserRole.SUPER_ADMIN ||
-        (req.auth!.merchantId && req.auth!.merchantId === String(order.merchant_id)) ||
-        (order.buyer_user_id && req.auth!.userId === String(order.buyer_user_id)) ||
-        String(order.buyer_email || '').toLowerCase() === req.auth!.email.toLowerCase());
-
-    const safeOrder = { ...order };
-    const safePayment = payment ? { ...payment } : null;
-    if (!isAuthorizedDetailViewer) {
-      delete safeOrder.buyer_email;
-      delete safeOrder.buyer_user_id;
-      if (safePayment) {
-        delete safePayment.payer_pi_uid;
-      }
-    }
-
     return res.json({
       order: {
-        ...safeOrder,
+        ...order,
         subtotalPi: stroopsToPi(Number(order.subtotal_stroops)),
         discountPi: stroopsToPi(Number(order.discount_stroops)),
         serviceFeePi: stroopsToPi(Number(order.service_fee_stroops)),
         totalPi: stroopsToPi(Number(order.total_stroops)),
       },
       items,
-      payment: safePayment
+      payment: payment
         ? {
-            ...safePayment,
-            amountPi: stroopsToPi(Number(payment!.amount_stroops)),
+            ...payment,
+            amountPi: stroopsToPi(Number(payment.amount_stroops)),
           }
         : null,
     });

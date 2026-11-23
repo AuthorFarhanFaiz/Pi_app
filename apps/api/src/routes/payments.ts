@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import { Router, type Request } from 'express';
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
@@ -8,10 +8,17 @@ import { calculateCommission } from '../../../../packages/payment-core/src/commi
 import { stroopsToPi } from '../../../../packages/payment-core/src/decimal-money.ts';
 import { evaluateTransactionRisk } from '../../../../packages/security/src/risk-engine.ts';
 import {
+  hmacSha256Hex,
+  isSafeEvidenceRefOrUrl,
+  timingSafeStringEqual,
+  verifyGuestCheckoutToken,
+} from '../../../../packages/security/src/crypto.ts';
+import {
   MerchantVerificationStatus,
   PaymentStatus,
   PlanTier,
 } from '../../../../packages/shared/src/types.ts';
+import { getSessionSecret } from '../config/env.ts';
 import {
   checkHighValueWebAuthnRequirement,
   requireAuth,
@@ -41,7 +48,7 @@ export function createPaymentsRouter(
     };
   }
 
-  function hasApiKeyMerchantMismatch(req: Express.Request, targetMerchantId: string): boolean {
+  function hasApiKeyMerchantMismatch(req: Request, targetMerchantId: string): boolean {
     return (
       Boolean(req.auth) &&
       req.auth!.authType === 'API_KEY' &&
@@ -50,7 +57,7 @@ export function createPaymentsRouter(
     );
   }
 
-  function hasBuyerSessionOrderMismatch(req: Express.Request, order: Record<string, unknown>): boolean {
+  function hasBuyerSessionOrderMismatch(req: Request, order: Record<string, unknown>): boolean {
     if (!req.auth || req.auth.authType !== 'SESSION' || req.auth.role !== 'BUYER') {
       return false;
     }
@@ -65,6 +72,101 @@ export function createPaymentsRouter(
       return true;
     }
     return false;
+  }
+
+  function extractGuestCheckoutToken(req: Request): string {
+    return (
+      (typeof req.headers['x-guest-checkout-token'] === 'string'
+        ? req.headers['x-guest-checkout-token'].trim()
+        : '') ||
+      (typeof req.query.guestCheckoutToken === 'string' ? req.query.guestCheckoutToken.trim() : '')
+    );
+  }
+
+  function authorizeOrderAccess(
+    req: Request,
+    order: Record<string, unknown>,
+    options: { requireCsrfOnSession?: boolean } = {}
+  ):
+    | { authorized: true; via: 'GUEST_TOKEN' | 'AUTH' }
+    | { authorized: false; status: 401 | 403; error: string; message: string } {
+    if (hasApiKeyMerchantMismatch(req, String(order.merchant_id))) {
+      return {
+        authorized: false,
+        status: 403,
+        error: 'MERCHANT_SCOPE_MISMATCH',
+        message: 'API key is not authorized for another merchant order.',
+      };
+    }
+
+    const rawGuestToken = extractGuestCheckoutToken(req);
+    if (rawGuestToken) {
+      const tokenCheck = verifyGuestCheckoutToken(rawGuestToken, String(order.id), getSessionSecret());
+      if (tokenCheck.valid) {
+        return { authorized: true, via: 'GUEST_TOKEN' };
+      }
+    }
+
+    if (!req.auth) {
+      if (rawGuestToken) {
+        return {
+          authorized: false,
+          status: 401,
+          error: 'INVALID_CHECKOUT_TOKEN',
+          message: 'Guest checkout token is invalid or expired.',
+        };
+      }
+      return {
+        authorized: false,
+        status: 401,
+        error: 'AUTHENTICATION_OR_CHECKOUT_TOKEN_REQUIRED',
+        message: 'Authentication or a valid checkout token is required for this order.',
+      };
+    }
+
+    if (options.requireCsrfOnSession && req.auth.authType === 'SESSION') {
+      const csrfHeader = typeof req.headers['x-csrf-token'] === 'string' ? req.headers['x-csrf-token'] : '';
+      if (!csrfHeader || !req.auth.csrfToken || !timingSafeStringEqual(csrfHeader, req.auth.csrfToken)) {
+        return {
+          authorized: false,
+          status: 403,
+          error: 'CSRF_VALIDATION_FAILED',
+          message: 'Invalid or missing X-CSRF-Token header',
+        };
+      }
+      if (req.auth.sessionId && csrfHeader.includes('.')) {
+        const [nonce, sig] = csrfHeader.split('.');
+        const expectedSig = hmacSha256Hex(getSessionSecret(), `${req.auth.sessionId}.${nonce}`).slice(0, 32);
+        if (!sig || !timingSafeStringEqual(sig, expectedSig)) {
+          return {
+            authorized: false,
+            status: 403,
+            error: 'CSRF_VALIDATION_FAILED',
+            message: 'Session CSRF signature verification failed',
+          };
+        }
+      }
+    }
+
+    const isOwner =
+      req.auth.role === 'ADMIN' ||
+      req.auth.role === 'SUPER_ADMIN' ||
+      (req.auth.merchantId && req.auth.merchantId === String(order.merchant_id)) ||
+      (order.buyer_user_id && String(order.buyer_user_id) === req.auth.userId) ||
+      (!order.buyer_user_id &&
+        order.buyer_email &&
+        String(order.buyer_email).toLowerCase() === req.auth.email.toLowerCase());
+
+    if (!isOwner || hasBuyerSessionOrderMismatch(req, order)) {
+      return {
+        authorized: false,
+        status: 403,
+        error: 'FORBIDDEN',
+        message: 'Order belongs to another buyer or merchant account.',
+      };
+    }
+
+    return { authorized: true, via: 'AUTH' };
   }
 
   function validateLivePiPaymentDto(
@@ -137,14 +239,6 @@ export function createPaymentsRouter(
       (typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'] : '') ||
       `idem_${orderId}_${piPaymentId}`;
 
-    // Idempotency return if already processed
-    const existingIdem = db
-      .prepare('SELECT response_status, response_body_json FROM idempotency_keys WHERE idempotency_key = ?')
-      .get(idempotencyKey) as { response_status: number; response_body_json: string } | undefined;
-    if (existingIdem) {
-      return res.status(existingIdem.response_status).json(JSON.parse(existingIdem.response_body_json));
-    }
-
     const order = db
       .prepare(
         `SELECT o.*, m.verification_status, m.created_at as merchant_created_at
@@ -155,14 +249,27 @@ export function createPaymentsRouter(
       .get(orderId, orderId) as Record<string, unknown> | undefined;
 
     if (!order) return res.status(404).json({ error: 'ORDER_NOT_FOUND' });
-    if (hasApiKeyMerchantMismatch(req, String(order.merchant_id))) {
-      return res.status(403).json({ error: 'MERCHANT_SCOPE_MISMATCH', message: 'API key is not authorized for another merchant order.' });
+    const authz = authorizeOrderAccess(req, order, { requireCsrfOnSession: true });
+    if (!authz.authorized) {
+      return res.status(authz.status).json({ error: authz.error, message: authz.message });
     }
-    if (hasBuyerSessionOrderMismatch(req, order)) {
-      return res.status(403).json({ error: 'FORBIDDEN', message: 'Order belongs to another buyer account.' });
+
+    // Idempotency return if already processed (strictly after order authorization)
+    const existingIdem = db
+      .prepare('SELECT response_status, response_body_json FROM idempotency_keys WHERE idempotency_key = ?')
+      .get(idempotencyKey) as { response_status: number; response_body_json: string } | undefined;
+    if (existingIdem) {
+      return res.status(existingIdem.response_status).json(JSON.parse(existingIdem.response_body_json));
     }
+
     if (order.status === 'PAID' || order.status === 'FULFILLED') {
       return res.status(409).json({ error: 'ORDER_ALREADY_PAID', message: 'Order has already been paid' });
+    }
+    if (!['AWAITING_PAYMENT', 'PENDING'].includes(String(order.status))) {
+      return res.status(409).json({
+        error: 'ORDER_NOT_PAYABLE',
+        message: `Order status "${String(order.status)}" is not payable.`,
+      });
     }
 
     const duplicatePayment = db
@@ -170,6 +277,38 @@ export function createPaymentsRouter(
       .get(piPaymentId);
     if (duplicatePayment) {
       return res.status(409).json({ error: 'DUPLICATE_PI_PAYMENT_ID' });
+    }
+
+    const activeOrderPayment = db
+      .prepare(
+        `SELECT id, status FROM payments
+         WHERE order_id = ?
+           AND ((status = 'PENDING' AND expires_at > datetime('now')) OR status IN ('APPROVED', 'COMPLETED'))
+         LIMIT 1`
+      )
+      .get(String(order.id)) as { id: string; status: string } | undefined;
+    if (activeOrderPayment) {
+      return res.status(409).json({
+        error: 'ACTIVE_PAYMENT_EXISTS',
+        message: 'An active or completed payment already exists for this order.',
+      });
+    }
+
+    const orderProductItems = db
+      .prepare(
+        `SELECT oi.item_id, oi.quantity, i.quantity_available
+         FROM order_items oi
+         LEFT JOIN inventory i ON i.product_id = oi.item_id
+         WHERE oi.order_id = ? AND oi.item_type = 'PRODUCT'`
+      )
+      .all(String(order.id)) as Array<{ item_id: string | null; quantity: number; quantity_available: number | null }>;
+    for (const item of orderProductItems) {
+      if (item.item_id && Number(item.quantity_available ?? -1) < Number(item.quantity)) {
+        return res.status(409).json({
+          error: 'INSUFFICIENT_INVENTORY',
+          message: 'Requested quantity exceeds available inventory',
+        });
+      }
     }
 
     const webauthnCheck = checkHighValueWebAuthnRequirement(db, req.auth, Number(order.total_stroops));
@@ -315,8 +454,12 @@ export function createPaymentsRouter(
       .get(parsed.data.piPaymentId) as Record<string, unknown> | undefined;
 
     if (!payment) return res.status(404).json({ error: 'PAYMENT_NOT_FOUND' });
-    if (hasApiKeyMerchantMismatch(req, String(payment.merchant_id))) {
-      return res.status(403).json({ error: 'MERCHANT_SCOPE_MISMATCH' });
+    const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(String(payment.order_id)) as Record<string, unknown> | undefined;
+    if (!order) return res.status(404).json({ error: 'ORDER_NOT_FOUND' });
+
+    const authz = authorizeOrderAccess(req, order, { requireCsrfOnSession: true });
+    if (!authz.authorized) {
+      return res.status(authz.status).json({ error: authz.error, message: authz.message });
     }
 
     // Idempotent if already approved
@@ -394,8 +537,14 @@ export function createPaymentsRouter(
       .get(piPaymentId) as Record<string, unknown> | undefined;
 
     if (!payment) return res.status(404).json({ error: 'PAYMENT_NOT_FOUND' });
-    if (hasApiKeyMerchantMismatch(req, String(payment.merchant_id))) {
-      return res.status(403).json({ error: 'MERCHANT_SCOPE_MISMATCH' });
+    const order = db
+      .prepare('SELECT * FROM orders WHERE id = ?')
+      .get(String(payment.order_id)) as Record<string, unknown> | undefined;
+    if (!order) return res.status(404).json({ error: 'ORDER_NOT_FOUND' });
+
+    const authz = authorizeOrderAccess(req, order, { requireCsrfOnSession: true });
+    if (!authz.authorized) {
+      return res.status(authz.status).json({ error: authz.error, message: authz.message });
     }
 
     // Prevent txid substitution / reuse across different payments
@@ -423,19 +572,37 @@ export function createPaymentsRouter(
 
     try {
       assertValidPaymentTransition(payment.status as PaymentStatus, PaymentStatus.COMPLETED);
+
+      const merchant = db
+        .prepare('SELECT * FROM merchants WHERE id = ?')
+        .get(String(payment.merchant_id)) as Record<string, unknown> | undefined;
+      if (!merchant) {
+        return res.status(404).json({ error: 'MERCHANT_NOT_FOUND', message: 'Merchant account not found for payment.' });
+      }
+
+      const productItems = db
+        .prepare(
+          `SELECT oi.item_id, oi.quantity, i.quantity_available
+           FROM order_items oi
+           LEFT JOIN inventory i ON i.product_id = oi.item_id
+           WHERE oi.order_id = ? AND oi.item_type = 'PRODUCT'`
+        )
+        .all(String(order.id)) as Array<{ item_id: string | null; quantity: number; quantity_available: number | null }>;
+      for (const item of productItems) {
+        if (item.item_id && Number(item.quantity_available ?? -1) < Number(item.quantity)) {
+          return res.status(409).json({
+            error: 'INSUFFICIENT_INVENTORY',
+            message: 'Insufficient product inventory to complete this order.',
+          });
+        }
+      }
+
       const piDto = await piClient.completePayment(piPaymentId, txid);
       validateLivePiPaymentDto(piDto, piPaymentId, Number(payment.amount_stroops), txid);
 
       if (!piDto.status.developer_completed || !piDto.status.transaction_verified) {
         throw new Error('Pi Platform did not verify completion and blockchain transaction');
       }
-
-      const order = db
-        .prepare('SELECT * FROM orders WHERE id = ?')
-        .get(String(payment.order_id)) as Record<string, unknown>;
-      const merchant = db
-        .prepare('SELECT * FROM merchants WHERE id = ?')
-        .get(String(payment.merchant_id)) as Record<string, unknown>;
 
       const monthlyVolRow = db
         .prepare(
@@ -475,15 +642,20 @@ export function createPaymentsRouter(
           "UPDATE orders SET status = 'PAID', updated_at = datetime('now') WHERE id = ?"
         ).run(String(order.id));
 
-        // Decrement inventory for product order items
+        // Decrement inventory atomically without allowing negative balances
         const items = db
           .prepare("SELECT item_id, quantity FROM order_items WHERE order_id = ? AND item_type = 'PRODUCT'")
           .all(String(order.id)) as Array<{ item_id: string | null; quantity: number }>;
         for (const item of items) {
           if (item.item_id) {
-            db.prepare(
-              'UPDATE inventory SET quantity_available = MAX(0, quantity_available - ?), updated_at = datetime(\'now\') WHERE product_id = ?'
-            ).run(item.quantity, item.item_id);
+            const invRes = db
+              .prepare(
+                "UPDATE inventory SET quantity_available = quantity_available - ?, updated_at = datetime('now') WHERE product_id = ? AND quantity_available >= ?"
+              )
+              .run(item.quantity, item.item_id, item.quantity);
+            if (invRes.changes === 0) {
+              throw new Error('INSUFFICIENT_INVENTORY: Insufficient product inventory to complete this order.');
+            }
           }
         }
 
@@ -578,9 +750,19 @@ export function createPaymentsRouter(
         },
       });
     } catch (err) {
-      return res.status(400).json({
-        error: 'PAYMENT_COMPLETION_FAILED',
-        message: err instanceof Error ? err.message : 'Completion error',
+      const msg = err instanceof Error ? err.message : 'Completion error';
+      const isConflict =
+        msg.includes('CHECK constraint failed') ||
+        msg.includes('UNIQUE constraint failed') ||
+        msg.includes('INSUFFICIENT_INVENTORY') ||
+        msg.includes('Race condition prevented');
+      return res.status(isConflict ? 409 : 400).json({
+        error: msg.includes('INSUFFICIENT_INVENTORY') || msg.includes('CHECK constraint failed')
+          ? 'INSUFFICIENT_INVENTORY'
+          : 'PAYMENT_COMPLETION_FAILED',
+        message: msg.includes('INSUFFICIENT_INVENTORY') || msg.includes('CHECK constraint failed')
+          ? 'Insufficient product inventory to complete this order.'
+          : msg,
       });
     }
   });
@@ -592,8 +774,13 @@ export function createPaymentsRouter(
 
     const payment = db.prepare('SELECT * FROM payments WHERE pi_payment_id = ?').get(parsed.data.piPaymentId) as Record<string, unknown> | undefined;
     if (!payment) return res.status(404).json({ error: 'PAYMENT_NOT_FOUND' });
-    if (hasApiKeyMerchantMismatch(req, String(payment.merchant_id))) {
-      return res.status(403).json({ error: 'MERCHANT_SCOPE_MISMATCH' });
+
+    const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(String(payment.order_id)) as Record<string, unknown> | undefined;
+    if (!order) return res.status(404).json({ error: 'ORDER_NOT_FOUND' });
+
+    const authz = authorizeOrderAccess(req, order, { requireCsrfOnSession: true });
+    if (!authz.authorized) {
+      return res.status(authz.status).json({ error: authz.error, message: authz.message });
     }
 
     try {
@@ -940,8 +1127,15 @@ export function createPaymentsRouter(
       .get(req.params.piPaymentId, req.params.piPaymentId) as Record<string, unknown> | undefined;
 
     if (!payment) return res.status(404).json({ error: 'PAYMENT_NOT_FOUND' });
-    if (hasApiKeyMerchantMismatch(req, String(payment.merchant_id))) {
-      return res.status(403).json({ error: 'MERCHANT_SCOPE_MISMATCH' });
+
+    const authz = authorizeOrderAccess(req, {
+      id: payment.order_id,
+      merchant_id: payment.merchant_id,
+      buyer_user_id: payment.buyer_user_id,
+      buyer_email: payment.buyer_email,
+    });
+    if (!authz.authorized) {
+      return res.status(authz.status).json({ error: authz.error, message: authz.message });
     }
 
     const events = db
@@ -1120,10 +1314,15 @@ export function createPaymentsRouter(
       });
     }
     for (const ref of parsed.data.evidenceUrls || []) {
-      if (ref.trim()) {
+      const trimmed = ref.trim();
+      if (trimmed) {
+        const urlCheck = isSafeEvidenceRefOrUrl(trimmed);
+        if (!urlCheck.valid) {
+          return res.status(400).json({ error: 'INVALID_EVIDENCE_URL', message: urlCheck.reason });
+        }
         evidenceItems.push({
           type: 'SUPPORTING_REFERENCE',
-          content: ref.trim(),
+          content: trimmed,
           submittedAt: nowIso,
         });
       }

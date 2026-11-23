@@ -394,3 +394,99 @@ export function reencryptSecret(encoded: string): string | null {
   if (plaintext === null) return null;
   return encryptSecret(plaintext);
 }
+
+export const AUTHORIZED_SUPER_ADMIN_EMAIL = 'author.farhanfaiz@gmail.com';
+
+export function isSafeHttpUrl(rawUrl: string): { valid: boolean; reason?: string } {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return { valid: false, reason: 'Invalid URL syntax.' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { valid: false, reason: 'Only http:// and https:// URLs are allowed.' };
+  }
+  if (parsed.username || parsed.password) {
+    return { valid: false, reason: 'URLs must not contain embedded credentials.' };
+  }
+  return { valid: true };
+}
+
+export function isSafeEvidenceRefOrUrl(rawValue: string): { valid: boolean; reason?: string } {
+  const trimmed = rawValue.trim();
+  if (!trimmed) return { valid: true };
+  if (trimmed.startsWith('//') || trimmed.startsWith('\\\\')) {
+    return { valid: false, reason: 'Protocol-relative evidence URLs are not allowed.' };
+  }
+  const compact = trimmed.replace(/[\s\u0000-\u001f]+/g, '');
+  const schemeMatch = compact.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):/);
+  if (schemeMatch) {
+    const scheme = schemeMatch[1].toLowerCase();
+    if (scheme !== 'http' && scheme !== 'https') {
+      return { valid: false, reason: `Unsafe URL scheme "${scheme}:" is not allowed in evidence references.` };
+    }
+    return isSafeHttpUrl(trimmed);
+  }
+  return { valid: true };
+}
+
+export function createGuestCheckoutToken(
+  orderId: string,
+  merchantId: string,
+  secret: string,
+  ttlMs = 24 * 60 * 60 * 1000
+): string {
+  const payloadB64 = Buffer.from(
+    JSON.stringify({
+      orderId,
+      merchantId,
+      exp: Date.now() + ttlMs,
+    }),
+    'utf8'
+  ).toString('base64url');
+  const sigHex = hmacSha256Hex(secret, `gct.v1.${payloadB64}`);
+  return `gct_${payloadB64}.${sigHex}`;
+}
+
+export function verifyGuestCheckoutToken(
+  token: string | undefined | null,
+  expectedOrderId: string,
+  secret: string
+): { valid: boolean; orderId?: string; merchantId?: string } {
+  if (!token || typeof token !== 'string' || !token.startsWith('gct_')) {
+    return { valid: false };
+  }
+  const body = token.slice(4);
+  const dotIdx = body.indexOf('.');
+  if (dotIdx <= 0) return { valid: false };
+  const payloadB64 = body.slice(0, dotIdx);
+  const sigHex = body.slice(dotIdx + 1);
+  if (!payloadB64 || !/^[0-9a-fA-F]{64}$/.test(sigHex)) {
+    return { valid: false };
+  }
+
+  try {
+    const expectedSig = hmacSha256Hex(secret, `gct.v1.${payloadB64}`);
+    const actualBuf = Buffer.from(sigHex.toLowerCase(), 'hex');
+    const expectedBuf = Buffer.from(expectedSig.toLowerCase(), 'hex');
+    if (actualBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(actualBuf, expectedBuf)) {
+      return { valid: false };
+    }
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      orderId?: string;
+      merchantId?: string;
+      exp?: number;
+    };
+    if (!parsed.orderId || typeof parsed.exp !== 'number' || parsed.exp < Date.now()) {
+      return { valid: false };
+    }
+    if (parsed.orderId !== expectedOrderId) {
+      return { valid: false };
+    }
+    return { valid: true, orderId: parsed.orderId, merchantId: parsed.merchantId };
+  } catch {
+    return { valid: false };
+  }
+}
+

@@ -86,7 +86,15 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
         return undefined;
       },
       credentials: true,
-      allowHeaders: ['Content-Type', 'Authorization', 'X-CSRF-Token', 'Idempotency-Key', 'X-Session-Passive', 'X-Request-Id'],
+      allowHeaders: [
+        'Content-Type',
+        'Authorization',
+        'X-CSRF-Token',
+        'Idempotency-Key',
+        'X-Session-Passive',
+        'X-Request-Id',
+        'X-Guest-Checkout-Token',
+      ],
       allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     });
     return corsMiddleware(c, next);

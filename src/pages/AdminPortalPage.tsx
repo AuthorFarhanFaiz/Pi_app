@@ -39,7 +39,19 @@ import {
   type ChainVerificationResult,
 } from '../lib/portal-types';
 
-type AdminTab = 'kyb' | 'disputes' | 'compliance' | 'environment' | 'audit';
+type AdminTab = 'kyb' | 'disputes' | 'compliance' | 'users' | 'environment' | 'audit';
+
+interface GovernanceUserRow {
+  id: string;
+  email: string;
+  full_name: string;
+  role: 'BUYER' | 'MERCHANT' | 'ADMIN' | 'SUPER_ADMIN';
+  email_verified: number;
+  mfa_enabled: number;
+  created_at: string;
+  merchant_id: string | null;
+  business_name: string | null;
+}
 
 interface ConfigDiagnostics {
   overallReady: boolean;
@@ -112,6 +124,7 @@ export function AdminDashboardPage({
   const normalizedInitialTab: AdminTab =
     initialTab === 'disputes' ||
     initialTab === 'compliance' ||
+    initialTab === 'users' ||
     initialTab === 'environment' ||
     initialTab === 'audit'
       ? initialTab
@@ -124,6 +137,10 @@ export function AdminDashboardPage({
   const [msg, setMsg] = useState('');
   const [disputeNote, setDisputeNote] = useState<Record<string, string>>({});
   const [settingReason, setSettingReason] = useState('Routine compliance governance update');
+  const [stepUpMfaCode, setStepUpMfaCode] = useState('');
+  const [stepUpPassword, setStepUpPassword] = useState('');
+  const [governanceUsers, setGovernanceUsers] = useState<GovernanceUserRow[]>([]);
+  const [roleReason, setRoleReason] = useState('Super Admin role governance adjustment');
   const [auditLogsState, setAuditLogsState] = useState<AuditLogEntry[]>([]);
   const [chainStatus, setChainStatus] = useState<ChainVerificationResult | null>(null);
   const [auditQuery, setAuditQuery] = useState('');
@@ -142,13 +159,18 @@ export function AdminDashboardPage({
   } | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
 
+  const isSuperAdmin = user?.role === 'SUPER_ADMIN';
+
   const loadOverview = async () => {
     setErr('');
     setLoading(true);
     try {
-      const [r, diagRes] = await Promise.all([
+      const [r, diagRes, usersRes] = await Promise.all([
         apiRequest<Record<string, unknown>>('/api/v1/admin/overview'),
         apiRequest<ConfigDiagnostics>('/api/v1/admin/config-status').catch(() => null),
+        user?.role === 'SUPER_ADMIN'
+          ? apiRequest<{ users?: GovernanceUserRow[] }>('/api/v1/admin/users').catch(() => null)
+          : Promise.resolve(null),
       ]);
       setData(r);
       setAuditLogsState(asArray<AuditLogEntry>(r.auditLogs));
@@ -157,6 +179,9 @@ export function AdminDashboardPage({
       }
       if (diagRes) {
         setConfigDiag(diagRes);
+      }
+      if (usersRes?.users) {
+        setGovernanceUsers(asArray<GovernanceUserRow>(usersRes.users));
       }
     } catch (e) {
       setErr(formatUserError(e, 'Unable to load the administration overview right now.'));
@@ -212,6 +237,7 @@ export function AdminDashboardPage({
       initialTab === 'kyb' ||
       initialTab === 'disputes' ||
       initialTab === 'compliance' ||
+      initialTab === 'users' ||
       initialTab === 'environment' ||
       initialTab === 'audit'
     ) {
@@ -339,9 +365,41 @@ export function AdminDashboardPage({
             settingReason.trim().length >= 5
               ? settingReason.trim()
               : 'Admin Console governance change',
+          ...(stepUpMfaCode.trim() ? { mfaCode: stepUpMfaCode.trim() } : {}),
+          ...(stepUpPassword ? { reauthPassword: stepUpPassword } : {}),
         }),
       });
+      setStepUpMfaCode('');
+      setStepUpPassword('');
       setMsg(`Updated setting "${key}" to "${nextValue}".`);
+      await loadOverview();
+    } catch (e) {
+      setErr(formatUserError(e));
+    }
+  };
+
+  const handleUpdateUserRole = async (
+    targetUser: GovernanceUserRow,
+    nextRole: 'BUYER' | 'ADMIN'
+  ) => {
+    setErr('');
+    setMsg('');
+    try {
+      await apiRequest(`/api/v1/admin/users/${encodeURIComponent(targetUser.id)}/role`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          role: nextRole,
+          reason:
+            roleReason.trim().length >= 5
+              ? roleReason.trim()
+              : `Role changed to ${nextRole} via Super Admin Governance`,
+          ...(stepUpMfaCode.trim() ? { mfaCode: stepUpMfaCode.trim() } : {}),
+          ...(stepUpPassword ? { reauthPassword: stepUpPassword } : {}),
+        }),
+      });
+      setStepUpMfaCode('');
+      setStepUpPassword('');
+      setMsg(`Updated ${targetUser.email} role to ${humanizeRole(nextRole)} and revoked active sessions.`);
       await loadOverview();
     } catch (e) {
       setErr(formatUserError(e));
@@ -426,6 +484,9 @@ export function AdminDashboardPage({
           },
           { id: 'disputes', label: 'Disputes', count: openDisputesCount },
           { id: 'compliance', label: 'Safety & Risk', count: openRiskCount },
+          ...(isSuperAdmin
+            ? [{ id: 'users', label: 'User Governance', count: governanceUsers.length }]
+            : []),
           { id: 'environment', label: 'Pi & Env Status' },
           { id: 'audit', label: 'Audit Trail', count: auditLogs.length },
         ]}
@@ -725,6 +786,30 @@ export function AdminDashboardPage({
                   onChange={(e) => setSettingReason(e.target.value)}
                 />
 
+                {isSuperAdmin ? (
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 rounded-md border border-[#D4AF37]/25 bg-[#0B0D12] p-3">
+                    <InputField
+                      label="Step-Up 6-Digit 2FA Code"
+                      placeholder="Required unless passkey active"
+                      value={stepUpMfaCode}
+                      onChange={(e) => setStepUpMfaCode(e.target.value)}
+                      className="font-mono"
+                    />
+                    <InputField
+                      type="password"
+                      label="Or Re-enter Account Password"
+                      placeholder="Alternative step-up confirmation"
+                      value={stepUpPassword}
+                      onChange={(e) => setStepUpPassword(e.target.value)}
+                    />
+                  </div>
+                ) : (
+                  <AlertBanner
+                    variant="warning"
+                    message="Only the verified Super Admin account with step-up confirmation can modify system safety and network controls."
+                  />
+                )}
+
                 <div className="divide-y divide-white/5 text-xs">
                   {settings.map((s) => {
                     const k = String(s.key);
@@ -847,6 +932,148 @@ export function AdminDashboardPage({
                 )}
               </Card>
             </div>
+          )}
+
+          {activeTab === 'users' && isSuperAdmin && (
+            <Card className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">
+                    Super Admin User &amp; Role Governance
+                  </h2>
+                  <p className="text-xs text-[#9AA3B5]">
+                    Promote verified Buyer accounts to Administrator or revoke Administrator access. Merchant-linked accounts and the sole Super Admin are locked.
+                  </p>
+                </div>
+                <StatusText tone="neutral">{formatInteger(governanceUsers.length)} users</StatusText>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-3 rounded-md border border-[#D4AF37]/25 bg-[#0B0D12] p-3.5">
+                <InputField
+                  label="Audit Reason"
+                  placeholder="Reason for role update (min 5 chars)"
+                  value={roleReason}
+                  onChange={(e) => setRoleReason(e.target.value)}
+                />
+                <InputField
+                  label="Step-Up 6-Digit 2FA Code"
+                  placeholder="123456 (or use active passkey)"
+                  value={stepUpMfaCode}
+                  onChange={(e) => setStepUpMfaCode(e.target.value)}
+                  className="font-mono"
+                />
+                <InputField
+                  type="password"
+                  label="Or Re-enter Password"
+                  placeholder="Confirm Super Admin password"
+                  value={stepUpPassword}
+                  onChange={(e) => setStepUpPassword(e.target.value)}
+                />
+              </div>
+
+              {governanceUsers.length === 0 ? (
+                <EmptyState
+                  title="No user records loaded"
+                  description="Click Refresh to fetch governance user accounts."
+                />
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-white/10 text-[#9AA3B5]">
+                      <tr>
+                        <th className="py-2.5 pr-4">User</th>
+                        <th className="py-2.5 pr-4">Role</th>
+                        <th className="py-2.5 pr-4">Security Status</th>
+                        <th className="py-2.5 pr-4">Linked Store</th>
+                        <th className="py-2.5 text-right">Governance</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-white/5">
+                      {governanceUsers.map((u) => {
+                        const isProtectedOwner =
+                          u.role === 'SUPER_ADMIN' ||
+                          u.email.toLowerCase() === 'author.farhanfaiz@gmail.com';
+                        const isMerchantLinked = u.role === 'MERCHANT' || Boolean(u.merchant_id);
+                        return (
+                          <tr key={u.id}>
+                            <td className="py-3 pr-4">
+                              <div className="font-medium text-[#F1F3F7]">{u.full_name}</div>
+                              <div className="font-mono text-[11px] text-[#9AA3B5]">{u.email}</div>
+                            </td>
+                            <td className="py-3 pr-4">
+                              <StatusText
+                                tone={
+                                  u.role === 'SUPER_ADMIN'
+                                    ? 'gold'
+                                    : u.role === 'ADMIN'
+                                    ? 'good'
+                                    : 'neutral'
+                                }
+                              >
+                                {humanizeRole(u.role)}
+                              </StatusText>
+                            </td>
+                            <td className="py-3 pr-4 text-[11px] text-[#9AA3B5]">
+                              {u.email_verified ? 'Email Verified' : 'Unverified'} ·{' '}
+                              {u.mfa_enabled ? '2FA Active' : '2FA Off'}
+                            </td>
+                            <td className="py-3 pr-4 text-[#9AA3B5]">
+                              {u.business_name || '—'}
+                            </td>
+                            <td className="py-3 text-right whitespace-nowrap">
+                              {isProtectedOwner ? (
+                                <span className="font-mono text-[11px] text-[#D4AF37]">
+                                  Owner Locked
+                                </span>
+                              ) : isMerchantLinked ? (
+                                <span className="font-mono text-[11px] text-[#7E8799]">
+                                  Merchant Locked
+                                </span>
+                              ) : u.role === 'ADMIN' ? (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="danger"
+                                  onClick={() =>
+                                    setConfirmState({
+                                      open: true,
+                                      title: 'Revoke Administrator Role',
+                                      message: `Demote ${u.email} from Administrator to Shopper (BUYER) and sign out their active sessions?`,
+                                      confirmLabel: 'Demote to Shopper',
+                                      danger: true,
+                                      action: () => handleUpdateUserRole(u, 'BUYER'),
+                                    })
+                                  }
+                                >
+                                  Demote to Buyer
+                                </Button>
+                              ) : (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="secondary"
+                                  onClick={() =>
+                                    setConfirmState({
+                                      open: true,
+                                      title: 'Grant Administrator Role',
+                                      message: `Promote ${u.email} to Administrator (ADMIN) and refresh their active sessions?`,
+                                      confirmLabel: 'Promote to Admin',
+                                      action: () => handleUpdateUserRole(u, 'ADMIN'),
+                                    })
+                                  }
+                                >
+                                  Promote to Admin
+                                </Button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </Card>
           )}
 
           {activeTab === 'environment' && configDiag && (

@@ -138,11 +138,16 @@ describe('Security Controls & Attack Prevention', () => {
         buyerEmail: 'sec-buyer@example.com',
       }),
     });
-    const { order: hvOrder } = (await hvOrderRes.json()) as { order: { id: string } };
+    const { order: hvOrder } = (await hvOrderRes.json()) as {
+      order: { id: string; guestCheckoutToken?: string };
+    };
 
     const blockedPayRes = await fetch(`${baseUrl}/api/v1/payments/create`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Guest-Checkout-Token': hvOrder.guestCheckoutToken || '',
+      },
       body: JSON.stringify({
         orderId: hvOrder.id,
         piPaymentId: `pi_hv_${crypto.randomBytes(4).toString('hex')}`,
@@ -312,21 +317,25 @@ describe('Security Controls & Attack Prevention', () => {
         buyerEmail: 'owner-buyer@example.com',
       }),
     });
-    const { order } = (await orderRes.json()) as { order: { id: string } };
+    const { order } = (await orderRes.json()) as { order: { id: string; guestCheckoutToken?: string } };
+    const guestHeaders = {
+      'Content-Type': 'application/json',
+      'X-Guest-Checkout-Token': order.guestCheckoutToken || '',
+    };
     const piPid = `pi_ref_${crypto.randomBytes(4).toString('hex')}`;
     await fetch(`${baseUrl}/api/v1/payments/create`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: guestHeaders,
       body: JSON.stringify({ orderId: order.id, piPaymentId: piPid }),
     });
     await fetch(`${baseUrl}/api/v1/payments/approve`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: guestHeaders,
       body: JSON.stringify({ piPaymentId: piPid }),
     });
     await fetch(`${baseUrl}/api/v1/payments/complete`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: guestHeaders,
       body: JSON.stringify({ piPaymentId: piPid, txid: `tx_ref_${crypto.randomBytes(8).toString('hex')}` }),
     });
 
@@ -582,7 +591,6 @@ describe('Security Controls & Attack Prevention', () => {
     }).toThrow(/IMMUTABLE_AUDIT_LOG/);
 
     // Verify full chain integrity via Admin /audit-logs endpoint
-    // Create/promote an admin or use ADMIN_BOOTSTRAP (or direct admin role on test DB)
     const adminRes = await fetch(`${baseUrl}/api/v1/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -595,7 +603,7 @@ describe('Security Controls & Attack Prevention', () => {
     });
     const adminCookie = adminRes.headers.get('set-cookie')!;
     const adminJson = (await adminRes.json()) as { user: { id: string } };
-    db.prepare("UPDATE users SET role = 'SUPER_ADMIN' WHERE id = ?").run(adminJson.user.id);
+    db.prepare("UPDATE users SET role = 'ADMIN' WHERE id = ?").run(adminJson.user.id);
 
     const adminAuditRes = await fetch(`${baseUrl}/api/v1/admin/audit-logs`, {
       headers: { Cookie: adminCookie },
@@ -813,12 +821,18 @@ describe('Security Controls & Attack Prevention', () => {
     });
     expect(crossCreateRes.status).toBe(403);
 
+    const ownerAuthHeaders = {
+      'Content-Type': 'application/json',
+      Cookie: ownerCookie,
+      'X-CSRF-Token': ownerJson.csrfToken,
+    };
+
     const piPid = `pi_sec_${crypto.randomBytes(5).toString('hex')}`;
     expect(
       (
         await fetch(`${baseUrl}/api/v1/payments/create`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: ownerAuthHeaders,
           body: JSON.stringify({ orderId: order.id, piPaymentId: piPid }),
         })
       ).status
@@ -836,7 +850,7 @@ describe('Security Controls & Attack Prevention', () => {
       (
         await fetch(`${baseUrl}/api/v1/payments/approve`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: ownerAuthHeaders,
           body: JSON.stringify({ piPaymentId: piPid }),
         })
       ).status
@@ -845,7 +859,7 @@ describe('Security Controls & Attack Prevention', () => {
       (
         await fetch(`${baseUrl}/api/v1/payments/complete`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: ownerAuthHeaders,
           body: JSON.stringify({ piPaymentId: piPid, txid: `tx_sec_${crypto.randomBytes(10).toString('hex')}` }),
         })
       ).status
@@ -952,20 +966,31 @@ describe('Security Controls & Attack Prevention', () => {
       await new Promise<void>((resolve) => webhookReceiver.close(() => resolve()));
     }
 
-    // 4. Admin setting validation & suspended merchant risk blocking
+    // 4. Admin setting validation & suspended merchant order + risk blocking
     const adminReg = await fetch(`${baseUrl}/api/v1/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        email: 'sec-admin-settings@example.com',
+        email: 'author.farhanfaiz@gmail.com',
         password: 'AdminPassword123!',
-        fullName: 'Settings Admin',
+        fullName: 'Settings Super Admin',
         accountType: 'BUYER',
       }),
     });
     const adminCookie = adminReg.headers.get('set-cookie')!;
     const adminJson = (await adminReg.json()) as { csrfToken: string; user: { id: string } };
-    db.prepare("UPDATE users SET role = 'SUPER_ADMIN' WHERE id = ?").run(adminJson.user.id);
+    db.prepare("UPDATE users SET role = 'SUPER_ADMIN', email_verified = 1 WHERE id = ?").run(adminJson.user.id);
+
+    const adminMfaSetup = await fetch(`${baseUrl}/api/v1/auth/mfa/setup`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, 'X-CSRF-Token': adminJson.csrfToken },
+    });
+    const { secret: adminSecret } = (await adminMfaSetup.json()) as { secret: string };
+    await fetch(`${baseUrl}/api/v1/auth/mfa/enable`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie, 'X-CSRF-Token': adminJson.csrfToken },
+      body: JSON.stringify({ code: generateTotpCode(adminSecret) }),
+    });
 
     const invalidSettingRes = await fetch(`${baseUrl}/api/v1/admin/settings`, {
       method: 'PATCH',
@@ -974,11 +999,26 @@ describe('Security Controls & Attack Prevention', () => {
         key: 'pi_network_mode',
         value: 'invalid_mode',
         reason: 'Testing strict validation rejection',
+        mfaCode: generateTotpCode(adminSecret),
       }),
     });
     expect(invalidSettingRes.status).toBe(400);
 
-    // Suspend Merchant A and confirm payment creation is blocked immediately by risk engine
+    // Create order BEFORE suspension to confirm payment creation is still blocked if merchant becomes suspended
+    const ordBeforeSuspendRes = await fetch(`${baseUrl}/api/v1/commerce/orders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: ownerCookie, 'X-CSRF-Token': ownerJson.csrfToken },
+      body: JSON.stringify({
+        listingType: 'PRODUCT',
+        listingId: prodAId,
+        quantity: 1,
+        buyerEmail: 'review-owner@example.com',
+      }),
+    });
+    expect(ordBeforeSuspendRes.status).toBe(201);
+    const { order: ordBeforeSuspend } = (await ordBeforeSuspendRes.json()) as { order: { id: string } };
+
+    // Suspend Merchant A: new orders are blocked with 403 MERCHANT_UNAVAILABLE, existing orders blocked by risk engine
     const suspRes = await fetch(`${baseUrl}/api/v1/admin/merchants/${jsonA.user.merchantId}/review`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: adminCookie, 'X-CSRF-Token': adminJson.csrfToken },
@@ -996,12 +1036,13 @@ describe('Security Controls & Attack Prevention', () => {
         buyerEmail: 'review-owner@example.com',
       }),
     });
-    const { order: ord2 } = (await ord2Res.json()) as { order: { id: string } };
+    expect(ord2Res.status).toBe(403);
+    expect(((await ord2Res.json()) as { error: string }).error).toBe('MERCHANT_UNAVAILABLE');
 
     const blockedSuspendedPay = await fetch(`${baseUrl}/api/v1/payments/create`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ orderId: ord2.id, piPaymentId: `pi_susp_${crypto.randomBytes(4).toString('hex')}` }),
+      headers: ownerAuthHeaders,
+      body: JSON.stringify({ orderId: ordBeforeSuspend.id, piPaymentId: `pi_susp_${crypto.randomBytes(4).toString('hex')}` }),
     });
     expect(blockedSuspendedPay.status).toBe(403);
     const blockedBody = (await blockedSuspendedPay.json()) as { error: string; riskLevel: string };

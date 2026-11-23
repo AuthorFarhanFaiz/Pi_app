@@ -1,0 +1,1317 @@
+TRADE CONNECT PI — MASTER FINAL ENGINEERING AUDIT, FIX, SECURITY, UX, AI & PRODUCTION READINESS
+
+You are the principal software architect, senior full-stack engineer, Cloudflare infrastructure engineer, database engineer, application security engineer, Pi Network integration engineer, AI engineer, and QA lead responsible for completing TRADE CONNECT PI.
+
+Your task is to take the latest supplied repository/ZIP as the source of truth, thoroughly inspect the entire project, fix every verified issue, complete incomplete implementations, improve the product experience, run comprehensive verification, and prepare a production-quality release.
+
+This is an execution assignment, not merely a review or recommendation exercise.
+
+Do not stop after identifying problems. Implement the required fixes, test them, document the results, and continue until all safe completion gates have been met.
+
+---
+
+1. PROJECT IDENTITY AND BUSINESS OBJECTIVE
+
+Product: TRADE CONNECT PI
+
+Repository: https://github.com/AuthorFarhanFaiz/Pi_app
+
+Production Worker:
+https://pi-app.farhanfaiz-author.workers.dev/
+
+Pi Developer Portal application:
+trade-connect-pi-bcay
+
+TRADE CONNECT PI is a global commerce integration network powered by Pi Network.
+
+Its purpose is to connect existing:
+
+- WooCommerce stores.
+- E-commerce platforms.
+- Independent merchants.
+- B2B suppliers and wholesalers.
+- Freelancers and service providers.
+- Digital product sellers.
+- Retail and electronics businesses.
+- Booking and reservation providers.
+- Existing marketplaces and merchant ecosystems.
+
+IMPORTANT BUSINESS REQUIREMENT:
+
+Do not build a business model that depends on creating a completely isolated marketplace and spending money on advertising to attract its first customers.
+
+Prioritize integrations with existing platforms, merchant networks, stores, customer ecosystems, APIs, plugins, and commerce infrastructure.
+
+The product should make it easier for existing businesses to accept and use Pi payments.
+
+The platform must be internationally usable, mobile-first, understandable, secure, and professionally designed.
+
+---
+
+2. FIRST: COMPLETE REPOSITORY AUDIT
+
+Before modifying anything, inspect the entire repository.
+
+Inspect:
+
+- Every application.
+- Every package.
+- Every frontend page.
+- Every backend route.
+- Every database migration.
+- Every shared library.
+- Every payment module.
+- Every AI module.
+- Every integration.
+- Every security utility.
+- Every test.
+- Every GitHub workflow.
+- Every deployment configuration.
+- Every documentation file.
+- Every dependency and lockfile.
+
+Pay particular attention to:
+
+Frontend:
+
+- src/
+- src/pages/
+- src/components/
+- src/hooks/
+- src/lib/
+
+Worker:
+
+- apps/worker/
+- apps/worker/src/routes/
+- apps/worker/src/middleware/
+- apps/worker/src/services/
+
+Database:
+
+- database/d1/migrations/
+
+Packages:
+
+- packages/ai-core/
+- packages/pi-sdk/
+- packages/commerce-core/
+- packages/security/
+
+Integrations:
+
+- integrations/woocommerce/
+- integrations/javascript/
+- integrations/php/
+
+Infrastructure:
+
+- wrangler.toml
+- package.json
+- package-lock.json
+- .github/workflows/
+
+Documentation:
+
+- docs/
+
+These are inspection targets, not an exhaustive list. Discover all other relevant project files.
+
+Create a complete implementation inventory.
+
+Classify every important feature as:
+
+1. Implemented and verified.
+2. Implemented but requires verification.
+3. Partially implemented.
+4. Missing.
+5. Broken.
+6. Blocked by external credentials or permissions.
+7. Unsafe for production.
+
+Do not mistake the existence of a file for a working feature.
+
+Do not claim that an integration works unless its complete execution path has been verified.
+
+Preserve the existing project architecture wherever it is sound. Do not rewrite the entire project unnecessarily.
+
+---
+
+3. CRITICAL PAYMENT SECURITY FIXES
+
+Treat this section as the highest-priority engineering task.
+
+Previously identified review targets include:
+
+apps/worker/src/routes/payments.ts
+
+Inspect the complete payment lifecycle, including:
+
+- Payment creation.
+- Payment approval.
+- Payment completion.
+- Payment cancellation.
+- Pi server verification.
+- Order creation and updates.
+- Inventory updates.
+- Commission calculations.
+- Transaction ledger entries.
+- Payment events.
+- Webhook dispatch.
+- Idempotency.
+- Refunds.
+- Disputes.
+
+3.1 Authentication and authorization
+
+Review all payment endpoints.
+
+Ensure:
+
+- A user cannot approve another user's payment.
+- A user cannot complete another user's payment.
+- A user cannot cancel another user's payment.
+- Merchants cannot access another merchant's payment records.
+- Admin-only operations require explicit admin authorization.
+- Guest checkout remains supported through secure, unguessable, short-lived, properly scoped checkout authorization.
+- Payment IDs alone never grant permission to modify payment state.
+- All state transitions verify ownership and authorization.
+
+Do not break legitimate guest checkout.
+
+Implement appropriate signed or otherwise securely scoped authorization where necessary.
+
+3.2 Atomic payment completion
+
+Review the existing payment completion implementation.
+
+Previously identified risk:
+A payment may become COMPLETED before dependent order, inventory, commission, ledger, and audit operations finish.
+
+This must be corrected.
+
+Design a reliable transaction and recovery strategy.
+
+Required outcomes:
+
+- Payment completion and dependent financial records remain consistent.
+- A failed dependent write cannot leave an irrecoverably completed payment.
+- Duplicate callbacks cannot duplicate financial records.
+- Concurrent callbacks cannot produce inconsistent states.
+- Inventory cannot be oversold.
+- Commission cannot be credited twice.
+- Transaction ledger entries cannot be duplicated.
+- Failed operations can be safely retried or reconciled.
+- All important state transitions are auditable.
+
+Use D1 transactions/batches appropriately and verify the actual guarantees of the chosen Cloudflare D1 execution model.
+
+Do not assume that a sequence of separate database calls is atomic.
+
+3.3 Payment lifecycle validation
+
+Strictly validate:
+
+- Payment identifier.
+- Order identifier.
+- Buyer authorization.
+- Merchant ownership.
+- Amount.
+- Currency/unit.
+- Pi transaction identifier.
+- Network mode.
+- Payment state.
+- Expiry.
+- Idempotency key.
+- Callback authenticity.
+
+Cancelled and expired orders must not accept new payment completion.
+
+Prevent replay attacks and invalid state transitions.
+
+Do not accept client-supplied values as authoritative payment verification.
+
+3.4 Pi server verification
+
+Verify all relevant Pi Platform API v2 interactions.
+
+The backend must independently verify payment transactions with the Pi server.
+
+Do not trust frontend callbacks.
+
+Handle:
+
+- Invalid transactions.
+- Missing transactions.
+- Wrong amounts.
+- Wrong app/user references.
+- Duplicate transaction IDs.
+- Network mismatch.
+- API timeouts.
+- Retries.
+- Server errors.
+- Already-completed transactions.
+
+Never mark a payment successful merely because the browser says it succeeded.
+
+3.5 Refund and cancellation safety
+
+Refunds must:
+
+- Require authorization.
+- Be linked to a valid original payment.
+- Prevent duplicate refunds.
+- Respect original payment limits.
+- Record an immutable audit trail.
+- Handle partial and full refunds correctly if supported.
+
+Do not advertise unsupported refund functionality.
+
+---
+
+4. PI NETWORK INTEGRATION
+
+Inspect the complete Pi SDK and backend implementation.
+
+Verify:
+
+- Pi SDK initialization.
+- User authentication.
+- Access token handling.
+- Server-side API requests.
+- Payment creation.
+- Approval callback.
+- Completion callback.
+- Cancellation callback.
+- Transaction verification.
+- Testnet/mainnet separation.
+- Error handling.
+- Retry behaviour.
+
+Keep the existing safe environment configuration.
+
+MANDATORY DEFAULTS:
+
+PI_NETWORK_MODE=testnet_sandbox
+
+ENABLE_HIGH_VALUE_PAYMENTS=false
+
+ENABLE_CUSTODIAL_A2U_PAYOUTS=false
+
+Do not enable mainnet, custodial payouts, or high-value payments.
+
+Do not initiate real Pi transactions.
+
+Do not invent missing credentials.
+
+Do not ask the repository owner to paste API keys, private keys, or secrets into chat, source files, GitHub commits, or logs.
+
+Do not confuse:
+
+- Pi App ID / application identifier.
+- OAuth client ID.
+- Pi server API key.
+- Other application secrets.
+
+Keep these separate according to their actual integration requirements.
+
+Verify whether the existing sandbox configuration works without PI_APP_ID.
+
+Do not force a production-only configuration while sandbox is the intended environment.
+
+Document precisely which credentials are required for each network mode.
+
+---
+
+5. DATABASE AND D1 MIGRATIONS
+
+Inspect all migrations, including:
+
+0001_initial_schema.sql
+0002_transaction_notes.sql
+0003_favorites_and_recurring.sql
+0004_immutable_audit_webauthn_2fa.sql
+0005_idle_session_timeout.sql
+0006_webhook_secret_enc.sql
+0007_seed_reference_data.sql
+0008_ai_assistant.sql
+
+Discover any additional migrations.
+
+Verify:
+
+- Correct migration order.
+- Schema consistency.
+- Foreign keys.
+- Indexes.
+- Unique constraints.
+- Referential integrity.
+- Immutable audit protections.
+- Financial data integrity.
+- Idempotent seed data.
+- Correct integer stroops.
+- No floating-point financial calculations.
+- Proper timestamps.
+- Correct nullable/non-nullable fields.
+- Migration rollback/recovery strategy where practical.
+
+Ensure financial values use exact integer stroops or another explicitly justified exact representation.
+
+Never use floating-point numbers for financial accounting.
+
+5.1 AI database migration
+
+Verify migration 0008.
+
+Ensure:
+
+- ai_conversations table is correctly created.
+- ai_messages table is correctly created.
+- Foreign keys and indexes are correct.
+- User conversations are isolated.
+- Guest conversation access is limited.
+- Conversation history cannot be accessed by another account.
+- Retention and deletion policies are documented.
+- Database migrations remain compatible with existing data.
+
+Do not assume remote D1 has applied a migration merely because the migration exists in GitHub.
+
+Provide the exact remote migration verification procedure.
+
+Do not delete existing production data.
+
+---
+
+6. DATABASE AND FINANCIAL INTEGRITY
+
+Inspect every financial workflow.
+
+Ensure:
+
+- All financial amounts are exact.
+- Payment and order records remain consistent.
+- Commission calculations are deterministic.
+- Duplicate operations are idempotent.
+- Ledger records cannot be silently altered.
+- Audit history is preserved.
+- Refunds reconcile against original transactions.
+- Inventory and purchase operations are concurrency-safe.
+- Failed operations do not leave partial financial states.
+- All critical changes are traceable.
+
+Review:
+
+- transactions
+- payments
+- orders
+- order_items
+- commissions
+- refunds
+- disputes
+- payment_events
+- audit_logs
+- idempotency_keys
+- inventory
+
+Do not introduce an unnecessary second source of truth.
+
+---
+
+7. TRADE CONNECT AI — COMPLETE THE FOUNDATION
+
+TRADE CONNECT AI must become a proper integrated assistant within the existing application.
+
+It must remain independent from Meridian AI and must not mix their credentials, knowledge bases, conversation histories, or user data.
+
+Inspect:
+
+- src/pages/AiAssistantPage.tsx
+- src/components/AiContextDrawer.tsx
+- packages/ai-core/
+- apps/worker/src/routes/ai.ts
+- database/d1/migrations/0008_ai_assistant.sql
+- All related AI documentation and tests.
+
+7.1 AI functionality
+
+The assistant should help:
+
+BUYERS:
+
+- Understand how to use the platform.
+- Discover categories.
+- Understand product information.
+- Navigate checkout.
+- Understand payment steps.
+- Understand order statuses.
+- Find relevant support documentation.
+
+MERCHANTS:
+
+- Understand store setup.
+- Understand product management.
+- Understand Pi payment integration.
+- Understand WooCommerce integration.
+- Understand commissions and transactions.
+- Understand merchant onboarding.
+- Understand platform policies.
+
+GENERAL USERS:
+
+- Understand TRADE CONNECT PI.
+- Learn how Pi payments work within the platform.
+- Find relevant guides.
+- Navigate application features.
+- Receive multilingual support.
+
+ADMIN:
+
+- Only provide information explicitly authorized for the current admin role.
+- Never reveal private user information to unauthorized users.
+
+7.2 AI truthfulness
+
+The AI must never invent:
+
+- Product prices.
+- Product availability.
+- Inventory.
+- Merchant verification.
+- Payment success.
+- Order status.
+- Refund status.
+- Pi transaction confirmations.
+- Platform statistics.
+- User account information.
+
+Use verified backend data when the question requires live platform information.
+
+Clearly distinguish:
+
+- Verified platform data.
+- Knowledge-base information.
+- General guidance.
+- Unknown or unavailable information.
+
+If the information is unavailable, say so.
+
+7.3 AI security
+
+The initial AI implementation must remain read-only.
+
+It must not:
+
+- Create orders.
+- Approve payments.
+- Complete payments.
+- Cancel payments.
+- Initiate refunds.
+- Transfer Pi.
+- Change account settings.
+- Modify merchant records.
+- Access unrestricted database queries.
+- Execute arbitrary SQL.
+- Expose API keys or secrets.
+
+Implement:
+
+- Server-side AI provider access.
+- Role-aware authorization.
+- Conversation ownership validation.
+- Input validation.
+- Rate limiting.
+- Output safety controls.
+- Provider timeout handling.
+- Token/cost limits.
+- Abuse protection.
+- Secure logging without sensitive prompts or secrets.
+- Conversation retention controls.
+
+7.4 AI provider
+
+Inspect the existing provider implementation before changing it.
+
+If Gemini is the current provider, verify the actual integration and configuration.
+
+Never expose GEMINI_API_KEY in frontend code.
+
+Read credentials only from server-side Worker secrets.
+
+If no valid provider key exists:
+
+- Keep the AI setup screen informative.
+- Return a clear unavailable/configuration response.
+- Do not pretend the AI is generating answers.
+- Do not insert fake responses.
+
+Keep the architecture provider-independent where practical.
+
+Avoid unnecessary paid services or infrastructure.
+
+7.5 AI UX
+
+Deliver:
+
+- Dedicated AI assistant page.
+- Contextual assistant drawer.
+- Conversation history.
+- New conversation.
+- Clear conversation.
+- Suggested prompts.
+- Loading state.
+- Error state.
+- Empty state.
+- Mobile-friendly chat interface.
+- Accessible controls.
+- Clear distinction between AI guidance and verified platform data.
+
+Test guest, buyer, merchant, and admin permissions separately.
+
+---
+
+8. COMPLETE UI/UX REDESIGN TO INTERNATIONAL STANDARD
+
+The application must become significantly easier to understand.
+
+Do not simply change colours or add animations.
+
+Improve the entire product information architecture.
+
+8.1 Navigation
+
+Create a clean, understandable navigation structure.
+
+Possible structure:
+
+- Home
+- Explore
+- Categories
+- Orders
+- Wallet & Payments
+- My Business
+- AI Assistant
+- Notifications
+- Account
+
+Admin features must remain separate and role-protected.
+
+Map every existing feature into an understandable location.
+
+Do not delete existing features merely to simplify navigation.
+
+Remove unnecessary duplication.
+
+8.2 Buyer experience
+
+Make these journeys easy:
+
+1. Open the application.
+2. Understand what TRADE CONNECT PI does.
+3. Explore available categories.
+4. Find a product or service.
+5. Understand seller/product details.
+6. Place an order where supported.
+7. Understand Pi payment instructions.
+8. View order status.
+9. Access support.
+
+8.3 Merchant experience
+
+Make these journeys easy:
+
+1. Register or sign in.
+2. Understand merchant onboarding.
+3. Create or configure a store.
+4. Add products or services.
+5. Manage inventory.
+6. Connect supported integrations.
+7. Understand Pi payment setup.
+8. View orders.
+9. View transactions and commissions.
+10. Access business support.
+
+Do not claim a merchant is verified unless the actual verification state confirms it.
+
+8.4 Admin experience
+
+Make the admin dashboard understandable and secure.
+
+Display only genuine backend data.
+
+Provide clear navigation for:
+
+- User management.
+- Merchant verification.
+- Orders.
+- Payments.
+- Disputes.
+- Risk events.
+- Categories.
+- Platform settings.
+- Audit logs.
+
+Never allow a normal buyer or merchant to access admin functions.
+
+8.5 Design system
+
+Establish a consistent international design system.
+
+Requirements:
+
+- Professional typography.
+- Consistent spacing.
+- Clear visual hierarchy.
+- Consistent buttons.
+- Consistent forms.
+- Consistent cards.
+- Consistent status indicators.
+- Responsive tables.
+- Accessible colour contrast.
+- Light/dark theme compatibility if supported.
+- Clear loading and error states.
+- Appropriate empty states.
+- Clear success and failure feedback.
+- Keyboard accessibility.
+- Screen reader support.
+
+Do not overload the interface.
+
+Avoid excessive gradients, unnecessary animations, decorative elements, and confusing dashboards.
+
+Use simple international English by default.
+
+Keep the architecture ready for additional languages.
+
+8.6 Mobile-first
+
+Test on narrow mobile screens.
+
+Verify:
+
+- Navigation.
+- Forms.
+- Modals.
+- Checkout.
+- Payment instructions.
+- Product cards.
+- Tables.
+- AI chat.
+- Merchant dashboard.
+- Admin dashboard.
+
+No horizontal overflow.
+
+No inaccessible controls.
+
+No overlapping content.
+
+No tiny buttons.
+
+No desktop-only critical workflow.
+
+---
+
+9. COMMERCE AND MARKETPLACE INTEGRATIONS
+
+Inspect all existing commerce integrations.
+
+Especially:
+
+- WooCommerce plugin.
+- JavaScript SDK.
+- PHP SDK.
+- Merchant API.
+- Product and inventory services.
+- Order and payment webhooks.
+
+WooCommerce
+
+Verify:
+
+- Plugin activation.
+- Configuration.
+- Merchant credentials.
+- Product synchronization where implemented.
+- Checkout integration.
+- Payment callbacks.
+- Webhook signatures.
+- Duplicate event protection.
+- Error handling.
+- Version compatibility.
+- Secure credential storage.
+
+Do not claim compatibility with external marketplaces unless an actual integration exists and has been tested.
+
+SDKs
+
+Verify:
+
+- Authentication.
+- API endpoint consistency.
+- Request signing where required.
+- Error responses.
+- Timeout handling.
+- Retry handling.
+- Documentation examples.
+- Version compatibility.
+
+Provide clear developer documentation.
+
+Prioritize integrations with existing commerce systems and merchant networks.
+
+Do not build unnecessary standalone marketplace features that do not advance the core integration objective.
+
+---
+
+10. SECURITY AUDIT
+
+Perform a comprehensive application security review.
+
+Inspect:
+
+- Authentication.
+- Session management.
+- Password handling.
+- Password reset.
+- 2FA.
+- WebAuthn.
+- CSRF.
+- XSS.
+- SQL injection.
+- SSRF.
+- CORS.
+- CSP.
+- Cookie security.
+- Rate limiting.
+- API authorization.
+- Merchant API keys.
+- Webhook signatures.
+- Encryption.
+- Secret rotation.
+- Input validation.
+- File uploads.
+- Dependency vulnerabilities.
+- Error leakage.
+- Audit logs.
+- Admin authorization.
+- Guest access.
+- Payment callbacks.
+
+Check:
+
+- No secrets committed to GitHub.
+- No credentials exposed in browser bundles.
+- No production secrets in logs.
+- No unrestricted database access.
+- No public administrative endpoints.
+- No insecure fallback authentication.
+- No unsafe default permissions.
+
+Review the security scanner itself.
+
+A scanner that checks only a few patterns must not be described as a comprehensive security audit.
+
+Do not weaken security controls to make tests pass.
+
+Do not delete failing security tests simply to get a green test suite.
+
+---
+
+11. CLOUDFLARE INFRASTRUCTURE
+
+Inspect the actual Cloudflare architecture.
+
+Expected primary runtime:
+
+- Cloudflare Workers.
+- Hono.
+- D1.
+- Worker assets.
+- Cron triggers.
+
+Optional:
+
+- KV.
+- R2.
+- Queues.
+
+Do not enable optional services without a real implementation requirement.
+
+Review:
+
+- wrangler.toml.
+- D1 bindings.
+- Environment variables.
+- Secrets.
+- Asset routing.
+- API routing.
+- Cron execution.
+- Worker compatibility.
+- Deployment workflow.
+- Migration workflow.
+- Health endpoint.
+- AI status endpoint.
+
+The production application should use one consistent Worker/API source of truth.
+
+Review whether legacy Express code is still needed. Do not remove it without confirming its usage and migration implications.
+
+Configuration validation
+
+Validate all required variables at startup or through an explicit configuration health check.
+
+Differentiate:
+
+- Required for sandbox.
+- Required for live Testnet.
+- Required for mainnet.
+- Optional integrations.
+
+Do not make optional secrets mandatory when the feature is disabled.
+
+Never print secret values in health responses.
+
+---
+
+12. PACKAGE AND CI/CD CONSISTENCY
+
+Previously identified review target:
+
+package.json and package-lock.json.
+
+Verify every dependency declared in package.json is consistent with package-lock.json.
+
+Previously identified possible mismatch:
+
+- @cloudflare/workers-types
+- hono
+- wrangler
+
+Do not assume these are still mismatched; inspect the latest files.
+
+The project must support a clean installation using the repository's intended package manager and CI process.
+
+Run the actual lockfile-based installation command.
+
+Fix:
+
+- Missing dependencies.
+- Lockfile mismatch.
+- Incorrect scripts.
+- Version conflicts.
+- Unnecessary dependencies.
+- Known vulnerable packages.
+
+Pin important deployment tooling appropriately.
+
+Do not mix npm, pnpm, and yarn workflows without a deliberate reason.
+
+Ensure GitHub Actions work from a clean environment.
+
+---
+
+13. TESTING — FULL VERIFICATION
+
+Run all applicable tests.
+
+At minimum:
+
+1. Clean dependency installation.
+2. TypeScript type-check.
+3. ESLint.
+4. Unit tests.
+5. Integration tests.
+6. Database migration tests.
+7. Worker tests.
+8. API authorization tests.
+9. Payment lifecycle tests.
+10. Payment concurrency/idempotency tests.
+11. Pi sandbox integration tests where credentials and environment permit.
+12. AI provider tests.
+13. AI role isolation tests.
+14. WooCommerce integration tests.
+15. SDK tests.
+16. Security tests.
+17. Frontend build.
+18. Production Worker build.
+19. Deployment configuration validation.
+20. Secret scanning.
+21. Browser E2E tests.
+22. Mobile responsive tests.
+
+Do not fake test results.
+
+Do not silently skip tests.
+
+If an external integration cannot be tested because credentials or third-party access are unavailable, mark it BLOCKED and provide the exact reason.
+
+For every fixed bug:
+
+- Add a regression test.
+- Verify the old failure no longer occurs.
+- Verify normal behaviour remains functional.
+
+Tests must validate real security properties, not merely return HTTP 200.
+
+---
+
+14. DOCUMENTATION
+
+Update all documentation to reflect the actual implementation.
+
+Review and update:
+
+- README.md.
+- Architecture documentation.
+- Deployment guide.
+- Database migration guide.
+- Environment variable reference.
+- Pi integration guide.
+- Payment lifecycle guide.
+- Security guide.
+- AI setup guide.
+- Merchant onboarding guide.
+- WooCommerce integration guide.
+- Developer SDK guide.
+- Troubleshooting guide.
+
+Previously identified documentation target:
+Some documentation describes migrations only through 0007 while the updated project includes 0008.
+
+Correct every outdated reference.
+
+Document:
+
+- What works.
+- What is optional.
+- What requires credentials.
+- What remains blocked.
+- How to deploy.
+- How to apply D1 migrations.
+- How to verify health.
+- How to verify AI.
+- How to run tests.
+- How to recover from failed migrations or deployment.
+
+Do not document an unimplemented feature as complete.
+
+---
+
+15. DATA SAFETY AND BACKWARD COMPATIBILITY
+
+This project may contain existing user, merchant, order, payment, and transaction records.
+
+Therefore:
+
+- Never delete production data.
+- Never reset production D1.
+- Never drop existing tables to simplify migrations.
+- Never overwrite existing secrets.
+- Never casually rotate encryption keys.
+- Never destroy existing user sessions unnecessarily.
+- Never change financial records to make tests pass.
+- Never break existing integrations without an explicit migration path.
+
+Use additive, backward-compatible migrations wherever possible.
+
+Before any destructive operation, stop and require explicit owner approval.
+
+---
+
+16. PERFORMANCE AND RELIABILITY
+
+Review:
+
+- API response time.
+- Database query efficiency.
+- Index usage.
+- Pagination.
+- Large payload handling.
+- Worker CPU/memory constraints.
+- External API timeouts.
+- Retry/backoff.
+- Caching.
+- Asset optimization.
+- Frontend bundle size.
+- Mobile performance.
+
+Do not add caching to sensitive or user-specific responses without correct cache isolation.
+
+Ensure failures are observable without exposing secrets or personal information.
+
+---
+
+17. FINAL IMPLEMENTATION WORKFLOW
+
+Follow this exact sequence.
+
+PHASE A — Audit:
+
+- Inspect full repository.
+- Identify all issues.
+- Establish feature inventory.
+- Identify security and data risks.
+
+PHASE B — Critical fixes:
+
+- Payment authorization.
+- Payment atomicity and recovery.
+- Idempotency.
+- Inventory concurrency.
+- Refund safety.
+- Pi verification.
+- Database integrity.
+
+PHASE C — Infrastructure:
+
+- Dependency consistency.
+- D1 migration consistency.
+- Worker configuration.
+- Secrets and environment validation.
+- CI/CD.
+
+PHASE D — AI:
+
+- Provider integration.
+- AI status.
+- Knowledge base.
+- Conversation persistence.
+- Role isolation.
+- Read-only enforcement.
+- UX.
+
+PHASE E — Product experience:
+
+- Navigation.
+- Buyer journey.
+- Merchant journey.
+- Admin journey.
+- Responsive design.
+- Accessibility.
+- Error and empty states.
+
+PHASE F — Integrations:
+
+- WooCommerce.
+- JavaScript SDK.
+- PHP SDK.
+- Webhooks.
+- Merchant APIs.
+
+PHASE G — Testing:
+
+- Full test suite.
+- Regression tests.
+- Security tests.
+- Build.
+- Mobile/browser checks.
+
+PHASE H — Documentation and release:
+
+- Update docs.
+- Review final diff.
+- Verify no secrets.
+- Verify no accidental data deletion.
+- Verify deployment configuration.
+- Prepare final release report.
+
+Do not repeatedly reopen completed phases without a concrete regression, blocker, or security issue.
+
+Do not stop at partial fixes when the remaining work can safely be completed in the same execution.
+
+---
+
+18. GIT AND DEPLOYMENT RULES
+
+Before committing:
+
+- Review every changed file.
+- Inspect git diff.
+- Check for accidental deletions.
+- Check for secrets.
+- Check generated files.
+- Check package-lock consistency.
+- Check migrations.
+- Check tests.
+- Check documentation.
+
+Never commit:
+
+- API keys.
+- Passwords.
+- Private keys.
+- Encryption keys.
+- Production credentials.
+- Local environment files containing secrets.
+
+Do not overwrite main with an unverified build.
+
+Do not deploy a known-broken payment implementation.
+
+Do not apply destructive database changes.
+
+If repository access and authorization permit, commit changes in logical, reviewable commits.
+
+Push only after the required checks pass.
+
+If you cannot safely push or deploy, provide the exact remaining action and the reason.
+
+Do not claim deployment succeeded without actual deployment confirmation.
+
+---
+
+19. FINAL PRODUCTION SAFETY GATES
+
+The project is not ready for production until the following are verified:
+
+[ ] Clean dependency installation.
+[ ] No package/lockfile mismatch.
+[ ] Type-check passes.
+[ ] Lint passes.
+[ ] All applicable tests pass.
+[ ] Payment authorization is secure.
+[ ] Payment completion is consistent and recoverable.
+[ ] Duplicate payment callbacks are safe.
+[ ] Inventory concurrency is safe.
+[ ] Refund authorization is secure.
+[ ] Pi server verification works in sandbox.
+[ ] D1 migrations are consistent.
+[ ] AI migration is verified.
+[ ] AI provider configuration is verified.
+[ ] AI conversation isolation works.
+[ ] No unrestricted AI database access.
+[ ] No secrets in frontend or Git.
+[ ] Buyer journey works.
+[ ] Merchant journey works.
+[ ] Admin authorization works.
+[ ] Mobile UX is verified.
+[ ] WooCommerce integration is tested or clearly marked blocked.
+[ ] SDKs are tested.
+[ ] Documentation is current.
+[ ] Production data is preserved.
+[ ] Deployment configuration is validated.
+
+If a gate cannot be verified, report it as NOT VERIFIED or BLOCKED. Never mark it PASS based on assumption.
+
+---
+
+20. FINAL REPORT REQUIRED
+
+At completion, provide a clear report with:
+
+A. Executive summary
+
+- What was inspected.
+- What was fixed.
+- What was completed.
+- Overall release readiness.
+
+B. Complete feature inventory
+
+- Working features.
+- Fixed features.
+- Partially implemented features.
+- Missing features.
+- Blocked integrations.
+
+C. Critical security findings
+
+- Original issue.
+- Exact file.
+- Implemented fix.
+- Regression test.
+
+D. Payment and Pi integration
+
+- Payment lifecycle results.
+- Authorization results.
+- Idempotency results.
+- Pi sandbox verification.
+- Remaining limitations.
+
+E. TRADE CONNECT AI
+
+- Provider configuration.
+- Status endpoint.
+- Knowledge base.
+- Role isolation.
+- Conversation persistence.
+- Read-only security.
+- Test results.
+
+F. UI/UX
+
+- Navigation improvements.
+- Buyer journey.
+- Merchant journey.
+- Admin journey.
+- Mobile responsiveness.
+- Accessibility.
+
+G. Database and Cloudflare
+
+- Migration list.
+- Remote migration status, if verified.
+- D1 binding.
+- Worker health.
+- Cron status.
+- Optional bindings.
+- Deployment status.
+
+H. Test results
+
+For each command provide:
+
+- Exact command.
+- PASS / FAIL / BLOCKED.
+- Actual output or concise evidence.
+- Any remaining issue.
+
+I. Git status
+
+- Branch.
+- Commit hash.
+- Files changed.
+- Push status.
+- Deployment status.
+
+J. Remaining work
+
+Only list genuine blockers or work that requires owner approval, credentials, external permissions, or real-world testing.
+
+K. Final release classification
+
+Choose exactly one:
+
+1. NOT READY — critical security or reliability issues remain.
+2. STAGING READY — core implementation verified, but external or production gates remain.
+3. PRODUCTION READY — all required gates verified with evidence.
+
+Never choose PRODUCTION READY just because the build passes.
+
+---
+
+FINAL NON-NEGOTIABLE RULES
+
+1. Preserve the existing product and its working features.
+2. Do not replace working systems unnecessarily.
+3. Do not invent functionality or test results.
+4. Do not weaken security to pass tests.
+5. Do not delete production data.
+6. Do not expose secrets.
+7. Do not enable mainnet.
+8. Do not enable custodial payouts.
+9. Do not enable high-value payments.
+10. Do not perform real-money transactions.
+11. Keep Pi sandbox mode active.
+12. Keep TRADE CONNECT AI read-only.
+13. Do not create fake products, merchants, orders, payments, or statistics.
+14. Do not claim external integrations are working without evidence.
+15. Fix verified critical issues before deployment.
+16. Keep the product focused on existing commerce ecosystems.
+17. Make the application understandable to an international user.
+18. Do not stop after writing an audit report; implement and verify the safe fixes.
+19. Ask the owner only when an action is destructive, requires unavailable credentials/permissions, or needs an explicit business decision.
+20. Deliver one comprehensive final engineering report.
+
+THE OBJECTIVE: Deliver a secure, reliable, professional, mobile-first, globally usable TRADE CONNECT PI platform with a properly integrated read-only TRADE CONNECT AI, reliable Pi sandbox payment workflows, strong merchant integrations, consistent D1 data, and evidence-backed release readiness.

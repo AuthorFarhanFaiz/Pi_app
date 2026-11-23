@@ -6,6 +6,7 @@ import {
   encryptSecret,
   generateApiKeyPair,
   generateOpaqueToken,
+  isSafeHttpUrl,
   isSafeWebhookUrl,
   sha256Hex,
 } from '../../../../packages/security/src/crypto.ts';
@@ -266,6 +267,12 @@ export function createMerchantsRouter(db: Database.Database): Router {
     if (!parsed.success) return res.status(400).json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() });
 
     const d = parsed.data;
+    if (d.websiteUrl && d.websiteUrl.trim()) {
+      const urlCheck = isSafeHttpUrl(d.websiteUrl);
+      if (!urlCheck.valid) {
+        return res.status(400).json({ error: 'INVALID_WEBSITE_URL', message: urlCheck.reason });
+      }
+    }
     db.prepare(
       `UPDATE merchants
        SET business_name = COALESCE(?, business_name),
@@ -360,6 +367,11 @@ export function createMerchantsRouter(db: Database.Database): Router {
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() });
+
+    const storeUrlCheck = isSafeHttpUrl(parsed.data.storeUrl);
+    if (!storeUrlCheck.valid) {
+      return res.status(400).json({ error: 'INVALID_STORE_URL', message: storeUrlCheck.reason });
+    }
 
     if (parsed.data.environment === 'MAINNET') {
       const userMfa = db.prepare('SELECT mfa_enabled FROM users WHERE id = ?').get(req.auth!.userId) as { mfa_enabled: number } | undefined;
@@ -588,6 +600,13 @@ export function createMerchantsRouter(db: Database.Database): Router {
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() });
 
+    if (parsed.data.imageUrl && parsed.data.imageUrl.trim()) {
+      const imgCheck = isSafeHttpUrl(parsed.data.imageUrl);
+      if (!imgCheck.valid) {
+        return res.status(400).json({ error: 'INVALID_IMAGE_URL', message: imgCheck.reason });
+      }
+    }
+
     let priceStroops: number;
     try {
       priceStroops = piToStroops(parsed.data.pricePi);
@@ -653,6 +672,13 @@ export function createMerchantsRouter(db: Database.Database): Router {
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'VALIDATION_ERROR' });
+
+    if (parsed.data.imageUrl && parsed.data.imageUrl.trim()) {
+      const imgCheck = isSafeHttpUrl(parsed.data.imageUrl);
+      if (!imgCheck.valid) {
+        return res.status(400).json({ error: 'INVALID_IMAGE_URL', message: imgCheck.reason });
+      }
+    }
 
     let rateStroops: number;
     try {

@@ -3,7 +3,12 @@ import { z } from 'zod';
 import { stroopsToPi } from '../../../../packages/payment-core/src/decimal-money.ts';
 import { UserRole } from '../../../../packages/shared/src/types.ts';
 import { buildConfigDiagnostics } from '../config.ts';
-import { generateId } from '../crypto.ts';
+import {
+  AUTHORIZED_SUPER_ADMIN_EMAIL,
+  generateId,
+  verifyPasswordAsync,
+  verifyTotpCodeAsync,
+} from '../crypto.ts';
 import type { WorkerPiNetworkClient } from '../pi-client.ts';
 import {
   buildAuditInsertStatement,
@@ -13,7 +18,115 @@ import {
   verifyAuditLogChain,
   writeAuditLog,
 } from '../security.ts';
-import type { WorkerEnv, WorkerVariables } from '../types.ts';
+import type { AuthenticatedContext, WorkerEnv, WorkerVariables } from '../types.ts';
+
+function parseSqliteUtcMs(ts: string | null | undefined): number {
+  if (!ts) return NaN;
+  if (ts.includes('T')) return new Date(ts).getTime();
+  return new Date(`${ts.replace(' ', 'T')}Z`).getTime();
+}
+
+async function requireSuperAdminGovernance(
+  db: D1Database,
+  auth: AuthenticatedContext,
+  options: { requireStepUp: boolean; mfaCode?: string; reauthPassword?: string }
+): Promise<{ ok: true } | { ok: false; status: 401 | 403; error: string; message: string }> {
+  const user = await db
+    .prepare(
+      'SELECT id, email, role, password_hash, email_verified, mfa_enabled, mfa_secret FROM users WHERE id = ?'
+    )
+    .bind(auth.userId)
+    .first<{
+      id: string;
+      email: string;
+      role: string;
+      password_hash: string;
+      email_verified: number;
+      mfa_enabled: number;
+      mfa_secret: string | null;
+    }>();
+
+  if (
+    !user ||
+    user.role !== UserRole.SUPER_ADMIN ||
+    user.email.toLowerCase() !== AUTHORIZED_SUPER_ADMIN_EMAIL
+  ) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'SUPER_ADMIN_LOCKED',
+      message: 'This governance operation is strictly locked to the verified Super Admin account.',
+    };
+  }
+
+  if (Number(user.email_verified) !== 1) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'EMAIL_VERIFICATION_REQUIRED',
+      message: 'Super Admin email address must be verified before performing governance actions.',
+    };
+  }
+
+  if (Number(user.mfa_enabled) !== 1 || !user.mfa_secret) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'MFA_SETUP_REQUIRED',
+      message: 'TOTP MFA must be enabled on the Super Admin account before governance actions.',
+    };
+  }
+
+  if (!options.requireStepUp) {
+    return { ok: true };
+  }
+
+  const mfaCode = options.mfaCode?.trim();
+  if (mfaCode) {
+    const validTotp = await verifyTotpCodeAsync(user.mfa_secret, mfaCode);
+    if (!validTotp) {
+      return {
+        ok: false,
+        status: 401,
+        error: 'INVALID_STEP_UP_CREDENTIALS',
+        message: 'Invalid 6-digit MFA verification code for Super Admin step-up.',
+      };
+    }
+    return { ok: true };
+  }
+
+  if (options.reauthPassword) {
+    const validPw = await verifyPasswordAsync(options.reauthPassword, user.password_hash);
+    if (!validPw) {
+      return {
+        ok: false,
+        status: 401,
+        error: 'INVALID_STEP_UP_CREDENTIALS',
+        message: 'Password re-authentication failed for Super Admin step-up.',
+      };
+    }
+    return { ok: true };
+  }
+
+  if (auth.sessionId) {
+    const sess = await db
+      .prepare('SELECT webauthn_verified_at FROM sessions WHERE id = ?')
+      .bind(auth.sessionId)
+      .first<{ webauthn_verified_at: string | null }>();
+    const verifiedMs = parseSqliteUtcMs(sess?.webauthn_verified_at);
+    if (Number.isFinite(verifiedMs) && Date.now() - verifiedMs <= 15 * 60 * 1000) {
+      return { ok: true };
+    }
+  }
+
+  return {
+    ok: false,
+    status: 403,
+    error: 'STEP_UP_VERIFICATION_REQUIRED',
+    message:
+      'Step-up verification required: provide mfaCode, reauthPassword, or recent WebAuthn biometric verification.',
+  };
+}
 
 export function createAdminRoutes(
   getPiClient: (c: { env: WorkerEnv; get: (k: 'runtimeConfig') => import('../config.ts').WorkerRuntimeConfig }) => WorkerPiNetworkClient
@@ -367,8 +480,145 @@ export function createAdminRoutes(
     return c.json({ resolved: true, id: eventId });
   });
 
+  app.get('/users', async (c) => {
+    const db = c.env.DB;
+    const auth = c.get('auth')!;
+    const govCheck = await requireSuperAdminGovernance(db, auth, { requireStepUp: false });
+    if (!govCheck.ok) {
+      return c.json({ error: govCheck.error, message: govCheck.message }, govCheck.status);
+    }
+
+    const res = await db
+      .prepare(
+        `SELECT u.id, u.email, u.full_name, u.role, u.status, u.email_verified, u.mfa_enabled,
+                u.created_at, u.updated_at, m.id as merchant_id, m.business_name
+         FROM users u
+         LEFT JOIN merchants m ON m.user_id = u.id
+         ORDER BY u.created_at DESC
+         LIMIT 200`
+      )
+      .all();
+
+    return c.json({ users: res.results || [] });
+  });
+
+  app.patch('/users/:id/role', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const rawBody = body && typeof body === 'object' ? (body as Record<string, unknown>) : {};
+    const db = c.env.DB;
+    const auth = c.get('auth')!;
+
+    const govCheck = await requireSuperAdminGovernance(db, auth, {
+      requireStepUp: true,
+      mfaCode: typeof rawBody.mfaCode === 'string' ? rawBody.mfaCode : undefined,
+      reauthPassword: typeof rawBody.reauthPassword === 'string' ? rawBody.reauthPassword : undefined,
+    });
+    if (!govCheck.ok) {
+      return c.json({ error: govCheck.error, message: govCheck.message }, govCheck.status);
+    }
+
+    const parsed = z
+      .object({
+        role: z.enum(['BUYER', 'ADMIN']),
+        reason: z.string().trim().min(5).max(300),
+        mfaCode: z.string().trim().min(6).max(12).optional(),
+        reauthPassword: z.string().min(1).max(128).optional(),
+      })
+      .safeParse(body);
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
+
+    const targetId = c.req.param('id');
+    const target = await db
+      .prepare(
+        `SELECT u.id, u.email, u.role, m.id as merchant_id
+         FROM users u
+         LEFT JOIN merchants m ON m.user_id = u.id
+         WHERE u.id = ?`
+      )
+      .bind(targetId)
+      .first<{ id: string; email: string; role: string; merchant_id: string | null }>();
+
+    if (!target) return c.json({ error: 'USER_NOT_FOUND' }, 404);
+    if (
+      target.email.toLowerCase() === AUTHORIZED_SUPER_ADMIN_EMAIL ||
+      target.role === UserRole.SUPER_ADMIN
+    ) {
+      return c.json(
+        { error: 'SUPER_ADMIN_IMMUTABLE', message: 'Cannot modify the role of the sole authorized Super Admin.' },
+        403
+      );
+    }
+    if (target.merchant_id || target.role === UserRole.MERCHANT) {
+      return c.json(
+        {
+          error: 'MERCHANT_ROLE_LOCKED',
+          message: 'Merchant-linked accounts cannot be reassigned between BUYER and ADMIN.',
+        },
+        409
+      );
+    }
+
+    const auditStmt = await buildAuditInsertStatement(db, {
+      actorUserId: auth.userId,
+      actorRole: auth.role,
+      action: 'ADMIN_USER_ROLE_UPDATED',
+      entityType: 'user',
+      entityId: target.id,
+      natureOfChange: `Super Admin updated role for ${target.email} from ${target.role} to ${parsed.data.role}`,
+      metadata: {
+        targetEmail: target.email,
+        previousRole: target.role,
+        newRole: parsed.data.role,
+        reason: parsed.data.reason,
+      },
+      ipAddress: getClientIp(c.req.raw.headers),
+    });
+
+    const batchResults = await db.batch([
+      db
+        .prepare("UPDATE users SET role = ?, updated_at = datetime('now') WHERE id = ?")
+        .bind(parsed.data.role, target.id),
+      db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(target.id),
+      db
+        .prepare(
+          `INSERT INTO admin_actions (id, admin_user_id, action_type, target_type, target_id, reason, previous_state_json, new_state_json)
+           VALUES (?, ?, 'USER_ROLE_UPDATE', 'user', ?, ?, ?, ?)`
+        )
+        .bind(
+          generateId('adm'),
+          auth.userId,
+          target.id,
+          parsed.data.reason,
+          JSON.stringify({ role: target.role }),
+          JSON.stringify({ role: parsed.data.role })
+        ),
+      auditStmt.statement,
+    ]);
+
+    return c.json({
+      updated: true,
+      userId: target.id,
+      previousRole: target.role,
+      role: parsed.data.role,
+      sessionsRevoked: batchResults[1]?.meta?.changes || 0,
+    });
+  });
+
   app.patch('/settings', async (c) => {
     const body = await c.req.json().catch(() => null);
+    const rawBody = body && typeof body === 'object' ? (body as Record<string, unknown>) : {};
+    const db = c.env.DB;
+    const auth = c.get('auth')!;
+
+    const govCheck = await requireSuperAdminGovernance(db, auth, {
+      requireStepUp: true,
+      mfaCode: typeof rawBody.mfaCode === 'string' ? rawBody.mfaCode : undefined,
+      reauthPassword: typeof rawBody.reauthPassword === 'string' ? rawBody.reauthPassword : undefined,
+    });
+    if (!govCheck.ok) {
+      return c.json({ error: govCheck.error, message: govCheck.message }, govCheck.status);
+    }
+
     const parsed = z
       .object({
         key: z.enum([
@@ -381,6 +631,8 @@ export function createAdminRoutes(
         ]),
         value: z.string().trim().min(1).max(120),
         reason: z.string().trim().min(5).max(300),
+        mfaCode: z.string().trim().min(6).max(12).optional(),
+        reauthPassword: z.string().min(1).max(128).optional(),
       })
       .safeParse(body);
     if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
@@ -457,8 +709,6 @@ export function createAdminRoutes(
       }
     }
 
-    const db = c.env.DB;
-    const auth = c.get('auth')!;
     const prev = await db.prepare('SELECT value FROM system_settings WHERE key = ?').bind(key).first<{ value: string }>();
 
     const auditStmt = await buildAuditInsertStatement(db, {

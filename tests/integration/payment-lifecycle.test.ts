@@ -74,13 +74,19 @@ describe('Pi Testnet 3-Phase Payment & WooCommerce Integration', () => {
       }),
     });
     expect(orderRes.status).toBe(201);
-    const { order } = (await orderRes.json()) as { order: { id: string; totalPi: string } };
+    const { order } = (await orderRes.json()) as {
+      order: { id: string; totalPi: string; guestCheckoutToken?: string };
+    };
     expect(order.totalPi).toBe('25.5');
+    const guestHeaders = {
+      'Content-Type': 'application/json',
+      'X-Guest-Checkout-Token': order.guestCheckoutToken || '',
+    };
 
     const piPaymentId = `pi_wc_${crypto.randomBytes(6).toString('hex')}`;
     const createPayRes = await fetch(`${baseUrl}/api/v1/payments/create`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'idem_wc_9001' },
+      headers: { ...guestHeaders, 'Idempotency-Key': 'idem_wc_9001' },
       body: JSON.stringify({ orderId: order.id, piPaymentId }),
     });
     expect(createPayRes.status).toBe(201);
@@ -88,14 +94,14 @@ describe('Pi Testnet 3-Phase Payment & WooCommerce Integration', () => {
     // Duplicate idempotency call returns identical 201 cleanly
     const dupRes = await fetch(`${baseUrl}/api/v1/payments/create`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'idem_wc_9001' },
+      headers: { ...guestHeaders, 'Idempotency-Key': 'idem_wc_9001' },
       body: JSON.stringify({ orderId: order.id, piPaymentId }),
     });
     expect(dupRes.status).toBe(201);
 
     const approveRes = await fetch(`${baseUrl}/api/v1/payments/approve`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: guestHeaders,
       body: JSON.stringify({ piPaymentId }),
     });
     expect(approveRes.status).toBe(200);
@@ -103,7 +109,7 @@ describe('Pi Testnet 3-Phase Payment & WooCommerce Integration', () => {
     const txid = `tx_testnet_${crypto.randomBytes(12).toString('hex')}`;
     const completeRes = await fetch(`${baseUrl}/api/v1/payments/complete`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: guestHeaders,
       body: JSON.stringify({ piPaymentId, txid }),
     });
     expect(completeRes.status).toBe(200);
@@ -529,11 +535,17 @@ describe('Pi Testnet 3-Phase Payment & WooCommerce Integration', () => {
       const { order: o1 } = (await o1Res.json()) as { order: { id: string } };
       const pid1 = 'pi_live_retry_01';
 
+      const buyerAuthHeaders = {
+        'Content-Type': 'application/json',
+        Cookie: bCookie,
+        'X-CSRF-Token': bJson.csrfToken,
+      };
+
       expect(
         (
           await fetch(`${liveUrl}/api/v1/payments/create`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: buyerAuthHeaders,
             body: JSON.stringify({ orderId: o1.id, piPaymentId: pid1 }),
           })
         ).status
@@ -542,7 +554,7 @@ describe('Pi Testnet 3-Phase Payment & WooCommerce Integration', () => {
       // Approve succeeds despite initial 503 via bounded retry
       const appRes = await fetch(`${liveUrl}/api/v1/payments/approve`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buyerAuthHeaders,
         body: JSON.stringify({ piPaymentId: pid1 }),
       });
       expect(appRes.status).toBe(200);
@@ -552,7 +564,7 @@ describe('Pi Testnet 3-Phase Payment & WooCommerce Integration', () => {
       mockCompleteAmount = 1;
       const mismatchAmtRes = await fetch(`${liveUrl}/api/v1/payments/complete`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buyerAuthHeaders,
         body: JSON.stringify({ piPaymentId: pid1, txid: 'tx_live_mismatch_12345' }),
       });
       expect(mismatchAmtRes.status).toBe(400);
@@ -561,7 +573,7 @@ describe('Pi Testnet 3-Phase Payment & WooCommerce Integration', () => {
       mockCompleteAmount = 10;
       const okCompleteRes = await fetch(`${liveUrl}/api/v1/payments/complete`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buyerAuthHeaders,
         body: JSON.stringify({ piPaymentId: pid1, txid: 'tx_live_verified_12345' }),
       });
       expect(okCompleteRes.status).toBe(200);
@@ -569,7 +581,7 @@ describe('Pi Testnet 3-Phase Payment & WooCommerce Integration', () => {
       // Payment reconciliation: PENDING payment cancelled by user on Pi Platform recovers cleanly via /reconcile
       const o2Res = await fetch(`${liveUrl}/api/v1/commerce/orders`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Cookie: bCookie, 'X-CSRF-Token': bJson.csrfToken },
+        headers: buyerAuthHeaders,
         body: JSON.stringify({ listingType: 'PRODUCT', listingId: productId, quantity: 1, buyerEmail: 'live-buyer@example.com' }),
       });
       const { order: o2 } = (await o2Res.json()) as { order: { id: string } };
@@ -578,7 +590,7 @@ describe('Pi Testnet 3-Phase Payment & WooCommerce Integration', () => {
         (
           await fetch(`${liveUrl}/api/v1/payments/create`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: buyerAuthHeaders,
             body: JSON.stringify({ orderId: o2.id, piPaymentId: pid2 }),
           })
         ).status

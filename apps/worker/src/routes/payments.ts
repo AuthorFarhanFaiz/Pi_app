@@ -10,7 +10,13 @@ import {
   PlanTier,
 } from '../../../../packages/shared/src/types.ts';
 import type { WorkerRuntimeConfig } from '../config.ts';
-import { generateId } from '../crypto.ts';
+import {
+  generateId,
+  hmacSha256HexAsync,
+  isSafeEvidenceRefOrUrl,
+  timingSafeStringEqualAsync,
+  verifyGuestCheckoutTokenAsync,
+} from '../crypto.ts';
 import type { WorkerPiNetworkClient } from '../pi-client.ts';
 import {
   buildAuditInsertStatement,
@@ -18,7 +24,7 @@ import {
   getClientIp,
   requireAuth,
 } from '../security.ts';
-import type { AuthenticatedContext, WorkerEnv, WorkerVariables } from '../types.ts';
+import type { AppContext, AuthenticatedContext, WorkerEnv, WorkerVariables } from '../types.ts';
 import { dispatchMerchantWebhook } from '../webhook-dispatcher.ts';
 
 function runInBackground(
@@ -69,6 +75,108 @@ export function createPaymentsRoutes(
       return true;
     }
     return false;
+  }
+
+  function extractGuestCheckoutToken(c: AppContext): string {
+    return (
+      c.req.header('x-guest-checkout-token')?.trim() ||
+      c.req.query('guestCheckoutToken')?.trim() ||
+      ''
+    );
+  }
+
+  async function authorizeOrderAccess(
+    c: AppContext,
+    order: Record<string, unknown>,
+    options: { requireCsrfOnSession?: boolean } = {}
+  ): Promise<
+    | { authorized: true; via: 'GUEST_TOKEN' | 'AUTH' }
+    | { authorized: false; status: 401 | 403; error: string; message: string }
+  > {
+    const auth = c.get('auth');
+    if (hasApiKeyMerchantMismatch(auth, String(order.merchant_id))) {
+      return {
+        authorized: false,
+        status: 403,
+        error: 'MERCHANT_SCOPE_MISMATCH',
+        message: 'API key is not authorized for another merchant order.',
+      };
+    }
+
+    const rawGuestToken = extractGuestCheckoutToken(c);
+    if (rawGuestToken) {
+      const tokenCheck = await verifyGuestCheckoutTokenAsync(
+        rawGuestToken,
+        String(order.id),
+        c.get('runtimeConfig').sessionSecret
+      );
+      if (tokenCheck.valid) {
+        return { authorized: true, via: 'GUEST_TOKEN' };
+      }
+    }
+
+    if (!auth) {
+      if (rawGuestToken) {
+        return {
+          authorized: false,
+          status: 401,
+          error: 'INVALID_CHECKOUT_TOKEN',
+          message: 'Guest checkout token is invalid or expired.',
+        };
+      }
+      return {
+        authorized: false,
+        status: 401,
+        error: 'AUTHENTICATION_OR_CHECKOUT_TOKEN_REQUIRED',
+        message: 'Authentication or a valid checkout token is required for this order.',
+      };
+    }
+
+    if (options.requireCsrfOnSession && auth.authType === 'SESSION') {
+      const csrfHeader = c.req.header('x-csrf-token') || '';
+      if (!csrfHeader || !auth.csrfToken || !(await timingSafeStringEqualAsync(csrfHeader, auth.csrfToken))) {
+        return {
+          authorized: false,
+          status: 403,
+          error: 'CSRF_VALIDATION_FAILED',
+          message: 'Invalid or missing X-CSRF-Token header',
+        };
+      }
+      if (auth.sessionId && csrfHeader.includes('.')) {
+        const [nonce, sig] = csrfHeader.split('.');
+        const expectedSig = (
+          await hmacSha256HexAsync(c.get('runtimeConfig').sessionSecret, `${auth.sessionId}.${nonce}`)
+        ).slice(0, 32);
+        if (!sig || !(await timingSafeStringEqualAsync(sig, expectedSig))) {
+          return {
+            authorized: false,
+            status: 403,
+            error: 'CSRF_VALIDATION_FAILED',
+            message: 'Session CSRF signature verification failed',
+          };
+        }
+      }
+    }
+
+    const isOwner =
+      auth.role === 'ADMIN' ||
+      auth.role === 'SUPER_ADMIN' ||
+      (auth.merchantId && auth.merchantId === String(order.merchant_id)) ||
+      (order.buyer_user_id && String(order.buyer_user_id) === auth.userId) ||
+      (!order.buyer_user_id &&
+        order.buyer_email &&
+        String(order.buyer_email).toLowerCase() === auth.email.toLowerCase());
+
+    if (!isOwner || hasBuyerSessionOrderMismatch(auth, order)) {
+      return {
+        authorized: false,
+        status: 403,
+        error: 'FORBIDDEN',
+        message: 'Order belongs to another buyer or merchant account.',
+      };
+    }
+
+    return { authorized: true, via: 'AUTH' };
   }
 
   function validateLivePiPaymentDto(
@@ -149,14 +257,6 @@ export function createPaymentsRoutes(
     const idempotencyKey =
       parsed.data.idempotencyKey || c.req.header('idempotency-key') || `idem_${orderId}_${piPaymentId}`;
 
-    const existingIdem = await db
-      .prepare('SELECT response_status, response_body_json FROM idempotency_keys WHERE idempotency_key = ?')
-      .bind(idempotencyKey)
-      .first<{ response_status: number; response_body_json: string }>();
-    if (existingIdem) {
-      return c.json(JSON.parse(existingIdem.response_body_json) as Record<string, unknown>, existingIdem.response_status as 201);
-    }
-
     const order = await db
       .prepare(
         `SELECT o.*, m.verification_status, m.created_at as merchant_created_at
@@ -168,21 +268,62 @@ export function createPaymentsRoutes(
       .first<Record<string, unknown>>();
 
     if (!order) return c.json({ error: 'ORDER_NOT_FOUND' }, 404);
-    if (hasApiKeyMerchantMismatch(auth, String(order.merchant_id))) {
-      return c.json(
-        { error: 'MERCHANT_SCOPE_MISMATCH', message: 'API key is not authorized for another merchant order.' },
-        403
-      );
+    const authz = await authorizeOrderAccess(c, order, { requireCsrfOnSession: true });
+    if (!authz.authorized) {
+      return c.json({ error: authz.error, message: authz.message }, authz.status);
     }
-    if (hasBuyerSessionOrderMismatch(auth, order)) {
-      return c.json({ error: 'FORBIDDEN', message: 'Order belongs to another buyer account.' }, 403);
+
+    const existingIdem = await db
+      .prepare('SELECT response_status, response_body_json FROM idempotency_keys WHERE idempotency_key = ?')
+      .bind(idempotencyKey)
+      .first<{ response_status: number; response_body_json: string }>();
+    if (existingIdem) {
+      return c.json(JSON.parse(existingIdem.response_body_json) as Record<string, unknown>, existingIdem.response_status as 201);
     }
+
     if (order.status === 'PAID' || order.status === 'FULFILLED') {
       return c.json({ error: 'ORDER_ALREADY_PAID', message: 'Order has already been paid' }, 409);
+    }
+    if (!['AWAITING_PAYMENT', 'PENDING'].includes(String(order.status))) {
+      return c.json({ error: 'ORDER_NOT_PAYABLE', message: `Order status "${String(order.status)}" is not payable.` }, 409);
     }
 
     const duplicatePayment = await db.prepare('SELECT id FROM payments WHERE pi_payment_id = ?').bind(piPaymentId).first();
     if (duplicatePayment) return c.json({ error: 'DUPLICATE_PI_PAYMENT_ID' }, 409);
+
+    const activeOrderPayment = await db
+      .prepare(
+        `SELECT id, status FROM payments
+         WHERE order_id = ?
+           AND ((status = 'PENDING' AND expires_at > datetime('now')) OR status IN ('APPROVED', 'COMPLETED'))
+         LIMIT 1`
+      )
+      .bind(String(order.id))
+      .first<{ id: string; status: string }>();
+    if (activeOrderPayment) {
+      return c.json(
+        { error: 'ACTIVE_PAYMENT_EXISTS', message: 'An active or completed payment already exists for this order.' },
+        409
+      );
+    }
+
+    const orderProductItems = await db
+      .prepare(
+        `SELECT oi.item_id, oi.quantity, i.quantity_available
+         FROM order_items oi
+         LEFT JOIN inventory i ON i.product_id = oi.item_id
+         WHERE oi.order_id = ? AND oi.item_type = 'PRODUCT'`
+      )
+      .bind(String(order.id))
+      .all<{ item_id: string | null; quantity: number; quantity_available: number | null }>();
+    for (const item of orderProductItems.results || []) {
+      if (item.item_id && Number(item.quantity_available ?? -1) < Number(item.quantity)) {
+        return c.json(
+          { error: 'INSUFFICIENT_INVENTORY', message: 'Requested quantity exceeds available inventory' },
+          409
+        );
+      }
+    }
 
     const webauthnCheck = await checkHighValueWebAuthnRequirement(db, auth, Number(order.total_stroops));
     if (webauthnCheck.required && !webauthnCheck.satisfied) {
@@ -329,8 +470,15 @@ export function createPaymentsRoutes(
       .first<Record<string, unknown>>();
 
     if (!payment) return c.json({ error: 'PAYMENT_NOT_FOUND' }, 404);
-    if (hasApiKeyMerchantMismatch(auth, String(payment.merchant_id))) {
-      return c.json({ error: 'MERCHANT_SCOPE_MISMATCH' }, 403);
+    const order = await db
+      .prepare('SELECT * FROM orders WHERE id = ?')
+      .bind(String(payment.order_id))
+      .first<Record<string, unknown>>();
+    if (!order) return c.json({ error: 'ORDER_NOT_FOUND' }, 404);
+
+    const authz = await authorizeOrderAccess(c, order, { requireCsrfOnSession: true });
+    if (!authz.authorized) {
+      return c.json({ error: authz.error, message: authz.message }, authz.status);
     }
 
     if (payment.status === PaymentStatus.APPROVED) {
@@ -420,8 +568,16 @@ export function createPaymentsRoutes(
       .first<Record<string, unknown>>();
 
     if (!payment) return c.json({ error: 'PAYMENT_NOT_FOUND' }, 404);
-    if (hasApiKeyMerchantMismatch(auth, String(payment.merchant_id))) {
-      return c.json({ error: 'MERCHANT_SCOPE_MISMATCH' }, 403);
+
+    const order = await db
+      .prepare('SELECT * FROM orders WHERE id = ?')
+      .bind(String(payment.order_id))
+      .first<Record<string, unknown>>();
+    if (!order) return c.json({ error: 'ORDER_NOT_FOUND' }, 404);
+
+    const authz = await authorizeOrderAccess(c, order, { requireCsrfOnSession: true });
+    if (!authz.authorized) {
+      return c.json({ error: authz.error, message: authz.message }, authz.status);
     }
 
     const existingTxid = await db
@@ -448,15 +604,8 @@ export function createPaymentsRoutes(
 
     try {
       assertValidPaymentTransition(payment.status as PaymentStatus, PaymentStatus.COMPLETED);
-      const piDto = await piClient.completePayment(piPaymentId, txid);
-      validateLivePiPaymentDto(piClient, piDto, piPaymentId, Number(payment.amount_stroops), txid);
 
-      if (!piDto.status.developer_completed || !piDto.status.transaction_verified) {
-        throw new Error('Pi Platform did not verify completion and blockchain transaction');
-      }
-
-      const [order, merchant, monthlyVolRow, settings, itemsRes] = await Promise.all([
-        db.prepare('SELECT * FROM orders WHERE id = ?').bind(String(payment.order_id)).first<Record<string, unknown>>(),
+      const [merchant, monthlyVolRow, settings, itemsRes] = await Promise.all([
         db.prepare('SELECT * FROM merchants WHERE id = ?').bind(String(payment.merchant_id)).first<Record<string, unknown>>(),
         db
           .prepare(
@@ -468,33 +617,47 @@ export function createPaymentsRoutes(
           .first<{ vol: number }>(),
         getComplianceSettings(db, cfg, piClient),
         db
-          .prepare("SELECT item_id, quantity FROM order_items WHERE order_id = ? AND item_type = 'PRODUCT'")
+          .prepare(
+            `SELECT oi.item_id, oi.quantity, i.quantity_available
+             FROM order_items oi
+             LEFT JOIN inventory i ON i.product_id = oi.item_id
+             WHERE oi.order_id = ? AND oi.item_type = 'PRODUCT'`
+          )
           .bind(String(payment.order_id))
-          .all<{ item_id: string | null; quantity: number }>(),
+          .all<{ item_id: string | null; quantity: number; quantity_available: number | null }>(),
       ]);
+
+      if (!merchant) {
+        return c.json({ error: 'MERCHANT_NOT_FOUND', message: 'Merchant account not found for payment.' }, 404);
+      }
+
+      for (const item of itemsRes.results || []) {
+        if (item.item_id && Number(item.quantity_available ?? -1) < Number(item.quantity)) {
+          return c.json(
+            {
+              error: 'INSUFFICIENT_INVENTORY',
+              message: 'Insufficient product inventory to complete this order.',
+            },
+            409
+          );
+        }
+      }
+
+      const piDto = await piClient.completePayment(piPaymentId, txid);
+      validateLivePiPaymentDto(piClient, piDto, piPaymentId, Number(payment.amount_stroops), txid);
+
+      if (!piDto.status.developer_completed || !piDto.status.transaction_verified) {
+        throw new Error('Pi Platform did not verify completion and blockchain transaction');
+      }
 
       const commission = calculateCommission({
         grossStroops: Number(payment.amount_stroops),
-        planTier: String(merchant!.plan_tier) as PlanTier,
+        planTier: String(merchant.plan_tier) as PlanTier,
         merchantMonthlyVolumeStroops: monthlyVolRow?.vol ?? 0,
-        merchantOverride: merchant!.custom_fee_bps
-          ? { feePercentageBps: Number(merchant!.custom_fee_bps) }
+        merchantOverride: merchant.custom_fee_bps
+          ? { feePercentageBps: Number(merchant.custom_fee_bps) }
           : undefined,
       });
-
-      // Atomic conditional claim so concurrent /complete requests never double-insert ledger rows
-      const claimResult = await db
-        .prepare(
-          `UPDATE payments
-           SET status = 'COMPLETED', pi_txid = ?, verified_by_pi_api = 1, completed_at = datetime('now'), updated_at = datetime('now')
-           WHERE id = ? AND status = 'APPROVED'`
-        )
-        .bind(txid, String(payment.id))
-        .run();
-
-      if ((claimResult.meta.changes || 0) === 0) {
-        throw new Error('Race condition prevented: payment status changed concurrently');
-      }
 
       const txId = generateId('txn');
       const commId = generateId('com');
@@ -502,8 +665,26 @@ export function createPaymentsRoutes(
         ? 'FACILITATED_LEDGER_PENDING_KYB'
         : 'DIRECT_MERCHANT_APP';
 
+      const auditStmt = await buildAuditInsertStatement(db, {
+        actorUserId: auth?.userId,
+        actorRole: auth?.role,
+        action: 'PAYMENT_COMPLETED',
+        entityType: 'payment',
+        entityId: String(payment.id),
+        natureOfChange: `Completed Pi payment (${stroopsToPi(Number(payment.amount_stroops))} Pi) for order ${String(order.order_reference)}`,
+        metadata: { orderId: order.id, txid, amountStroops: payment.amount_stroops },
+        ipAddress: getClientIp(c.req.raw.headers),
+      });
+
       const statements: D1PreparedStatement[] = [
-        db.prepare("UPDATE orders SET status = 'PAID', updated_at = datetime('now') WHERE id = ?").bind(String(order!.id)),
+        db
+          .prepare(
+            `UPDATE payments
+             SET status = 'COMPLETED', pi_txid = ?, verified_by_pi_api = 1, completed_at = datetime('now'), updated_at = datetime('now')
+             WHERE id = ? AND status = 'APPROVED'`
+          )
+          .bind(txid, String(payment.id)),
+        db.prepare("UPDATE orders SET status = 'PAID', updated_at = datetime('now') WHERE id = ?").bind(String(order.id)),
       ];
 
       for (const item of itemsRes.results || []) {
@@ -511,28 +692,17 @@ export function createPaymentsRoutes(
           statements.push(
             db
               .prepare(
-                "UPDATE inventory SET quantity_available = MAX(0, quantity_available - ?), updated_at = datetime('now') WHERE product_id = ?"
+                "UPDATE inventory SET quantity_available = quantity_available - ?, updated_at = datetime('now') WHERE product_id = ?"
               )
               .bind(item.quantity, item.item_id)
           );
         }
       }
 
-      const auditStmt = await buildAuditInsertStatement(db, {
-        actorUserId: auth?.userId,
-        actorRole: auth?.role,
-        action: 'PAYMENT_COMPLETED',
-        entityType: 'payment',
-        entityId: String(payment.id),
-        natureOfChange: `Completed Pi payment (${stroopsToPi(Number(payment.amount_stroops))} Pi) for order ${String(order!.order_reference)}`,
-        metadata: { orderId: order!.id, txid, amountStroops: payment.amount_stroops },
-        ipAddress: getClientIp(c.req.raw.headers),
-      });
-
       statements.push(
         db
           .prepare("UPDATE merchants SET completed_order_count = completed_order_count + 1, updated_at = datetime('now') WHERE id = ?")
-          .bind(String(merchant!.id)),
+          .bind(String(merchant.id)),
         db
           .prepare(
             `INSERT INTO transactions (id, payment_id, order_id, merchant_id, tx_type, gross_stroops, fee_stroops, net_stroops, blockchain_txid, settlement_mode)
@@ -541,8 +711,8 @@ export function createPaymentsRoutes(
           .bind(
             txId,
             String(payment.id),
-            String(order!.id),
-            String(merchant!.id),
+            String(order.id),
+            String(merchant.id),
             commission.grossStroops,
             commission.feeStroops,
             commission.netSellerStroops,
@@ -557,8 +727,8 @@ export function createPaymentsRoutes(
           .bind(
             commId,
             txId,
-            String(merchant!.id),
-            String(merchant!.plan_tier),
+            String(merchant.id),
+            String(merchant.plan_tier),
             commission.ruleApplied,
             commission.grossStroops,
             commission.feeStroops,
@@ -574,22 +744,25 @@ export function createPaymentsRoutes(
         auditStmt.statement
       );
 
-      await db.batch(statements);
+      const batchResults = await db.batch(statements);
+      if ((batchResults[0]?.meta?.changes || 0) === 0) {
+        throw new Error('Race condition prevented: payment status changed concurrently');
+      }
 
       runInBackground(
         c,
         dispatchMerchantWebhook(
           c.env,
           cfg,
-          String(merchant!.id),
+          String(merchant.id),
           'payment.completed',
           {
             paymentId: payment.id,
             piPaymentId,
             txid,
-            orderId: order!.id,
-            orderReference: order!.order_reference,
-            externalOrderId: order!.external_order_id,
+            orderId: order.id,
+            orderReference: order.order_reference,
+            externalOrderId: order.external_order_id,
             amountPi: stroopsToPi(Number(payment.amount_stroops)),
             status: PaymentStatus.COMPLETED,
           },
@@ -604,8 +777,8 @@ export function createPaymentsRoutes(
         paymentId: payment.id,
         piPaymentId,
         txid,
-        orderId: order!.id,
-        orderReference: order!.order_reference,
+        orderId: order.id,
+        orderReference: order.order_reference,
         receipt: {
           grossPi: commission.grossPi,
           feePi: commission.feePi,
@@ -615,12 +788,20 @@ export function createPaymentsRoutes(
         },
       });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Completion error';
+      const isConflict =
+        msg.includes('CHECK constraint failed') ||
+        msg.includes('UNIQUE constraint failed') ||
+        msg.includes('INSUFFICIENT_INVENTORY') ||
+        msg.includes('Race condition prevented');
       return c.json(
         {
-          error: 'PAYMENT_COMPLETION_FAILED',
-          message: err instanceof Error ? err.message : 'Completion error',
+          error: msg.includes('CHECK constraint failed') ? 'INSUFFICIENT_INVENTORY' : 'PAYMENT_COMPLETION_FAILED',
+          message: msg.includes('CHECK constraint failed')
+            ? 'Insufficient product inventory to complete this order.'
+            : msg,
         },
-        400
+        isConflict ? 409 : 400
       );
     }
   });
@@ -639,8 +820,16 @@ export function createPaymentsRoutes(
       .bind(parsed.data.piPaymentId)
       .first<Record<string, unknown>>();
     if (!payment) return c.json({ error: 'PAYMENT_NOT_FOUND' }, 404);
-    if (hasApiKeyMerchantMismatch(auth, String(payment.merchant_id))) {
-      return c.json({ error: 'MERCHANT_SCOPE_MISMATCH' }, 403);
+
+    const order = await db
+      .prepare('SELECT * FROM orders WHERE id = ?')
+      .bind(String(payment.order_id))
+      .first<Record<string, unknown>>();
+    if (!order) return c.json({ error: 'ORDER_NOT_FOUND' }, 404);
+
+    const authz = await authorizeOrderAccess(c, order, { requireCsrfOnSession: true });
+    if (!authz.authorized) {
+      return c.json({ error: authz.error, message: authz.message }, authz.status);
     }
 
     try {
@@ -1020,8 +1209,15 @@ export function createPaymentsRoutes(
       .first<Record<string, unknown>>();
 
     if (!payment) return c.json({ error: 'PAYMENT_NOT_FOUND' }, 404);
-    if (hasApiKeyMerchantMismatch(auth, String(payment.merchant_id))) {
-      return c.json({ error: 'MERCHANT_SCOPE_MISMATCH' }, 403);
+
+    const authz = await authorizeOrderAccess(c, {
+      id: payment.order_id,
+      merchant_id: payment.merchant_id,
+      buyer_user_id: payment.buyer_user_id,
+      buyer_email: payment.buyer_email,
+    });
+    if (!authz.authorized) {
+      return c.json({ error: authz.error, message: authz.message }, authz.status);
     }
 
     const eventsRes = await db
@@ -1208,8 +1404,13 @@ export function createPaymentsRoutes(
       evidenceItems.push({ type: 'BUYER_STATEMENT_EVIDENCE', content: parsed.data.evidence, submittedAt: nowIso });
     }
     for (const ref of parsed.data.evidenceUrls || []) {
-      if (ref.trim()) {
-        evidenceItems.push({ type: 'SUPPORTING_REFERENCE', content: ref.trim(), submittedAt: nowIso });
+      const trimmed = ref.trim();
+      if (trimmed) {
+        const urlCheck = isSafeEvidenceRefOrUrl(trimmed);
+        if (!urlCheck.valid) {
+          return c.json({ error: 'INVALID_EVIDENCE_URL', message: urlCheck.reason }, 400);
+        }
+        evidenceItems.push({ type: 'SUPPORTING_REFERENCE', content: trimmed, submittedAt: nowIso });
       }
     }
 

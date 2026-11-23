@@ -119,6 +119,7 @@ export interface ActiveOrderState {
   serviceFeePi: string;
   netSellerPi: string;
   effectiveRateBps: number;
+  guestCheckoutToken?: string;
   merchant: {
     id: string;
     business_name: string;
@@ -149,6 +150,22 @@ function parseRegions(jsonStr: unknown): string {
     // ignore
   }
   return 'GLOBAL';
+}
+
+function sanitizeImageUrl(rawUrl: unknown, fallback: string): string {
+  if (typeof rawUrl !== 'string') return fallback;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return fallback;
+  if (trimmed.startsWith('/src/assets/')) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    // fallback below
+  }
+  return fallback;
 }
 
 export function ListingsAndMatchingPage({
@@ -576,7 +593,7 @@ export function ListingsAndMatchingPage({
                     <div>
                       <div className="aspect-[4/3] w-full overflow-hidden bg-[#0B0D12]">
                         <img
-                          src={item.image_url || fallbackImg}
+                          src={sanitizeImageUrl(item.image_url, fallbackImg)}
                           alt={item.title}
                           referrerPolicy="no-referrer"
                           onError={(e) => {
@@ -854,12 +871,12 @@ export function ListingsAndMatchingPage({
           <div className="space-y-4">
             <div className="aspect-[16/9] w-full overflow-hidden rounded-md bg-[#0B0D12]">
               <img
-                src={
-                  inspectItem.image_url ||
-                  (inspectItem.listingType === 'SERVICE'
+                src={sanitizeImageUrl(
+                  inspectItem.image_url,
+                  inspectItem.listingType === 'SERVICE'
                     ? '/src/assets/images/merchant_store_services_1795186622111.jpg'
-                    : '/src/assets/images/merchant_store_electronics_1795186621175.jpg')
-                }
+                    : '/src/assets/images/merchant_store_electronics_1795186621175.jpg'
+                )}
                 alt={inspectItem.title}
                 referrerPolicy="no-referrer"
                 className="h-full w-full object-cover"
@@ -1079,6 +1096,9 @@ export function CheckoutPage({
   }
 
   const pushLog = (msg: string) => setStatusLog((prev) => [...prev, msg]);
+  const checkoutHeaders: Record<string, string> = order.guestCheckoutToken
+    ? { 'X-Guest-Checkout-Token': order.guestCheckoutToken }
+    : {};
 
   const executeThreePhasePayment = async (useSandboxHarness: boolean) => {
     setError('');
@@ -1134,6 +1154,7 @@ export function CheckoutPage({
               pushLog(`1. Registering payment ${paymentId} on server...`);
               await apiRequest('/api/v1/payments/create', {
                 method: 'POST',
+                headers: checkoutHeaders,
                 body: JSON.stringify({
                   orderId: order.id,
                   piPaymentId: paymentId,
@@ -1143,6 +1164,7 @@ export function CheckoutPage({
               pushLog('2. Approving payment amount with Pi Platform...');
               await apiRequest('/api/v1/payments/approve', {
                 method: 'POST',
+                headers: checkoutHeaders,
                 body: JSON.stringify({ piPaymentId: paymentId }),
               });
             },
@@ -1157,6 +1179,7 @@ export function CheckoutPage({
                 receipt: { grossPi: string; feePi: string; netSellerPi: string; network: string; verifiedByPiApi: boolean };
               }>('/api/v1/payments/complete', {
                 method: 'POST',
+                headers: checkoutHeaders,
                 body: JSON.stringify({ piPaymentId: paymentId, txid }),
               });
               onReceiptReady({
@@ -1180,6 +1203,7 @@ export function CheckoutPage({
       pushLog(`1. Locking order total on server (${piPaymentId})...`);
       await apiRequest('/api/v1/payments/create', {
         method: 'POST',
+        headers: checkoutHeaders,
         body: JSON.stringify({
           orderId: order.id,
           piPaymentId,
@@ -1190,6 +1214,7 @@ export function CheckoutPage({
       pushLog('2. Approving server payment intent...');
       await apiRequest('/api/v1/payments/approve', {
         method: 'POST',
+        headers: checkoutHeaders,
         body: JSON.stringify({ piPaymentId }),
       });
 
@@ -1204,6 +1229,7 @@ export function CheckoutPage({
         receipt: { grossPi: string; feePi: string; netSellerPi: string; network: string; verifiedByPiApi: boolean };
       }>('/api/v1/payments/complete', {
         method: 'POST',
+        headers: checkoutHeaders,
         body: JSON.stringify({ piPaymentId, txid: simulatedTxid }),
       });
 

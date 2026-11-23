@@ -4,7 +4,12 @@ import { matchPurchaseRequestToListings } from '../../../../packages/matching-en
 import { calculateCommission } from '../../../../packages/payment-core/src/commission-engine.ts';
 import { multiplyBpsStroops, piToStroops, stroopsToPi, subStroops } from '../../../../packages/payment-core/src/decimal-money.ts';
 import { PlanTier, UserRole } from '../../../../packages/shared/src/types.ts';
-import { generateId, generateOpaqueToken } from '../crypto.ts';
+import {
+  createGuestCheckoutTokenAsync,
+  generateId,
+  generateOpaqueToken,
+  verifyGuestCheckoutTokenAsync,
+} from '../crypto.ts';
 import { buildAuditInsertStatement, getClientIp, requireAuth, requireRole } from '../security.ts';
 import type { WorkerEnv, WorkerVariables } from '../types.ts';
 
@@ -74,7 +79,7 @@ export function createCommerceRoutes() {
            JOIN inventory i ON i.product_id = p.id
            JOIN merchants m ON m.id = p.merchant_id
            JOIN categories c ON c.id = p.category_id
-           WHERE p.is_active = 1
+           WHERE p.is_active = 1 AND m.verification_status NOT IN ('SUSPENDED', 'REJECTED')
            ORDER BY p.created_at DESC`
         )
         .all<Record<string, unknown>>(),
@@ -84,7 +89,7 @@ export function createCommerceRoutes() {
            FROM services s
            JOIN merchants m ON m.id = s.merchant_id
            JOIN categories c ON c.id = s.category_id
-           WHERE s.is_active = 1
+           WHERE s.is_active = 1 AND m.verification_status NOT IN ('SUSPENDED', 'REJECTED')
            ORDER BY s.created_at DESC`
         )
         .all<Record<string, unknown>>(),
@@ -215,7 +220,7 @@ export function createCommerceRoutes() {
            FROM products p
            JOIN inventory i ON i.product_id = p.id
            JOIN merchants m ON m.id = p.merchant_id
-           WHERE p.is_active = 1`
+           WHERE p.is_active = 1 AND m.verification_status NOT IN ('SUSPENDED', 'REJECTED')`
         )
         .all<Record<string, unknown>>(),
       db
@@ -224,7 +229,7 @@ export function createCommerceRoutes() {
                   m.verification_status, m.reputation_avg_x100
            FROM services s
            JOIN merchants m ON m.id = s.merchant_id
-           WHERE s.is_active = 1`
+           WHERE s.is_active = 1 AND m.verification_status NOT IN ('SUSPENDED', 'REJECTED')`
         )
         .all<Record<string, unknown>>(),
     ]);
@@ -444,11 +449,18 @@ export function createCommerceRoutes() {
       }
       merchantId = auth.merchantId;
       const merch = await db
-        .prepare('SELECT plan_tier, custom_fee_bps FROM merchants WHERE id = ?')
+        .prepare('SELECT plan_tier, custom_fee_bps, verification_status FROM merchants WHERE id = ?')
         .bind(merchantId)
-        .first<{ plan_tier: PlanTier; custom_fee_bps: number | null }>();
-      planTier = merch!.plan_tier;
-      customFeeBps = merch!.custom_fee_bps;
+        .first<{ plan_tier: PlanTier; custom_fee_bps: number | null; verification_status: string }>();
+      if (!merch) return c.json({ error: 'MERCHANT_NOT_FOUND' }, 404);
+      if (merch.verification_status === 'SUSPENDED' || merch.verification_status === 'REJECTED') {
+        return c.json(
+          { error: 'MERCHANT_UNAVAILABLE', message: 'This merchant account is currently suspended or unavailable.' },
+          403
+        );
+      }
+      planTier = merch.plan_tier;
+      customFeeBps = merch.custom_fee_bps;
       unitPriceStroops = piToStroops(d.externalAmountPi);
       subtotalStroops = unitPriceStroops * d.quantity;
       itemTitle = d.externalTitle;
@@ -456,7 +468,7 @@ export function createCommerceRoutes() {
       if (!d.listingId) return c.json({ error: 'LISTING_ID_REQUIRED' }, 400);
       const prod = await db
         .prepare(
-          `SELECT p.*, i.quantity_available, m.plan_tier, m.custom_fee_bps
+          `SELECT p.*, i.quantity_available, m.plan_tier, m.custom_fee_bps, m.verification_status
            FROM products p
            JOIN inventory i ON i.product_id = p.id
            JOIN merchants m ON m.id = p.merchant_id
@@ -466,6 +478,12 @@ export function createCommerceRoutes() {
         .first<Record<string, unknown>>();
 
       if (!prod) return c.json({ error: 'PRODUCT_NOT_FOUND' }, 404);
+      if (prod.verification_status === 'SUSPENDED' || prod.verification_status === 'REJECTED') {
+        return c.json(
+          { error: 'MERCHANT_UNAVAILABLE', message: 'This merchant account is currently suspended or unavailable.' },
+          403
+        );
+      }
       if (Number(prod.quantity_available) < d.quantity) {
         return c.json(
           { error: 'INSUFFICIENT_INVENTORY', message: 'Requested quantity exceeds available inventory' },
@@ -485,7 +503,7 @@ export function createCommerceRoutes() {
       if (!d.listingId) return c.json({ error: 'LISTING_ID_REQUIRED' }, 400);
       const srv = await db
         .prepare(
-          `SELECT s.*, m.plan_tier, m.custom_fee_bps
+          `SELECT s.*, m.plan_tier, m.custom_fee_bps, m.verification_status
            FROM services s
            JOIN merchants m ON m.id = s.merchant_id
            WHERE s.id = ? AND s.is_active = 1`
@@ -494,6 +512,12 @@ export function createCommerceRoutes() {
         .first<Record<string, unknown>>();
 
       if (!srv) return c.json({ error: 'SERVICE_NOT_FOUND' }, 404);
+      if (srv.verification_status === 'SUSPENDED' || srv.verification_status === 'REJECTED') {
+        return c.json(
+          { error: 'MERCHANT_UNAVAILABLE', message: 'This merchant account is currently suspended or unavailable.' },
+          403
+        );
+      }
 
       merchantId = String(srv.merchant_id);
       planTier = srv.plan_tier as PlanTier;
@@ -566,6 +590,12 @@ export function createCommerceRoutes() {
       .bind(merchantId)
       .first();
 
+    const guestCheckoutToken = await createGuestCheckoutTokenAsync(
+      orderId,
+      merchantId,
+      c.get('runtimeConfig').sessionSecret
+    );
+
     return c.json(
       {
         order: {
@@ -582,6 +612,7 @@ export function createCommerceRoutes() {
           netSellerPi: commission.netSellerPi,
           effectiveRateBps: commission.effectiveRateBps,
           status: 'AWAITING_PAYMENT',
+          guestCheckoutToken,
           merchant: merchantInfo,
         },
       },
@@ -606,6 +637,39 @@ export function createCommerceRoutes() {
 
     if (!order) return c.json({ error: 'ORDER_NOT_FOUND' }, 404);
 
+    const guestToken =
+      c.req.header('x-guest-checkout-token')?.trim() ||
+      c.req.query('guestCheckoutToken')?.trim();
+    const guestCheck = await verifyGuestCheckoutTokenAsync(
+      guestToken,
+      String(order.id),
+      c.get('runtimeConfig').sessionSecret
+    );
+
+    const isAuthorizedDetailViewer =
+      guestCheck.valid ||
+      (Boolean(auth) &&
+        (auth!.role === UserRole.ADMIN ||
+          auth!.role === UserRole.SUPER_ADMIN ||
+          (auth!.merchantId && auth!.merchantId === String(order.merchant_id)) ||
+          (order.buyer_user_id && auth!.userId === String(order.buyer_user_id)) ||
+          (!order.buyer_user_id &&
+            order.buyer_email &&
+            String(order.buyer_email).toLowerCase() === auth!.email.toLowerCase())));
+
+    if (!isAuthorizedDetailViewer) {
+      if (!auth) {
+        return c.json(
+          {
+            error: 'AUTHENTICATION_OR_CHECKOUT_TOKEN_REQUIRED',
+            message: 'Sign in or provide a valid guest checkout token to view order details.',
+          },
+          401
+        );
+      }
+      return c.json({ error: 'FORBIDDEN', message: 'You do not have permission to view this order.' }, 403);
+    }
+
     const [itemsRes, payment] = await Promise.all([
       db.prepare('SELECT * FROM order_items WHERE order_id = ?').bind(String(order.id)).all(),
       db
@@ -614,37 +678,19 @@ export function createCommerceRoutes() {
         .first<Record<string, unknown>>(),
     ]);
 
-    const isAuthorizedDetailViewer =
-      Boolean(auth) &&
-      (auth!.role === UserRole.ADMIN ||
-        auth!.role === UserRole.SUPER_ADMIN ||
-        (auth!.merchantId && auth!.merchantId === String(order.merchant_id)) ||
-        (order.buyer_user_id && auth!.userId === String(order.buyer_user_id)) ||
-        String(order.buyer_email || '').toLowerCase() === auth!.email.toLowerCase());
-
-    const safeOrder = { ...order };
-    const safePayment = payment ? { ...payment } : null;
-    if (!isAuthorizedDetailViewer) {
-      delete safeOrder.buyer_email;
-      delete safeOrder.buyer_user_id;
-      if (safePayment) {
-        delete safePayment.payer_pi_uid;
-      }
-    }
-
     return c.json({
       order: {
-        ...safeOrder,
+        ...order,
         subtotalPi: stroopsToPi(Number(order.subtotal_stroops)),
         discountPi: stroopsToPi(Number(order.discount_stroops)),
         serviceFeePi: stroopsToPi(Number(order.service_fee_stroops)),
         totalPi: stroopsToPi(Number(order.total_stroops)),
       },
       items: itemsRes.results || [],
-      payment: safePayment
+      payment: payment
         ? {
-            ...safePayment,
-            amountPi: stroopsToPi(Number(payment!.amount_stroops)),
+            ...payment,
+            amountPi: stroopsToPi(Number(payment.amount_stroops)),
           }
         : null,
     });

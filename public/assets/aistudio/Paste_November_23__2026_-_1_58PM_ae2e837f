@@ -1,0 +1,1051 @@
+TRADE CONNECT PI — FINAL TESTNET COMPLETION MISSION
+
+Complete Repository Audit, Critical Bug Fixes, Payment Security, AI, International Commerce, Infrastructure & Production-Quality Testnet Readiness
+
+You are the principal software architect, senior full-stack engineer, Cloudflare infrastructure engineer, database engineer, application security engineer, Pi Network integration engineer, payment verification specialist, AI engineer, and QA lead responsible for completing TRADE CONNECT PI.
+
+This is an EXECUTION ASSIGNMENT.
+
+Do not merely inspect the repository, write recommendations, or produce a list of bugs. Inspect the existing project, reproduce verified problems, implement safe fixes, add regression tests, verify the complete application, update documentation, and prepare a reliable Testnet release.
+
+The objective is to complete the existing application without unnecessarily rewriting its architecture or breaking existing functionality.
+
+---
+
+1. PROJECT IDENTITY AND SOURCE OF TRUTH
+
+Product: TRADE CONNECT PI
+
+GitHub repository:
+https://github.com/AuthorFarhanFaiz/Pi_app
+
+Primary branch:
+main
+
+Existing Cloudflare Worker:
+pi-app
+
+Existing Worker URL:
+https://pi-app.farhanfaiz-author.workers.dev/
+
+Existing Testnet application:
+https://testnet.pi-trade-connect.site
+
+Existing Mainnet domain reservation:
+https://pi-trade-connect.site
+
+Architecture:
+
+- React
+- TypeScript
+- Cloudflare Workers
+- Hono
+- Cloudflare D1
+- Existing shared packages and integrations
+
+The latest actual repository contents are the source of truth.
+
+Do not assume that old audit findings remain valid. Reinspect the current code and reproduce every alleged problem before changing it.
+
+Inspect all relevant files, packages, routes, migrations, workflows, integrations, configurations, tests and documentation.
+
+Do not limit discovery to the directories listed in this prompt.
+
+2. ABSOLUTE ENVIRONMENT BOUNDARIES
+
+THIS MISSION IS TESTNET ONLY.
+
+Expected Testnet configuration:
+
+PI_NETWORK_MODE=testnet_sandbox
+
+Testnet application:
+https://testnet.pi-trade-connect.site
+
+Testnet Worker:
+pi-app
+
+Keep these existing safety defaults:
+
+ENABLE_HIGH_VALUE_PAYMENTS=false
+
+ENABLE_CUSTODIAL_A2U_PAYOUTS=false
+
+MANDATORY RESTRICTIONS:
+
+1. Do not convert the existing Testnet Worker into a Mainnet Worker.
+2. Do not change the existing Mainnet Developer Portal configuration.
+3. Do not point the root domain to the Testnet Worker.
+4. Do not change Mainnet DNS routing.
+5. Do not enable live Mainnet transactions.
+6. Do not initiate real Pi transfers.
+7. Do not enable custodial payouts.
+8. Do not enable high-value payments.
+9. Do not overwrite existing production or Testnet secrets.
+10. Do not reset or delete existing D1 data.
+11. Do not deploy unverified code.
+12. Do not make irreversible infrastructure changes.
+
+The root domain is reserved for a separate Mainnet environment. The Testnet application must continue using its existing subdomain.
+
+If a proposed change could affect Mainnet, stop and document the dependency. Do not execute it.
+
+3. EXECUTION PRINCIPLES
+
+Follow these principles throughout the mission:
+
+- Preserve existing working functionality.
+- Fix verified bugs rather than rewriting working systems.
+- Prioritize security and financial correctness.
+- Never invent API capabilities, external permissions, test results or successful integrations.
+- Never expose secrets or credentials.
+- Never request API keys, private keys, passwords or wallet seeds in chat.
+- Never hardcode secrets.
+- Never weaken security to make tests pass.
+- Never delete failing security tests simply to obtain a passing test suite.
+- Do not introduce unnecessary paid infrastructure.
+- Do not introduce fake merchants, products, orders, payments, statistics or transactions.
+- Do not claim that a feature works merely because its source file exists.
+- Distinguish mocked tests from real integration verification.
+
+Keep the implementation automatic wherever reliable automation is technically possible.
+
+Do not turn a properly automated workflow into a manual process without a concrete technical or legal reason.
+
+4. COMPLETE REPOSITORY AUDIT
+
+Inspect the entire current repository.
+
+At minimum inspect:
+
+Frontend:
+
+- src/
+- src/pages/
+- src/components/
+- src/hooks/
+- src/lib/
+
+Worker:
+
+- apps/worker/
+- apps/worker/src/routes/
+- apps/worker/src/middleware/
+- apps/worker/src/services/
+
+Database:
+
+- database/d1/migrations/
+
+Packages:
+
+- packages/ai-core/
+- packages/pi-sdk/
+- packages/commerce-core/
+- packages/security/
+
+Integrations:
+
+- integrations/woocommerce/
+- integrations/javascript/
+- integrations/php/
+
+Infrastructure:
+
+- wrangler.toml
+- package.json
+- package-lock.json
+- CI/CD workflows
+- Cloudflare configuration
+
+Documentation:
+
+- docs/
+- README.md
+- all relevant integration and deployment guides
+
+Create a feature inventory with these statuses:
+
+- IMPLEMENTED_AND_VERIFIED
+- IMPLEMENTED_NOT_FULLY_VERIFIED
+- PARTIALLY_IMPLEMENTED
+- BROKEN
+- MISSING
+- BLOCKED_BY_CREDENTIALS
+- BLOCKED_BY_EXTERNAL_APPROVAL
+- UNSAFE_FOR_TESTNET
+
+Identify serious bugs, their exact files, reproduction steps, severity and impact.
+
+Do not stop after producing the inventory. Continue with implementation.
+
+5. CRITICAL PAYMENT SECURITY AND CORRECTNESS
+
+This is the highest-priority engineering area.
+
+Inspect the entire payment lifecycle, especially:
+
+apps/worker/src/routes/payments.ts
+
+Review:
+
+- Payment creation
+- Payment approval
+- Payment completion
+- Payment cancellation
+- Pi server verification
+- Order creation and updates
+- Inventory changes
+- Commission calculations
+- Ledger entries
+- Payment events
+- Webhooks
+- Idempotency
+- Refunds
+- Disputes
+- Reconciliation
+
+5.1 Authorization
+
+Verify every payment endpoint.
+
+Prevent:
+
+- Buyer A accessing Buyer B's payments.
+- One merchant accessing another merchant's records.
+- Unauthorized payment approval.
+- Unauthorized payment completion.
+- Unauthorized cancellation.
+- Unauthorized refunds.
+- Unauthorized administrative operations.
+- Payment-ID-only authorization.
+- Client-controlled ownership or payment status.
+
+Preserve legitimate guest checkout through secure, unguessable, short-lived and appropriately scoped authorization.
+
+Enforce authorization on the server for every sensitive operation.
+
+5.2 Payment atomicity
+
+Review the actual Cloudflare D1 execution model.
+
+Ensure payment completion and dependent financial records cannot become inconsistent.
+
+Required protections:
+
+- Duplicate callbacks cannot duplicate financial records.
+- Concurrent callbacks cannot complete the same payment inconsistently.
+- Order and payment state remain consistent.
+- Inventory cannot be oversold.
+- Commission cannot be credited twice.
+- Ledger entries cannot be duplicated.
+- Failed operations can be retried or reconciled safely.
+- Every important transition is auditable.
+
+Use appropriate D1 batches, conditional updates, uniqueness constraints and recovery mechanisms.
+
+Do not assume separate database statements form one atomic transaction.
+
+5.3 Pi verification
+
+Verify all relevant Pi Platform API v2 interactions.
+
+The backend must independently verify transactions.
+
+Never accept frontend success messages as authoritative.
+
+Validate:
+
+- Transaction existence
+- Exact amount
+- Correct network
+- Correct payer and recipient where supported
+- Correct order/payment reference
+- Transaction status
+- Duplicate transaction use
+- Expiration
+- Network mismatch
+- Invalid or incomplete transactions
+
+Handle provider timeouts, unavailable APIs, retries and conflicting responses safely.
+
+A payment must never become successful merely because the browser reports success.
+
+5.4 Refund and cancellation safety
+
+Verify that refunds and cancellations:
+
+- Require authorization.
+- Reference valid original transactions.
+- Prevent duplicate processing.
+- Respect original amounts.
+- Preserve audit history.
+- Use safe state transitions.
+
+Do not advertise unsupported refund capabilities.
+
+6. PI NETWORK TESTNET INTEGRATION
+
+Inspect the actual SDK, authentication, payment and backend implementations.
+
+Verify:
+
+- SDK initialization
+- Authentication
+- Access token handling
+- Backend verification
+- Payment creation
+- Approval callbacks
+- Completion callbacks
+- Cancellation callbacks
+- Transaction verification
+- Network separation
+- Error handling
+- Retry behaviour
+
+Keep these credentials distinct:
+
+- Pi App ID
+- Pi OAuth Client ID
+- Pi server API key
+- Other application secrets
+
+Never assume one credential can replace another.
+
+Do not expose credentials in browser bundles, source code, logs or GitHub.
+
+6.1 Pi Sign-In clarification
+
+The owner has configured the Testnet Pi Sign-In callback and added the Cloudflare secret named:
+
+PI_OAUTH_CLIENT_ID
+
+Do not assume that adding the secret alone completes OAuth authentication.
+
+Inspect the actual current implementation and official Pi documentation.
+
+The owner is awaiting Pi Support clarification about the required authentication model.
+
+If the official clarification is not available:
+
+- Preserve the existing email/password authentication.
+- Preserve the existing Pi account-linking functionality.
+- Do not invent an OAuth flow.
+- Do not create fake email/password accounts.
+- Do not assign merchant or admin roles based on Pi identity.
+- Document the exact unresolved dependency.
+
+When clarification becomes available, implement the supported flow using the official requirements.
+
+Pi-only accounts must not receive fabricated email addresses or passwords.
+
+7. SUPER ADMIN AND ROLE SECURITY
+
+The only authorized Super Admin identity is:
+
+author.farhanfaiz@gmail.com
+
+Preserve the existing owner account and its access.
+
+Requirements:
+
+- Remove public ADMIN_BOOTSTRAP registration if present.
+- Never grant privileged roles based on client-supplied role, accountType, email or query parameters.
+- Never allow users to promote themselves.
+- Never allow another user to claim the Super Admin identity.
+- Verify control of the exact normalized owner email.
+- Enforce a database-level single-Super-Admin invariant.
+- Protect concurrent bootstrap attempts.
+- Require MFA/passkey for Super Admin where supported.
+- Require re-authentication for highly sensitive actions.
+- Protect account recovery against privilege escalation.
+
+Do not lock the legitimate owner out during migration.
+
+Implement server-side RBAC.
+
+Roles:
+
+- SUPER_ADMIN
+- ADMIN
+- MERCHANT
+- BUYER
+- GUEST
+
+ADMIN must not automatically inherit all SUPER_ADMIN capabilities.
+
+Enforce object-level authorization and merchant tenant isolation on every relevant endpoint.
+
+8. AUTHENTICATION AND ACCOUNT SECURITY
+
+Audit:
+
+- Registration
+- Login
+- Email verification
+- Password reset
+- MFA
+- WebAuthn/passkeys
+- Sessions
+- Logout
+- CSRF
+- Account recovery
+- Login rate limits
+- Account lockout
+- Session revocation
+
+Ensure:
+
+- Secure password hashing.
+- Verified email ownership before sensitive capabilities.
+- Secure session rotation.
+- Secure cookies.
+- Protection against session fixation.
+- Protection against brute force and credential stuffing.
+- Protection against replay.
+- Protection against account takeover.
+- Safe recovery workflows.
+- No account enumeration where avoidable.
+- Clear separation of temporary lock, suspension, fraud review and merchant rejection.
+
+Do not automatically or permanently block legitimate users without sufficient evidence and a recoverable process.
+
+9. DATABASE AND FINANCIAL INTEGRITY
+
+Inspect every D1 migration, including the latest migration actually present in the repository.
+
+Do not assume the listed migrations are exhaustive.
+
+Verify:
+
+- Migration order
+- Foreign keys
+- Indexes
+- Unique constraints
+- Referential integrity
+- Audit protections
+- Financial records
+- Idempotent seed data
+- Exact monetary representation
+- Timestamps
+- Nullable fields
+- Backward compatibility
+
+Never use floating-point calculations for financial accounting.
+
+Use integer Pi stroops for Pi-denominated amounts where appropriate, and exact representations for other currencies.
+
+Review:
+
+- users
+- merchants
+- products
+- orders
+- order_items
+- payments
+- transactions
+- commissions
+- refunds
+- disputes
+- payment_events
+- idempotency_keys
+- inventory
+- audit_logs
+- AI conversations and messages
+
+Preserve existing records.
+
+Use additive migrations wherever practical.
+
+Do not drop tables, reset production data or overwrite existing financial records.
+
+Test migrations against a clean database and a representative existing schema.
+
+Clearly distinguish local migration results from remote D1 migration status.
+
+10. TRADE CONNECT AI
+
+Complete the existing TRADE CONNECT AI foundation.
+
+Keep it independent from Meridian AI.
+
+Do not mix:
+
+- Credentials
+- Conversation histories
+- Knowledge bases
+- User data
+- Provider configurations
+
+Inspect the existing AI implementation before modifying it.
+
+AI should assist buyers, merchants and general users with:
+
+- Product discovery
+- Platform guidance
+- Checkout explanations
+- Payment troubleshooting
+- Order status explanations
+- Merchant onboarding
+- Store setup
+- WooCommerce integration
+- Platform documentation
+- International commerce guidance
+
+AI must never invent:
+
+- Product prices
+- Availability
+- Inventory
+- Merchant verification
+- Payment success
+- Order status
+- Refund status
+- Platform statistics
+
+Use authorized backend data when live information is needed.
+
+Clearly distinguish verified platform data, documentation, general guidance and unavailable information.
+
+AI security
+
+The initial implementation must remain READ-ONLY.
+
+It must not:
+
+- Create orders
+- Approve or complete payments
+- Cancel payments
+- Initiate refunds
+- Transfer Pi
+- Change balances
+- Change user roles
+- Modify merchant records
+- Execute arbitrary SQL
+- Access unrestricted database queries
+- Read secrets
+
+Implement:
+
+- Server-side provider credentials
+- Role-aware access
+- Conversation ownership
+- Input validation
+- Rate limiting
+- Provider timeouts
+- Token/cost limits
+- Abuse protection
+- Safe error handling
+- Retention controls
+
+If the configured AI provider is unavailable, show a truthful unavailable/configuration state.
+
+Do not generate fake AI responses.
+
+Verify guest, buyer, merchant and admin isolation.
+
+11. INTERNATIONAL COMMERCE AND EXISTING MARKETPLACE INTEGRATIONS
+
+The product's core objective is to connect existing commerce ecosystems.
+
+Prioritize:
+
+- WooCommerce
+- Existing online stores
+- Merchant networks
+- Suppliers and wholesalers
+- Existing marketplace APIs
+- Digital product sellers
+- Service providers
+- Retail businesses
+
+Do not build a business strategy dependent on paid advertising or creating an audience from zero.
+
+Inspect existing:
+
+- WooCommerce plugin
+- JavaScript SDK
+- PHP SDK
+- Merchant APIs
+- Product services
+- Inventory services
+- Order services
+- Payment webhooks
+
+Verify actual functionality.
+
+WooCommerce must be tested for:
+
+- Plugin activation
+- Configuration
+- Authentication
+- Product synchronization where implemented
+- Checkout integration
+- Payment callbacks
+- Webhook signatures
+- Duplicate event protection
+- Error handling
+
+Do not claim integration with Shopify or another marketplace unless a real supported integration exists and its execution path has been verified.
+
+Where credentials or approval are unavailable, implement independent adapter interfaces where feasible and mark them accurately as blocked or not configured.
+
+Do not scrape restricted marketplaces or bypass their terms.
+
+12. UNIVERSAL PAYMENT VERIFICATION FOUNDATION
+
+Inspect existing capabilities before introducing new architecture.
+
+Where feasible, implement a provider-independent verification interface.
+
+Keep each network's verification method separate.
+
+Potential future adapters:
+
+- Pi Network
+- Bitcoin
+- Ethereum
+- BNB Smart Chain
+- Polygon
+- Solana
+
+Do not claim a network is supported until its adapter has actual implementation and tests.
+
+For EVM assets, verify the correct chain, transaction receipt, token contract and transfer event.
+
+For Bitcoin, verify transaction outputs and confirmations.
+
+For Solana, verify signature, execution status and relevant transfers.
+
+For Pi, use the official supported Pi payment verification flow.
+
+Use public infrastructure only where permitted.
+
+Support sensible timeout, retry, rate-limit and response-validation policies.
+
+If sources disagree, return a review/conflict state rather than confirming payment.
+
+Distinguish blockchain evidence from bank/provider confirmation and manually submitted screenshots.
+
+A screenshot is not automatic proof of payment.
+
+Do not make multiple independent RPC providers mandatory if that would make a valid existing workflow unreliable or inaccessible. Document the confidence level and verification method.
+
+13. FRAUD, RISK AND RECONCILIATION
+
+Where supported by existing architecture, implement reliable detection for:
+
+- Duplicate transaction references
+- Incorrect amounts
+- Wrong recipients
+- Reused evidence
+- Repeated failed attempts
+- Payment/order mismatch
+- Webhook replay
+- Suspicious refund patterns
+- Abnormal merchant activity
+- Account takeover signals
+
+Use transparent risk reasons and auditable evidence.
+
+AI must never independently confirm payments, transfer funds or permanently freeze accounts.
+
+Build automatic reconciliation for pending and inconsistent payment states where technically supported.
+
+Every automated action must be idempotent, auditable and recoverable.
+
+14. UI/UX AND MOBILE-FIRST EXPERIENCE
+
+Improve the actual application experience without deleting existing features.
+
+Review the entire frontend.
+
+Make the application understandable to international buyers and merchants.
+
+Navigation should make the existing capabilities easy to discover.
+
+Possible sections:
+
+- Home
+- Explore
+- Categories
+- Orders
+- Wallet & Payments
+- My Business
+- AI Assistant
+- Notifications
+- Account
+
+Keep admin functions separate and protected.
+
+Buyer journeys:
+
+- Browse
+- Discover products
+- Understand seller information
+- Checkout
+- Understand payment instructions
+- View orders
+- Access support
+
+Merchant journeys:
+
+- Register
+- Understand onboarding
+- Configure store
+- Add products
+- Manage inventory
+- Connect integrations
+- Manage orders
+- Understand transactions and commissions
+
+Admin journeys:
+
+- User management
+- Merchant review
+- Orders
+- Payments
+- Disputes
+- Risk events
+- Categories
+- Settings
+- Audit logs
+
+Design requirements:
+
+- Professional typography
+- Consistent spacing
+- Clear hierarchy
+- Accessible forms and controls
+- Consistent buttons and cards
+- Responsive tables
+- Useful empty states
+- Clear loading states
+- Clear error states
+- Accurate success and failure messages
+- Light/dark theme compatibility where supported
+- Localization-ready architecture
+- No misleading statistics
+- No fake verification badges
+
+Test narrow mobile screens, tablets and desktop.
+
+Verify no horizontal overflow, overlapping controls, inaccessible forms or broken checkout layouts.
+
+Do not introduce unnecessary decorative complexity.
+
+15. CLOUDFLARE INFRASTRUCTURE
+
+Inspect the real Cloudflare architecture and configuration.
+
+Review:
+
+- wrangler.toml
+- Worker bindings
+- D1
+- KV and R2 if used
+- Worker assets
+- API routes
+- Cron triggers
+- Secrets
+- Environment variables
+- Health endpoint
+- Deployment workflow
+
+Differentiate configuration required for:
+
+- Testnet sandbox
+- Live Testnet features
+- Mainnet
+
+Do not make disabled optional features require secrets.
+
+Never expose secret values in health responses.
+
+Validate configuration without logging sensitive values.
+
+Preserve the existing Testnet Worker and its workers.dev fallback.
+
+Do not change Mainnet infrastructure.
+
+16. DEPENDENCIES AND CI/CD
+
+Inspect:
+
+- package.json
+- package-lock.json
+- Existing package-manager configuration
+- TypeScript configuration
+- ESLint
+- Wrangler
+- Vitest
+- GitHub Actions
+
+Verify dependency and lockfile consistency.
+
+Use the repository's intended package manager.
+
+Run a clean lockfile-based installation.
+
+Fix verified:
+
+- Missing dependencies
+- Lockfile mismatches
+- Broken scripts
+- Type errors
+- Lint errors
+- Version conflicts
+- Vulnerable dependencies
+
+Do not introduce unnecessary dependency changes.
+
+Ensure GitHub CI works in a clean Linux environment.
+
+17. SECURITY AUDIT
+
+Audit:
+
+- Authentication
+- Authorization
+- Session security
+- CSRF
+- XSS
+- SQL injection
+- SSRF
+- CORS
+- CSP
+- Cookies
+- API authorization
+- Webhook signatures
+- Encryption
+- File uploads
+- Rate limits
+- Secret handling
+- Error leakage
+- Audit logs
+- Admin endpoints
+- Guest checkout
+- Payment callbacks
+- AI access controls
+
+Verify that secrets are not committed or exposed in frontend bundles.
+
+Review the security scanner itself. Do not describe a limited pattern scanner as a complete security audit.
+
+Add regression tests for every fixed security vulnerability.
+
+18. COMPLETE TESTING AND VERIFICATION
+
+Run all applicable tests.
+
+Minimum verification:
+
+1. Clean dependency installation
+2. TypeScript typecheck
+3. ESLint
+4. Unit tests
+5. Integration tests
+6. D1 migration tests
+7. Worker tests
+8. Authentication tests
+9. Super Admin security tests
+10. RBAC tests
+11. IDOR tests
+12. Payment authorization tests
+13. Payment lifecycle tests
+14. Payment idempotency tests
+15. Payment concurrency tests
+16. Pi sandbox tests where possible
+17. AI provider tests
+18. AI isolation tests
+19. WooCommerce tests
+20. SDK tests
+21. Security scans
+22. Frontend build
+23. Worker build
+24. Deployment configuration validation
+25. Secret scanning
+26. Browser E2E tests
+27. Mobile responsive checks
+
+For each failed test, investigate the underlying cause.
+
+Do not fake successful results.
+
+Do not silently skip tests.
+
+If external credentials or approvals are unavailable, report the test as BLOCKED and state the exact reason.
+
+Do not describe mocks as real provider integration tests.
+
+19. DOCUMENTATION
+
+Update all relevant documentation to match the actual implementation.
+
+Review:
+
+- README
+- Architecture
+- Deployment
+- Environment variables
+- D1 migrations
+- Pi integration
+- Payment lifecycle
+- Security
+- AI configuration
+- Merchant onboarding
+- WooCommerce
+- SDKs
+- Troubleshooting
+
+Document:
+
+- What works
+- What is incomplete
+- What needs credentials
+- What needs external approval
+- How to run tests
+- How to apply migrations
+- How to verify Testnet health
+- How to deploy safely
+- How to recover from failures
+
+Never document an unimplemented feature as complete.
+
+20. GIT AND RELEASE SAFETY
+
+Use a reviewable branch or changeset.
+
+Do not directly overwrite main with unverified work.
+
+Before committing:
+
+- Inspect every changed file.
+- Review the complete diff.
+- Check for accidental deletions.
+- Check for secrets.
+- Check generated files.
+- Check migrations.
+- Check lockfile consistency.
+- Check regression tests.
+- Check documentation.
+
+Do not commit secrets or credentials.
+
+Do not deploy a known-broken payment implementation.
+
+Do not run destructive database operations.
+
+After the changes pass all required checks, prepare the Testnet release.
+
+Deploy only to the existing Testnet environment when the configuration and verification gates are satisfied.
+
+Never deploy to Mainnet as part of this mission.
+
+If a safe deployment cannot be verified, stop before deployment and provide the exact reason.
+
+21. FINAL EXECUTION WORKFLOW
+
+Follow this order:
+
+PHASE A — Full repository discovery and bug inventory.
+
+PHASE B — Critical payment, authentication and authorization fixes.
+
+PHASE C — Database and financial integrity.
+
+PHASE D — Pi Testnet integration and account security.
+
+PHASE E — AI implementation and isolation.
+
+PHASE F — Commerce integrations and international architecture.
+
+PHASE G — Frontend, buyer, merchant and admin UX.
+
+PHASE H — Cloudflare infrastructure and CI/CD.
+
+PHASE I — Documentation and complete regression testing.
+
+PHASE J — Final diff review and Testnet deployment verification.
+
+Do not reopen previously verified completed work unless a concrete regression, security issue or dependency requires it.
+
+Avoid repeated partial test runs. Complete the implementation first, then conduct one comprehensive final verification, followed by targeted regression checks if a defect is discovered.
+
+Report progress honestly, but formal evidence-based gates determine completion.
+
+22. FINAL REPORT
+
+Provide one comprehensive final report containing:
+
+A. Executive summary
+
+B. Full feature inventory
+
+C. Serious bugs discovered and fixed
+
+D. Security findings and regression tests
+
+E. Payment lifecycle and authorization results
+
+F. Pi Testnet integration results
+
+G. Super Admin and RBAC results
+
+H. Database migrations and integrity results
+
+I. AI implementation and isolation results
+
+J. WooCommerce and SDK integration results
+
+K. UI/UX and mobile verification
+
+L. Cloudflare infrastructure and Worker health
+
+M. Exact test commands and actual PASS/FAIL/BLOCKED results
+
+N. Git branch, commit and changeset status
+
+O. Testnet deployment status
+
+P. Remaining blockers and exact owner actions
+
+Q. Final release classification
+
+Choose exactly one:
+
+1. NOT READY
+2. DEVELOPMENT READY
+3. TESTNET READY
+4. PRODUCTION CANDIDATE
+
+Do not classify the application as TESTNET READY unless the core Testnet functionality, critical security requirements, payment safeguards, deployment configuration and relevant regression tests have been verified.
+
+Do not classify it as PRODUCTION CANDIDATE merely because Testnet builds pass.
+
+---
+
+FINAL NON-NEGOTIABLE RULES
+
+- TESTNET ONLY.
+- Preserve existing working features.
+- Preserve existing user and financial data.
+- Never enable Mainnet transactions.
+- Never enable custodial payouts.
+- Never enable high-value payments.
+- Never create real Pi transactions.
+- Never expose credentials.
+- Never invent external permissions.
+- Never trust browser payment success.
+- Never grant unauthorized Super Admin privileges.
+- Keep TRADE CONNECT AI read-only.
+- Do not fake merchants, products, payments or statistics.
+- Do not claim integrations work without evidence.
+- Do not weaken security to pass tests.
+- Do not stop after writing an audit report.
+- Implement all safe and feasible verified fixes.
+- Report genuine external blockers honestly.
+
+FINAL OBJECTIVE:
+
+Deliver the most secure, reliable, professionally designed and internationally usable version of TRADE CONNECT PI that can genuinely be achieved in the existing Testnet environment, with evidence-backed payment security, account protection, database integrity, AI isolation, merchant integrations, automated workflows and complete Testnet verification.

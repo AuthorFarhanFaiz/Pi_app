@@ -9,6 +9,7 @@ import {
   generateApiKeyPairAsync,
   generateId,
   generateOpaqueToken,
+  isSafeHttpUrl,
   isSafeWebhookUrl,
   sha256HexAsync,
 } from '../crypto.ts';
@@ -307,6 +308,12 @@ export function createMerchantsRoutes() {
     if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
 
     const d = parsed.data;
+    if (d.websiteUrl && d.websiteUrl.trim()) {
+      const urlCheck = isSafeHttpUrl(d.websiteUrl);
+      if (!urlCheck.valid) {
+        return c.json({ error: 'INVALID_WEBSITE_URL', message: urlCheck.reason }, 400);
+      }
+    }
     const db = c.env.DB;
     const auditStmt = await buildAuditInsertStatement(db, {
       actorUserId: auth.userId,
@@ -417,6 +424,11 @@ export function createMerchantsRoutes() {
       })
       .safeParse(body);
     if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+
+    const storeUrlCheck = isSafeHttpUrl(parsed.data.storeUrl);
+    if (!storeUrlCheck.valid) {
+      return c.json({ error: 'INVALID_STORE_URL', message: storeUrlCheck.reason }, 400);
+    }
 
     const db = c.env.DB;
     if (parsed.data.environment === 'MAINNET') {
@@ -706,6 +718,13 @@ export function createMerchantsRoutes() {
       .safeParse(body);
     if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
 
+    if (parsed.data.imageUrl && parsed.data.imageUrl.trim()) {
+      const imgCheck = isSafeHttpUrl(parsed.data.imageUrl);
+      if (!imgCheck.valid) {
+        return c.json({ error: 'INVALID_IMAGE_URL', message: imgCheck.reason }, 400);
+      }
+    }
+
     let priceStroops: number;
     try {
       priceStroops = piToStroops(parsed.data.pricePi);
@@ -778,6 +797,13 @@ export function createMerchantsRoutes() {
       })
       .safeParse(body);
     if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
+
+    if (parsed.data.imageUrl && parsed.data.imageUrl.trim()) {
+      const imgCheck = isSafeHttpUrl(parsed.data.imageUrl);
+      if (!imgCheck.valid) {
+        return c.json({ error: 'INVALID_IMAGE_URL', message: imgCheck.reason }, 400);
+      }
+    }
 
     let rateStroops: number;
     try {

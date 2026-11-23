@@ -30,7 +30,10 @@ function createSqliteD1Adapter(): { db: Database.Database; d1: D1Database } {
   sqlite.pragma('foreign_keys = ON');
 
   const migrationsDir = path.resolve(process.cwd(), 'database/d1/migrations');
-  const files = fs.readdirSync(migrationsDir).filter((f) => f.endsWith('.sql')).sort();
+  const files = fs
+    .readdirSync(migrationsDir)
+    .filter((f) => f.endsWith('.sql'))
+    .sort((a, b) => parseInt(a, 10) - parseInt(b, 10));
   for (const f of files) {
     const sql = fs.readFileSync(path.join(migrationsDir, f), 'utf8');
     sqlite.exec(sql);
@@ -256,28 +259,11 @@ describe('Cloudflare Workers + Hono + D1 Full-Stack Suite', () => {
       expect(api404.status).toBe(404);
       expect(api404.headers.get('content-type')).toContain('application/json');
 
-      // 2. Register Super Admin via single-use ADMIN_BOOTSTRAP (second attempt must return 403)
-      const adminReg = await workerEntry.fetch(
+      // 2. ADMIN_BOOTSTRAP is removed (400); register sole authorized SUPER_ADMIN (author.farhanfaiz@gmail.com)
+      const removedBootstrap = await workerEntry.fetch(
         new Request('https://pi-app.farhanfaiz-author.workers.dev/api/v1/auth/register', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Origin: 'https://pi-app.farhanfaiz-author.workers.dev' },
-          body: JSON.stringify({
-            email: 'admin@pitradeconnect.test',
-            password: 'AdminPassword123!',
-            fullName: 'Platform Owner',
-            accountType: 'ADMIN_BOOTSTRAP',
-          }),
-        }),
-        env,
-        {} as ExecutionContext
-      );
-      expect(adminReg.status).toBe(201);
-      const adminCookie = extractSessionCookie(adminReg);
-
-      const secondBootstrap = await workerEntry.fetch(
-        new Request('https://pi-app.farhanfaiz-author.workers.dev/api/v1/auth/register', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             email: 'attacker@pitradeconnect.test',
             password: 'AdminPassword123!',
@@ -288,7 +274,26 @@ describe('Cloudflare Workers + Hono + D1 Full-Stack Suite', () => {
         env,
         {} as ExecutionContext
       );
-      expect(secondBootstrap.status).toBe(403);
+      expect(removedBootstrap.status).toBe(400);
+
+      const adminReg = await workerEntry.fetch(
+        new Request('https://pi-app.farhanfaiz-author.workers.dev/api/v1/auth/register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: 'https://pi-app.farhanfaiz-author.workers.dev' },
+          body: JSON.stringify({
+            email: 'author.farhanfaiz@gmail.com',
+            password: 'AdminPassword123!',
+            fullName: 'Platform Owner',
+            accountType: 'BUYER',
+          }),
+        }),
+        env,
+        {} as ExecutionContext
+      );
+      expect(adminReg.status).toBe(201);
+      const adminCookie = extractSessionCookie(adminReg);
+      const adminRegJson = (await adminReg.json()) as { user: { id: string } };
+      db.prepare("UPDATE users SET role = 'SUPER_ADMIN', email_verified = 1 WHERE id = ?").run(adminRegJson.user.id);
 
       // 3. Register Merchant, enroll SVG-QR TOTP MFA, test CSRF + MFA login
       const merchReg = await workerEntry.fetch(
@@ -412,14 +417,22 @@ describe('Cloudflare Workers + Hono + D1 Full-Stack Suite', () => {
         {} as ExecutionContext
       );
       expect(orderRes.status).toBe(201);
-      const { order } = (await orderRes.json()) as { order: { id: string; totalPi: string } };
+      const { order } = (await orderRes.json()) as {
+        order: { id: string; totalPi: string; guestCheckoutToken?: string };
+      };
       expect(order.totalPi).toBe('20');
+      expect(typeof order.guestCheckoutToken).toBe('string');
+
+      const guestPayHeaders = {
+        'Content-Type': 'application/json',
+        'X-Guest-Checkout-Token': order.guestCheckoutToken!,
+      };
 
       const piPaymentId = `pi_worker_${crypto.randomBytes(6).toString('hex')}`;
       const payCreateRes = await workerEntry.fetch(
         new Request('https://pi-app.farhanfaiz-author.workers.dev/api/v1/payments/create', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'idem_worker_101' },
+          headers: { ...guestPayHeaders, 'Idempotency-Key': 'idem_worker_101' },
           body: JSON.stringify({ orderId: order.id, piPaymentId }),
         }),
         env,
@@ -430,7 +443,7 @@ describe('Cloudflare Workers + Hono + D1 Full-Stack Suite', () => {
       const approveRes = await workerEntry.fetch(
         new Request('https://pi-app.farhanfaiz-author.workers.dev/api/v1/payments/approve', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: guestPayHeaders,
           body: JSON.stringify({ piPaymentId }),
         }),
         env,
@@ -442,7 +455,7 @@ describe('Cloudflare Workers + Hono + D1 Full-Stack Suite', () => {
       const completeRes = await workerEntry.fetch(
         new Request('https://pi-app.farhanfaiz-author.workers.dev/api/v1/payments/complete', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: guestPayHeaders,
           body: JSON.stringify({ piPaymentId, txid }),
         }),
         env,
@@ -483,7 +496,7 @@ describe('Cloudflare Workers + Hono + D1 Full-Stack Suite', () => {
       const sandboxBlocked = await liveApp.fetch(
         new Request('https://pi-app.farhanfaiz-author.workers.dev/api/v1/payments/create', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: guestPayHeaders,
           body: JSON.stringify({ orderId: order.id, piPaymentId: 'pi_sandbox_fake' }),
         }),
         liveEnv

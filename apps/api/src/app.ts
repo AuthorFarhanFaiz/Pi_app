@@ -80,6 +80,15 @@ export function createApiApp(options?: AppBuildOptions): { app: Express; db: Dat
         }
       },
       credentials: true,
+      allowedHeaders: [
+        'Content-Type',
+        'Authorization',
+        'X-CSRF-Token',
+        'Idempotency-Key',
+        'X-Session-Passive',
+        'X-Request-Id',
+        'X-Guest-Checkout-Token',
+      ],
     })
   );
 

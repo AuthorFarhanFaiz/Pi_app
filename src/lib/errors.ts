@@ -33,8 +33,44 @@ const ERROR_GUIDANCE: Record<string, string> = {
     'You have already sent an offer for this purchase request using the selected listing.',
   INSUFFICIENT_STOCK:
     'There is not enough stock available for the quantity requested.',
+  INSUFFICIENT_INVENTORY:
+    'There is not enough available inventory left to complete this purchase.',
   ORDER_NOT_FOUND:
     'That order record could not be found.',
+  ORDER_ALREADY_PAID:
+    'This order has already been paid. Open My Orders & Receipts to inspect your verified receipt.',
+  ORDER_NOT_PAYABLE:
+    'This order is already paid or is no longer open for checkout.',
+  ACTIVE_PAYMENT_EXISTS:
+    'A payment is already in progress for this order. Finish or cancel it before starting another.',
+  AUTHENTICATION_OR_CHECKOUT_TOKEN_REQUIRED:
+    'Please sign in to your shopper account or restart checkout from the marketplace to authorize payment.',
+  INVALID_CHECKOUT_TOKEN:
+    'Your guest checkout authorization expired or is invalid. Please start a fresh order from the marketplace.',
+  MERCHANT_UNAVAILABLE:
+    'This merchant storefront is currently paused or unavailable for new orders.',
+  SUPER_ADMIN_LOCKED:
+    'Platform Super Admin governance is locked exclusively to the verified authorized owner account.',
+  SUPER_ADMIN_IMMUTABLE:
+    'The Platform Super Admin role is permanently locked and cannot be reassigned.',
+  MERCHANT_ROLE_LOCKED:
+    'Merchant-linked user accounts cannot be converted to Admin or Buyer roles here.',
+  EMAIL_VERIFICATION_REQUIRED:
+    'Please verify your email address before performing Super Admin governance actions.',
+  STEP_UP_VERIFICATION_REQUIRED:
+    'This governance action requires fresh verification. Enter your 6-digit authenticator code, confirm your password, or verify a biometric passkey.',
+  INVALID_STEP_UP_CREDENTIALS:
+    'The step-up authenticator code or password you entered was incorrect.',
+  INVALID_EVIDENCE_URL:
+    'Evidence items must be valid https:// URLs or non-executable storage references.',
+  INVALID_IMAGE_URL:
+    'Listing image URLs must use https:// or http:// (or a valid local asset path).',
+  INVALID_STORE_URL:
+    'Store URLs must use valid https:// or http:// addresses.',
+  INVALID_WEBSITE_URL:
+    'Website URLs must use valid https:// or http:// addresses.',
+  MESSAGE_TOO_LONG:
+    'Your message exceeds the maximum length allowed. Please shorten your prompt and try again.',
   AI_PROVIDER_NOT_CONFIGURED:
     'Live AI chat requires a server-side AI provider key (GEMINI_API_KEY or AI_API_KEY). You can still browse all Verified Knowledge articles below.',
   AI_PROVIDER_UNAVAILABLE:

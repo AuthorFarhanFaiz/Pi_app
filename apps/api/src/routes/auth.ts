@@ -10,6 +10,7 @@ import {
   generateTotpSecret,
   verifyTotpCode,
   validatePasswordStrength,
+  isSafeHttpUrl,
 } from '../../../../packages/security/src/crypto.ts';
 import { PiNetworkClient } from '../../../../packages/payment-core/src/pi-network-client.ts';
 import { UserRole } from '../../../../packages/shared/src/types.ts';
@@ -27,7 +28,7 @@ const registerSchema = z.object({
   email: z.string().email().max(254),
   password: z.string().min(8).max(128),
   fullName: z.string().min(2).max(120),
-  accountType: z.enum(['BUYER', 'MERCHANT', 'ADMIN_BOOTSTRAP']).default('BUYER'),
+  accountType: z.enum(['BUYER', 'MERCHANT']).default('BUYER'),
   businessName: z.string().min(2).max(150).optional(),
   legalEntityType: z
     .enum(['INDIVIDUAL', 'SOLE_PROPRIETOR', 'LLC', 'CORPORATION', 'PARTNERSHIP'])
@@ -70,24 +71,19 @@ export function createAuthRouter(
       return res.status(409).json({ error: 'EMAIL_EXISTS', message: 'An account with this email already exists' });
     }
 
+    if (data.websiteUrl && data.websiteUrl.trim()) {
+      const urlCheck = isSafeHttpUrl(data.websiteUrl);
+      if (!urlCheck.valid) {
+        return res.status(400).json({ error: 'INVALID_WEBSITE_URL', message: urlCheck.reason });
+      }
+    }
+
     let role: UserRole = UserRole.BUYER;
     if (data.accountType === 'MERCHANT') {
       if (!data.businessName) {
         return res.status(400).json({ error: 'BUSINESS_NAME_REQUIRED', message: 'Business or seller name is required for merchant registration' });
       }
       role = UserRole.MERCHANT;
-    } else if (data.accountType === 'ADMIN_BOOTSTRAP') {
-      // Only allow creating initial admin if zero admins exist in the database
-      const adminCount = db
-        .prepare("SELECT COUNT(*) as cnt FROM users WHERE role IN ('ADMIN', 'SUPER_ADMIN')")
-        .get() as { cnt: number };
-      if (adminCount.cnt > 0) {
-        return res.status(403).json({
-          error: 'ADMIN_BOOTSTRAP_CLOSED',
-          message: 'An administrator account already exists. Privileged roles must be assigned by an existing Super Admin.',
-        });
-      }
-      role = UserRole.SUPER_ADMIN;
     }
 
     const userId = `usr_${crypto.randomUUID().replace(/-/g, '')}`;

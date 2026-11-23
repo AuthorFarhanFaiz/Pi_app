@@ -20,7 +20,10 @@ function createWorkerD1FromMigrations(): { sqlite: Database.Database; d1: D1Data
   const sqlite = new Database(':memory:');
   sqlite.pragma('foreign_keys = ON');
   const migrationsDir = path.resolve(process.cwd(), 'database/d1/migrations');
-  const files = fs.readdirSync(migrationsDir).filter((f) => f.endsWith('.sql')).sort();
+  const files = fs
+    .readdirSync(migrationsDir)
+    .filter((f) => f.endsWith('.sql'))
+    .sort((a, b) => parseInt(a, 10) - parseInt(b, 10));
   for (const f of files) {
     sqlite.exec(fs.readFileSync(path.join(migrationsDir, f), 'utf8'));
   }

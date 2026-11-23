@@ -8,6 +8,7 @@ import { PiNetworkClient } from '../../packages/payment-core/src/pi-network-clie
 import {
   decryptSecret,
   encryptSecret,
+  generateTotpCode,
   isPlaceholderSecretValue,
   reencryptSecret,
 } from '../../packages/security/src/crypto.ts';
@@ -268,12 +269,16 @@ describe('Real Environment Configuration, Secret Decoupling & Strict Pi Mode Sep
         }),
       });
       expect(orderRes.status).toBe(201);
-      const { order } = (await orderRes.json()) as { order: { id: string } };
+      const { order } = (await orderRes.json()) as { order: { id: string; guestCheckoutToken?: string } };
+      const guestHeaders = {
+        'Content-Type': 'application/json',
+        'X-Guest-Checkout-Token': order.guestCheckoutToken || '',
+      };
 
       // 3. Sandbox payment ID rejected with 400 in testnet_live mode
       const rejSandboxPay = await fetch(`${baseUrl}/api/v1/payments/create`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: guestHeaders,
         body: JSON.stringify({ orderId: order.id, piPaymentId: 'pi_sandbox_fake_999' }),
       });
       expect(rejSandboxPay.status).toBe(400);
@@ -283,7 +288,7 @@ describe('Real Environment Configuration, Secret Decoupling & Strict Pi Mode Sep
       // 4. Real-shaped payment ID in live mode without PI_API_KEY returns 503 PI_API_KEY_NOT_CONFIGURED
       const unconfiguredPay = await fetch(`${baseUrl}/api/v1/payments/create`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: guestHeaders,
         body: JSON.stringify({ orderId: order.id, piPaymentId: 'pi_real_live_attempt_101' }),
       });
       expect(unconfiguredPay.status).toBe(503);
@@ -295,15 +300,26 @@ describe('Real Environment Configuration, Secret Decoupling & Strict Pi Mode Sep
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          email: 'env-admin@example.com',
+          email: 'author.farhanfaiz@gmail.com',
           password: 'AdminPassword123!',
-          fullName: 'Env Admin',
+          fullName: 'Env Super Admin',
           accountType: 'BUYER',
         }),
       });
       const adminCookie = adminRes.headers.get('set-cookie')!;
       const adminJson = (await adminRes.json()) as { csrfToken: string; user: { id: string } };
-      db.prepare("UPDATE users SET role = 'SUPER_ADMIN' WHERE id = ?").run(adminJson.user.id);
+      db.prepare("UPDATE users SET role = 'SUPER_ADMIN', email_verified = 1 WHERE id = ?").run(adminJson.user.id);
+
+      const mfaSetupRes = await fetch(`${baseUrl}/api/v1/auth/mfa/setup`, {
+        method: 'POST',
+        headers: { Cookie: adminCookie, 'X-CSRF-Token': adminJson.csrfToken },
+      });
+      const { secret: adminMfaSecret } = (await mfaSetupRes.json()) as { secret: string };
+      await fetch(`${baseUrl}/api/v1/auth/mfa/enable`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie, 'X-CSRF-Token': adminJson.csrfToken },
+        body: JSON.stringify({ code: generateTotpCode(adminMfaSecret) }),
+      });
 
       const diagRes = await fetch(`${baseUrl}/api/v1/admin/config-status`, {
         headers: { Cookie: adminCookie },
@@ -320,6 +336,7 @@ describe('Real Environment Configuration, Secret Decoupling & Strict Pi Mode Sep
           key: 'pi_network_mode',
           value: 'mainnet',
           reason: 'Attempting mainnet activation without keys',
+          mfaCode: generateTotpCode(adminMfaSecret),
         }),
       });
       expect(guardMainnet.status).toBe(400);
