@@ -15,14 +15,14 @@ Inspect **Admin Dashboard → Production Environment & Live Pi Configuration Aud
 | `KV_STORE` | `WORKER_BINDING` | Optional (Free Tier) | Cloudflare KV namespace for distributed edge rate limiting & 60s catalog/metrics cache (in-isolate fallback when unbound). |
 | `STORAGE_BUCKET` | `WORKER_BINDING` | Optional (R2) | Cloudflare R2 bucket serving deliverable ZIPs (`/downloads/*.zip`) and merchant attachments. |
 | `WEBHOOK_QUEUE` | `WORKER_BINDING` | Optional (Workers Paid) | Cloudflare Queue for async webhook retries; falls back to `ctx.waitUntil` + Cron retries on Free Tier. |
-| `APP_URL` | `WORKER_VAR` | **Required (HTTPS)** | Canonical public Workers origin (`https://pi-app.farhanfaiz-author.workers.dev`); auto-derives `ALLOWED_ORIGINS`, `WEBAUTHN_ORIGIN`, `WEBAUTHN_RP_ID`. |
+| `APP_URL` | `WORKER_VAR` | **Required (HTTPS)** | Canonical public Workers origin (`https://testnet.pi-trade-connect.site`); auto-derives `ALLOWED_ORIGINS`, `WEBAUTHN_ORIGIN`, `WEBAUTHN_RP_ID`. |
 | `ENVIRONMENT` | `WORKER_VAR` | **Required (`production`)** | Sets production cookie flags (`Secure; HttpOnly; SameSite=Lax`), strict CORS, and error message scrubbing. |
 | `SESSION_SECRET` | **Worker Secret** | **Required (64-hex unique)** | HMAC-SHA256 key binding session-scoped CSRF tokens (`csrfToken = <nonce>.<sig>`). |
 | `COOKIE_SECRET` | **Worker Secret** | **Required (64-hex unique)** | Cookie signing secret (must be independent from `SESSION_SECRET`, `WEBHOOK_SIGNING_SECRET`, `CREDENTIAL_ENCRYPTION_KEY`). |
 | `WEBHOOK_SIGNING_SECRET` | **Worker Secret** | **Required (64-hex unique)** | Fallback HMAC-SHA256 signing secret for outbound merchant webhooks. |
 | `CREDENTIAL_ENCRYPTION_KEY` | **Worker Secret** | **Required (64-hex unique)** | AES-256-GCM master encryption key for stored TOTP MFA & merchant webhook secrets (`v1.<iv>.<tag>.<ct>`). |
 | `CREDENTIAL_ENCRYPTION_LEGACY_KEYS` | **Worker Secret** | Optional | Comma-separated prior encryption keys accepted during decryption for zero-downtime key rotation. |
-| `WEBAUTHN_RP_ID` | `WORKER_VAR` | **Required** | Relying Party domain (`pi-app.farhanfaiz-author.workers.dev`; never `localhost` in production). |
+| `WEBAUTHN_RP_ID` | `WORKER_VAR` | **Required** | Relying Party domain (`testnet.pi-trade-connect.site`; never `localhost` in production). |
 | `WEBAUTHN_ORIGIN` | `WORKER_VAR` | **Required (HTTPS)** | Exact browser origin verified during WebAuthn passkey registration & step-up assertions. |
 | `PI_NETWORK_MODE` | `WORKER_VAR` | **Required** | Active network mode: `testnet_sandbox`, `testnet_live`, or `mainnet`. |
 | `PI_API_BASE_URL` | `WORKER_VAR` | Optional | Official Pi Platform API v2 endpoint (`https://api.minepi.com/v2`). |
