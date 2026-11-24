@@ -42,6 +42,9 @@ const TransactionHistoryPage = lazy(() =>
 const AuthRegisterPage = lazy(() =>
   import('./pages/PortalPages').then((m) => ({ default: m.AuthRegisterPage }))
 );
+const PiOAuthCallbackPage = lazy(() =>
+  import('./pages/PortalPages').then((m) => ({ default: m.PiOAuthCallbackPage }))
+);
 const MerchantDashboardPage = lazy(() =>
   import('./pages/PortalPages').then((m) => ({ default: m.MerchantDashboardPage }))
 );
@@ -196,6 +199,9 @@ export default function App() {
                   onClearSessionNotice={() => setIdleNotice('')}
                   initialTab={routeSubTab}
                 />
+              )}
+              {currentPage === 'signin-callback' && (
+                <PiOAuthCallbackPage onAuthChange={handleAuthChange} onNavigate={navigate} />
               )}
               {currentPage === 'listings' && (
                 <ListingsAndMatchingPage

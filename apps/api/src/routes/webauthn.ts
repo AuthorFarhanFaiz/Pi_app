@@ -12,7 +12,7 @@ import {
   type RegistrationResponseJSON,
 } from '@simplewebauthn/server';
 import { generateOpaqueToken, sha256Hex } from '../../../../packages/security/src/crypto.ts';
-import { UserRole } from '../../../../packages/shared/src/types.ts';
+import { normalizePublicEmail, UserRole } from '../../../../packages/shared/src/types.ts';
 import { createRateLimiter, generateSessionCsrfToken, requireAuth, writeAuditLog } from '../middleware/security.ts';
 import { loadRuntimeConfig } from '../config/env.ts';
 
@@ -119,7 +119,7 @@ export function createWebAuthnRouter(db: Database.Database): Router {
     const options = await generateRegistrationOptions({
       rpName,
       rpID,
-      userName: req.auth!.email,
+      userName: req.auth!.email || (req.auth!.piUsername ? `@${req.auth!.piUsername}` : req.auth!.userId),
       userID: new Uint8Array(Buffer.from(req.auth!.userId, 'utf8')),
       userDisplayName: req.auth!.fullName,
       attestationType: 'none',
@@ -307,7 +307,9 @@ export function createWebAuthnRouter(db: Database.Database): Router {
     const authResp = parsed.data.response as unknown as AuthenticationResponseJSON;
     const credRow = db
       .prepare(
-        `SELECT wc.*, u.email, u.full_name, u.role, u.status, u.email_verified, u.mfa_enabled, m.id as merchant_id
+        `SELECT wc.*, u.email, u.full_name, u.role, u.status, u.email_verified, u.mfa_enabled,
+                u.pi_uid, u.pi_username, u.pi_wallet_address, (u.password_hash IS NOT NULL AND u.password_hash != '') as has_password,
+                m.id as merchant_id
          FROM webauthn_credentials wc
          JOIN users u ON u.id = wc.user_id
          LEFT JOIN merchants m ON m.user_id = u.id
@@ -321,12 +323,16 @@ export function createWebAuthnRouter(db: Database.Database): Router {
           public_key_b64: string;
           counter: number;
           transports_json: string;
-          email: string;
+          email: string | null;
           full_name: string;
           role: UserRole;
           status: string;
           email_verified: number;
           mfa_enabled: number;
+          pi_uid: string | null;
+          pi_username: string | null;
+          pi_wallet_address: string | null;
+          has_password: number;
           merchant_id: string | null;
         }
       | undefined;
@@ -400,12 +406,16 @@ export function createWebAuthnRouter(db: Database.Database): Router {
         verified: true,
         user: {
           id: credRow.user_id,
-          email: credRow.email,
+          email: normalizePublicEmail(credRow.email),
           fullName: credRow.full_name,
           role: credRow.role,
           emailVerified: Boolean(credRow.email_verified),
           mfaEnabled: Boolean(credRow.mfa_enabled),
           mfaSetupRequired: credRow.role === UserRole.MERCHANT && !credRow.mfa_enabled,
+          hasPassword: Boolean(credRow.has_password),
+          piUid: credRow.pi_uid,
+          piUsername: credRow.pi_username,
+          piWalletAddress: credRow.pi_wallet_address,
           merchantId: credRow.merchant_id || undefined,
         },
         csrfToken,

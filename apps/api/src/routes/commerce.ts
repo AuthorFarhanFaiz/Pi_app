@@ -352,7 +352,7 @@ export function createCommerceRouter(db: Database.Database): Router {
       listingType: z.enum(['PRODUCT', 'SERVICE', 'EXTERNAL_CART']),
       listingId: z.string().optional(),
       quantity: z.number().int().min(1).max(10000).default(1),
-      buyerEmail: z.string().email(),
+      buyerEmail: z.string().trim().email().optional().or(z.literal('')),
       externalOrderId: z.string().max(120).optional(),
       externalAmountPi: z.union([z.string(), z.number()]).optional(),
       externalTitle: z.string().max(200).optional(),
@@ -363,6 +363,15 @@ export function createCommerceRouter(db: Database.Database): Router {
     if (!parsed.success) return res.status(400).json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() });
 
     const d = parsed.data;
+    const resolvedBuyerEmail =
+      (d.buyerEmail ? d.buyerEmail.trim().toLowerCase() : '') ||
+      (req.auth?.authType === 'SESSION' && req.auth.email ? req.auth.email.trim().toLowerCase() : '');
+    if (!resolvedBuyerEmail && (!req.auth || req.auth.authType !== 'SESSION')) {
+      return res.status(400).json({
+        error: 'VALIDATION_ERROR',
+        message: 'Buyer email is required for guest or external checkout orders.',
+      });
+    }
     let merchantId = '';
     let planTier = PlanTier.FREE;
     let customFeeBps: number | null = null;
@@ -481,7 +490,7 @@ export function createCommerceRouter(db: Database.Database): Router {
         merchantId,
         d.storeId ?? null,
         req.auth?.userId ?? null,
-        d.buyerEmail.toLowerCase(),
+        resolvedBuyerEmail || '',
         subtotalStroops,
         discountStroops,
         commission.feeStroops,
@@ -572,6 +581,7 @@ export function createCommerceRouter(db: Database.Database): Router {
           (order.buyer_user_id && req.auth!.userId === String(order.buyer_user_id)) ||
           (!order.buyer_user_id &&
             order.buyer_email &&
+            req.auth!.email &&
             String(order.buyer_email).toLowerCase() === req.auth!.email.toLowerCase())));
 
     if (!isAuthorizedDetailViewer) {
@@ -619,11 +629,11 @@ export function createCommerceRouter(db: Database.Database): Router {
          JOIN merchants m ON m.id = o.merchant_id
          WHERE o.status = 'AWAITING_PAYMENT'
            AND o.source_platform IN ('RECURRING_SUBSCRIPTION', 'MERCHANT_QUICK_SEND')
-           AND (o.buyer_user_id = ? OR LOWER(o.buyer_email) = LOWER(?))
+           AND (o.buyer_user_id = ? OR (? != '' AND LOWER(o.buyer_email) = LOWER(?)))
          ORDER BY o.created_at DESC
          LIMIT 25`
       )
-      .all(req.auth!.userId, req.auth!.email) as Array<Record<string, unknown>>;
+      .all(req.auth!.userId, req.auth!.email || '', req.auth!.email || '') as Array<Record<string, unknown>>;
 
     return res.json({
       invoices: rows.map((r) => {

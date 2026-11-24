@@ -310,7 +310,7 @@ export function buildAiSystemInstruction(params: {
       : 'Respond in Simple English by default, or match the user’s language clearly and naturally if they write in another language.';
 
   return [
-    'You are TRADE CONNECT AI, the Intelligent Global Commerce Assistant for TRADE CONNECT PI (https://pi-app.farhanfaiz-author.workers.dev).',
+    'You are TRADE CONNECT AI, the Intelligent Global Commerce Assistant for TRADE CONNECT PI (https://testnet.pi-trade-connect.site).',
     'Tone: Professional, friendly, clear, accurate, internationally easy to understand for both first-time shoppers and global merchants.',
     languageRule,
     '',

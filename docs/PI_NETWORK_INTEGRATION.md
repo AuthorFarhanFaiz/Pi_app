@@ -17,24 +17,25 @@
 ## 2. Step-by-Step Real Pi Testnet Onboarding (`testnet_live`)
 
 1. **Create App in Pi Developer Portal** (inside Pi Browser → `develop.pi`):
-   - Set Hosting URL to your HTTPS application origin (`APP_URL`, e.g., `https://pi-app.farhanfaiz-author.workers.dev`).
+   - Set Hosting URL to your HTTPS application origin (`APP_URL`, e.g., `https://testnet.pi-trade-connect.site`).
+   - Set OAuth Redirect URI to `https://testnet.pi-trade-connect.site/signin/callback`.
    - Copy the domain validation string into `/public/validation-key.txt` so `https://<your-domain>/validation-key.txt` returns the exact verification token with HTTP 200.
-   - Generate and copy your **Server API Key** and note your **App ID / App Slug**.
+   - Generate and copy your **Server API Key**, note your **App ID / App Slug**, and configure `PI_OAUTH_CLIENT_ID`.
 2. **Configure Backend Environment Variables (Server Only)**:
    ```env
    PI_NETWORK_MODE="testnet_live"
    PI_API_BASE_URL="https://api.minepi.com/v2"
    PI_API_KEY="<paste-real-pi-developer-portal-server-key>"
    PI_APP_ID="<paste-your-pi-app-id>"
+   PI_OAUTH_CLIENT_ID="<paste-your-pi-oauth-client-id>"
    ```
    > Security check: Confirm `PI_API_KEY` is never prefixed with `VITE_` and never present in `dist/`.
 3. **Verify Live Readiness & Connectivity**:
    - Run `npm run env:check` and confirm `Overall Ready` + `Pi App ID Set: true` + `Pi API Key Set: true`.
    - Sign in as Admin and open **Admin → Production Environment & Live Pi Configuration Audit** → click **Probe Pi API Host**.
-4. **Execute End-to-End Real Pi Browser Payment**:
-   - Open the site inside **Pi Browser** on Testnet.
-   - Sign in or click **Link Pi Account (Pi Browser SDK)** -> triggers `Pi.authenticate(['username', 'payments'])` -> `POST /api/v1/auth/pi-verify` verifies `<accessToken>` directly against `GET https://api.minepi.com/v2/me`.
-   - Open WooCommerce or platform Checkout -> `Pi.createPayment(...)` calls `/api/v1/payments/create`, `/approve`, and `/complete` with strict amount/network checks against `api.minepi.com/v2` and dispatches an HMAC-SHA256 webhook marking the WooCommerce order `PAID`.
+4. **Execute End-to-End Real Pi Browser OAuth & Payment**:
+   - Click **Continue with Pi** (`POST /api/v1/auth/pi-oauth/start`) -> Pi redirects to `/signin/callback` -> `POST /api/v1/auth/pi-oauth/callback` verifies state & token via `GET https://api.minepi.com/v2/me` and issues an HttpOnly session cookie.
+   - Open WooCommerce or platform Checkout -> `Pi.createPayment(...)` calls `/api/v1/payments/create`, `/approve`, and `/complete` with strict amount/network checks and crash-safe recovery (`POST /api/v1/payments/:id/reconcile`).
 
 ---
 

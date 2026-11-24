@@ -14,7 +14,7 @@ import {
 } from '../../packages/security/src/crypto.ts';
 
 describe('Real Environment Configuration, Secret Decoupling & Strict Pi Mode Separation', () => {
-  it('audits all 22 environment variables, rejects placeholders & secret reuse, and derives CORS/WebAuthn from APP_URL', () => {
+  it('audits all 23 environment variables, rejects placeholders & secret reuse, and derives CORS/WebAuthn from APP_URL', () => {
     // 1. Placeholder strings from .env.example MUST be rejected as unconfigured
     expect(isPlaceholderSecretValue('replace-with-unique-64-hex-session-secret')).toBe(true);
     expect(isPlaceholderSecretValue('change-me-in-prod')).toBe(true);
@@ -39,7 +39,7 @@ describe('Real Environment Configuration, Secret Decoupling & Strict Pi Mode Sep
 
     const badDiag = buildConfigDiagnostics(badCfg, undefined, placeholderEnv);
     expect(badDiag.overallReady).toBe(false);
-    expect(badDiag.variables.length).toBe(22);
+    expect(badDiag.variables.length).toBe(23);
     expect(badDiag.errors.some((e) => e.includes('SESSION_SECRET'))).toBe(true);
     expect(badDiag.errors.some((e) => e.includes('CREDENTIAL_ENCRYPTION_KEY'))).toBe(true);
     expect(badDiag.errors.some((e) => e.includes('Security secret reuse detected'))).toBe(true);
@@ -58,6 +58,7 @@ describe('Real Environment Configuration, Secret Decoupling & Strict Pi Mode Sep
       PI_NETWORK_MODE: 'testnet_live',
       PI_API_KEY: 'pi_test_server_secret_key_value_0123456789',
       PI_APP_ID: 'pi-trade-connect-testnet',
+      PI_OAUTH_CLIENT_ID: 'oauth_client_testnet_abc',
       VITE_API_BASE_URL: 'https://api.pitradeconnect.example',
     };
 
@@ -65,6 +66,13 @@ describe('Real Environment Configuration, Secret Decoupling & Strict Pi Mode Sep
     const goodDiag = buildConfigDiagnostics(goodCfg, undefined, validEnv);
     expect(goodDiag.overallReady).toBe(true);
     expect(goodDiag.errors).toEqual([]);
+    expect(goodDiag.variables.length).toBe(23);
+    const oauthItem = goodDiag.variables.find((v) => v.name === 'PI_OAUTH_CLIENT_ID');
+    expect(oauthItem).toMatchObject({ configured: true, valid: true, status: 'CONFIGURED' });
+    const pubValid = buildPublicClientConfig(goodCfg);
+    expect(pubValid.piOauthConfigured).toBe(true);
+    expect(pubValid.piCredentialsConfigured.oauthClientId).toBe(true);
+    expect(pubValid.piOauthCallbackUrl).toBe('https://api.pitradeconnect.example/signin/callback');
     expect(goodDiag.piNetwork.effectiveMode).toBe('testnet_live');
     expect(goodDiag.piNetwork.piSdkSandboxMode).toBe(true); // Testnet uses Pi SDK sandbox: true
     expect(goodDiag.piNetwork.sandboxHarnessActive).toBe(false); // Real Testnet never activates sandbox harness
@@ -326,7 +334,7 @@ describe('Real Environment Configuration, Secret Decoupling & Strict Pi Mode Sep
       });
       expect(diagRes.status).toBe(200);
       const diagJson = (await diagRes.json()) as { variables: Array<{ name: string }> };
-      expect(diagJson.variables.length).toBe(22);
+      expect(diagJson.variables.length).toBe(23);
 
       // Cannot switch to mainnet or testnet_live without server credentials
       const guardMainnet = await fetch(`${baseUrl}/api/v1/admin/settings`, {

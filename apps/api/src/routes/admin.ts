@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import { stroopsToPi } from '../../../../packages/payment-core/src/decimal-money.ts';
-import { UserRole } from '../../../../packages/shared/src/types.ts';
+import { normalizePublicEmail, UserRole } from '../../../../packages/shared/src/types.ts';
 import {
   AUTHORIZED_SUPER_ADMIN_EMAIL,
   verifyPassword,
@@ -37,9 +37,9 @@ function requireSuperAdminGovernance(
     .get(auth.userId) as
     | {
         id: string;
-        email: string;
+        email: string | null;
         role: string;
-        password_hash: string;
+        password_hash: string | null;
         email_verified: number;
         mfa_enabled: number;
         mfa_secret: string | null;
@@ -49,7 +49,7 @@ function requireSuperAdminGovernance(
   if (
     !user ||
     user.role !== UserRole.SUPER_ADMIN ||
-    user.email.toLowerCase() !== AUTHORIZED_SUPER_ADMIN_EMAIL
+    (user.email || '').toLowerCase() !== AUTHORIZED_SUPER_ADMIN_EMAIL
   ) {
     return {
       ok: false,
@@ -95,7 +95,7 @@ function requireSuperAdminGovernance(
   }
 
   if (options.reauthPassword) {
-    if (!verifyPassword(options.reauthPassword, user.password_hash)) {
+    if (!user.password_hash || !verifyPassword(options.reauthPassword, user.password_hash)) {
       return {
         ok: false,
         status: 401,
@@ -454,16 +454,22 @@ export function createAdminRouter(db: Database.Database, piClient?: PiNetworkCli
       return res.status(govCheck.status).json({ error: govCheck.error, message: govCheck.message });
     }
 
-    const users = db
+    const rawUsers = db
       .prepare(
-        `SELECT u.id, u.email, u.full_name, u.role, u.status, u.email_verified, u.mfa_enabled,
+        `SELECT u.id, u.email, u.pi_username, (u.password_hash IS NOT NULL AND u.password_hash != '') as has_password,
+                u.full_name, u.role, u.status, u.email_verified, u.mfa_enabled,
                 u.created_at, u.updated_at, m.id as merchant_id, m.business_name
          FROM users u
          LEFT JOIN merchants m ON m.user_id = u.id
          ORDER BY u.created_at DESC
          LIMIT 200`
       )
-      .all();
+      .all() as Array<Record<string, unknown>>;
+
+    const users = rawUsers.map((u) => ({
+      ...u,
+      email: normalizePublicEmail(u.email as string | null),
+    }));
 
     return res.json({ users });
   });
@@ -490,16 +496,18 @@ export function createAdminRouter(db: Database.Database, piClient?: PiNetworkCli
 
     const target = db
       .prepare(
-        `SELECT u.id, u.email, u.role, m.id as merchant_id
+        `SELECT u.id, u.email, u.pi_username, u.role, m.id as merchant_id
          FROM users u
          LEFT JOIN merchants m ON m.user_id = u.id
          WHERE u.id = ?`
       )
-      .get(req.params.id) as { id: string; email: string; role: string; merchant_id: string | null } | undefined;
+      .get(req.params.id) as
+      | { id: string; email: string | null; pi_username: string | null; role: string; merchant_id: string | null }
+      | undefined;
 
     if (!target) return res.status(404).json({ error: 'USER_NOT_FOUND' });
     if (
-      target.email.toLowerCase() === AUTHORIZED_SUPER_ADMIN_EMAIL ||
+      (target.email || '').toLowerCase() === AUTHORIZED_SUPER_ADMIN_EMAIL ||
       target.role === UserRole.SUPER_ADMIN
     ) {
       return res.status(403).json({
@@ -514,6 +522,8 @@ export function createAdminRouter(db: Database.Database, piClient?: PiNetworkCli
       });
     }
 
+    const targetEmail = normalizePublicEmail(target.email);
+    const targetLabel = targetEmail || (target.pi_username ? `@${target.pi_username}` : target.id);
     let sessionsRevoked = 0;
     db.transaction(() => {
       db.prepare("UPDATE users SET role = ?, updated_at = datetime('now') WHERE id = ?").run(
@@ -541,9 +551,10 @@ export function createAdminRouter(db: Database.Database, piClient?: PiNetworkCli
         action: 'ADMIN_USER_ROLE_UPDATED',
         entityType: 'user',
         entityId: target.id,
-        natureOfChange: `Super Admin updated role for ${target.email} from ${target.role} to ${parsed.data.role}`,
+        natureOfChange: `Super Admin updated role for ${targetLabel} from ${target.role} to ${parsed.data.role}`,
         metadata: {
-          targetEmail: target.email,
+          targetEmail,
+          targetPiUsername: target.pi_username,
           previousRole: target.role,
           newRole: parsed.data.role,
           reason: parsed.data.reason,

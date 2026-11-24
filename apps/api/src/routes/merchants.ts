@@ -562,7 +562,7 @@ export function createMerchantsRouter(db: Database.Database): Router {
         test: true,
         merchantId,
         endpointId: endpoint.id,
-        triggeredBy: req.auth!.email,
+        triggeredBy: req.auth!.email || (req.auth!.piUsername ? `@${req.auth!.piUsername}` : req.auth!.fullName),
         timestamp: new Date().toISOString(),
       },
       endpoint.id

@@ -550,6 +550,7 @@ describe('Cloudflare Workers + Hono + D1 Full-Stack Suite', () => {
           piApiBaseUrl: 'https://api.minepi.com/v2',
           piApiKey: '',
           piAppId: '',
+          piOauthClientId: '',
           enableCustodialA2uPayouts: false,
           enableHighValuePayments: false,
           highValueThresholdStroops: 10_000_000_000,

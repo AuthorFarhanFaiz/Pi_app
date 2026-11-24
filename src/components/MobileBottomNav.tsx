@@ -110,7 +110,9 @@ export function MobileBottomNav({ currentPage, user, onNavigate }: MobileBottomN
               <div className="flex items-center justify-between rounded-lg border border-white/10 bg-[#0B0D12] px-3.5 py-2.5">
                 <div className="min-w-0">
                   <div className="text-xs font-semibold text-[#F1F3F7] truncate">{user.fullName}</div>
-                  <div className="text-[11px] text-[#9AA3B5] truncate">{user.email}</div>
+                  <div className="text-[11px] text-[#9AA3B5] truncate">
+                    {user.email || (user.piUsername ? `@${user.piUsername}` : 'Pi Pioneer Account')}
+                  </div>
                 </div>
                 <PrivacyModeToggle compact />
               </div>

@@ -1,6 +1,6 @@
 # TRADE CONNECT AI — Architecture & Provider Evaluation (Foundation Phase)
 
-**Product**: TRADE CONNECT PI (`https://pi-app.farhanfaiz-author.workers.dev`)  
+**Product**: TRADE CONNECT PI (`https://testnet.pi-trade-connect.site`)  
 **Module**: `packages/ai-core/`, `/api/v1/ai/*`, `src/pages/AiAssistantPage.tsx`, `src/components/AiContextDrawer.tsx`
 
 ---

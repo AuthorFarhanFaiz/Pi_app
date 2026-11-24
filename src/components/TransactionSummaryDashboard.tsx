@@ -155,7 +155,7 @@ export function TransactionSummaryDashboard({
   timeRange: TimeRangeMode;
   onTimeRangeChange: (range: TimeRangeMode) => void;
   groupBy: GroupByMode;
-  userEmail: string;
+  userEmail: string | null;
   activeFiltersSummary: string;
   onReportGenerated?: (message: string) => void;
 }) {
@@ -272,7 +272,7 @@ export function TransactionSummaryDashboard({
     doc.text('PI TRADE CONNECT — MONTHLY SUMMARY REPORT', 36, 32);
     doc.setTextColor(225, 229, 238);
     doc.setFontSize(9.5);
-    doc.text(`Account: ${userEmail}   |   Generated: ${generatedAt}`, 36, 50);
+    doc.text(`Account: ${userEmail || 'Pi Pioneer Account'}   |   Generated: ${generatedAt}`, 36, 50);
     doc.text(`Scope: ${activeFiltersSummary}`, 36, 63);
 
     // KPI Summary Cards

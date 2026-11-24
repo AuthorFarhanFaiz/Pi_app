@@ -14,6 +14,7 @@ export interface PiClientConfig {
 export interface PiUserMeResponse {
   uid: string;
   username: string;
+  wallet_address?: string;
   credentials?: {
     scopes?: string[];
   };

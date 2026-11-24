@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Fingerprint,
   Lock,
@@ -15,7 +15,7 @@ import {
 import { apiRequest, asArray, setCsrfToken, type AuthUser, type PageRoute } from '../lib/api';
 import { formatUserError } from '../lib/errors';
 import { formatShortDate, humanizeRole } from '../lib/format';
-import { ensurePiSdkInitialized, fetchPublicPiConfig, type PublicPiConfig } from '../lib/pi-sdk';
+import { ensurePiSdkInitialized, fetchPublicPiConfig, getWindowPi, type PublicPiConfig } from '../lib/pi-sdk';
 import type { ActiveSessionItem, WebAuthnCredentialItem } from '../lib/portal-types';
 import { IdleTimeoutPreferenceControl, type IdlePolicy } from '../components/IdleSessionManager';
 import {
@@ -64,6 +64,7 @@ export function AuthRegisterPage({
   const [stepUpActive, setStepUpActive] = useState(false);
   const [deviceLabel, setDeviceLabel] = useState('TouchID / FaceID Passkey');
   const [biometricBusy, setBiometricBusy] = useState(false);
+  const [piOauthBusy, setPiOauthBusy] = useState(false);
   const [currentPw, setCurrentPw] = useState('');
   const [newPw, setNewPw] = useState('');
 
@@ -264,18 +265,75 @@ export function AuthRegisterPage({
     }
   };
 
+  const handlePiOAuthSignIn = async () => {
+    setError('');
+    setMessage('');
+    setPiOauthBusy(true);
+    try {
+      const startRes = await apiRequest<{
+        authorizeUrl: string;
+        state: string;
+        redirectUri: string;
+      }>('/api/v1/auth/pi-oauth/start', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+
+      const isSandboxClient = startRes.authorizeUrl.includes('client_id=sandbox_trade_connect_pi');
+      const windowPi = getWindowPi();
+      if (isSandboxClient && windowPi) {
+        const cfg: PublicPiConfig = await fetchPublicPiConfig();
+        const pi = ensurePiSdkInitialized(cfg);
+        const piAuth = await pi.authenticate(['username', 'payments']);
+        const callbackRes = await apiRequest<{ user: AuthUser; csrfToken: string }>('/api/v1/auth/pi-oauth/callback', {
+          method: 'POST',
+          body: JSON.stringify({ accessToken: piAuth.accessToken, state: startRes.state }),
+        });
+        setCsrfToken(callbackRes.csrfToken);
+        onAuthChange(callbackRes.user);
+        onNavigate(
+          callbackRes.user.role === 'ADMIN' || callbackRes.user.role === 'SUPER_ADMIN'
+            ? 'admin'
+            : callbackRes.user.role === 'MERCHANT'
+              ? 'merchant-dashboard'
+              : 'listings'
+        );
+        return;
+      }
+
+      window.location.assign(startRes.authorizeUrl);
+    } catch (e) {
+      setError(formatUserError(e, 'Unable to start Pi Network sign-in right now.'));
+      setPiOauthBusy(false);
+    }
+  };
+
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
     setMessage('');
     try {
-      const r = await apiRequest<{ revokedOtherSessions: number }>('/api/v1/auth/change-password', {
-        method: 'POST',
-        body: JSON.stringify({ currentPassword: currentPw, newPassword: newPw }),
-      });
+      const needsCurrentPassword = user?.hasPassword !== false;
+      const r = await apiRequest<{ revokedOtherSessions: number; passwordSetInitially?: boolean }>(
+        '/api/v1/auth/change-password',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            ...(needsCurrentPassword ? { currentPassword: currentPw } : {}),
+            newPassword: newPw,
+          }),
+        }
+      );
       setCurrentPw('');
       setNewPw('');
-      setMessage(`Password updated. ${r.revokedOtherSessions} other active session(s) signed out for safety.`);
+      if (user && user.hasPassword === false) {
+        onAuthChange({ ...user, hasPassword: true });
+      }
+      setMessage(
+        r.passwordSetInitially
+          ? `Account password set. ${r.revokedOtherSessions} other active session(s) signed out for safety.`
+          : `Password updated. ${r.revokedOtherSessions} other active session(s) signed out for safety.`
+      );
       await loadSessions();
     } catch (e) {
       setError(formatUserError(e));
@@ -364,7 +422,13 @@ export function AuthRegisterPage({
         <PageHeader
           eyebrow={`${humanizeRole(user.role)} Account`}
           title={user.fullName}
-          subtitle={`${user.email} · Email: ${user.emailVerified ? 'Verified' : 'Unverified'} · Two-Factor Auth: ${
+          subtitle={`${
+            user.email
+              ? `${user.email} · Email: ${user.emailVerified ? 'Verified' : 'Unverified'}`
+              : user.piUsername
+                ? `@${user.piUsername} · Pi OAuth Authenticated`
+                : 'Pi Pioneer Account'
+          } · Two-Factor Auth: ${
             user.mfaEnabled ? 'Active' : user.role === 'MERCHANT' ? 'Setup Required' : 'Off'
           }`}
           breadcrumbs={[
@@ -455,18 +519,22 @@ export function AuthRegisterPage({
             <form onSubmit={handleChangePassword} className="space-y-3">
               <div className="flex items-center gap-2 text-sm font-semibold text-[#F1F3F7]">
                 <Lock className="h-4 w-4 text-[#D4AF37]" />
-                <span>Update Password</span>
+                <span>{user.hasPassword === false ? 'Set Account Password' : 'Update Password'}</span>
               </div>
               <p className="text-xs text-[#9AA3B5]">
-                Changing your password automatically signs out all other logged-in devices.
+                {user.hasPassword === false
+                  ? 'You signed in with Pi OAuth. Optionally set a local password for backup recovery.'
+                  : 'Changing your password automatically signs out all other logged-in devices.'}
               </p>
-              <InputField
-                required
-                type="password"
-                label="Current Password"
-                value={currentPw}
-                onChange={(e) => setCurrentPw(e.target.value)}
-              />
+              {user.hasPassword !== false && (
+                <InputField
+                  required
+                  type="password"
+                  label="Current Password"
+                  value={currentPw}
+                  onChange={(e) => setCurrentPw(e.target.value)}
+                />
+              )}
               <InputField
                 required
                 type="password"
@@ -476,7 +544,7 @@ export function AuthRegisterPage({
                 value={newPw}
                 onChange={(e) => setNewPw(e.target.value)}
               />
-              <Button type="submit">Update Password</Button>
+              <Button type="submit">{user.hasPassword === false ? 'Set Password' : 'Update Password'}</Button>
             </form>
           </Card>
 
@@ -719,6 +787,27 @@ export function AuthRegisterPage({
             <Button type="submit" disabled={submitting} className="w-full" size="lg">
               {submitting ? 'Creating Account...' : `Create ${accountType === 'MERCHANT' ? 'Merchant' : 'Shopper'} Account`}
             </Button>
+
+            {accountType === 'BUYER' && (
+              <>
+                <div className="relative flex items-center py-1">
+                  <div className="flex-grow border-t border-white/10" />
+                  <span className="mx-3 text-[11px] text-[#7E8799]">or instant Pi Pioneer sign-in</span>
+                  <div className="flex-grow border-t border-white/10" />
+                </div>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  disabled={piOauthBusy}
+                  onClick={handlePiOAuthSignIn}
+                  className="w-full"
+                  size="lg"
+                >
+                  <span className="font-mono text-[#D4AF37] font-bold">π</span>
+                  <span>{piOauthBusy ? 'Connecting to Pi Network...' : 'Continue with Pi'}</span>
+                </Button>
+              </>
+            )}
           </form>
         </Card>
       ) : (
@@ -750,23 +839,120 @@ export function AuthRegisterPage({
             </Button>
             <div className="relative flex items-center py-1">
               <div className="flex-grow border-t border-white/10" />
-              <span className="mx-3 text-[11px] text-[#7E8799]">or biometric passkey</span>
+              <span className="mx-3 text-[11px] text-[#7E8799]">or instant sign-in options</span>
               <div className="flex-grow border-t border-white/10" />
             </div>
-            <Button
-              type="button"
-              variant="secondary"
-              disabled={biometricBusy}
-              onClick={handleWebAuthnLogin}
-              className="w-full"
-              size="lg"
-            >
-              <Fingerprint className="h-4 w-4 text-[#D4AF37]" />
-              <span>{biometricBusy ? 'Checking Biometrics...' : 'Sign In with Biometric Passkey'}</span>
-            </Button>
+            <div className="grid grid-cols-1 gap-2.5">
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={piOauthBusy}
+                onClick={handlePiOAuthSignIn}
+                className="w-full"
+                size="lg"
+              >
+                <span className="font-mono text-[#D4AF37] font-bold">π</span>
+                <span>{piOauthBusy ? 'Connecting to Pi Network...' : 'Continue with Pi'}</span>
+              </Button>
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={biometricBusy}
+                onClick={handleWebAuthnLogin}
+                className="w-full"
+                size="lg"
+              >
+                <Fingerprint className="h-4 w-4 text-[#D4AF37]" />
+                <span>{biometricBusy ? 'Checking Biometrics...' : 'Sign In with Biometric Passkey'}</span>
+              </Button>
+            </div>
           </form>
         </Card>
       )}
+    </div>
+  );
+}
+
+export function PiOAuthCallbackPage({
+  onAuthChange,
+  onNavigate,
+}: {
+  onAuthChange: (u: AuthUser | null) => void;
+  onNavigate: (p: PageRoute, subTab?: string) => void;
+}) {
+  const [error, setError] = useState('');
+  const [statusText, setStatusText] = useState('Verifying your Pi Network authorization with TRADE CONNECT PI...');
+  const submittedRef = useRef(false);
+
+  useEffect(() => {
+    if (submittedRef.current) return;
+    submittedRef.current = true;
+
+    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+    const searchParams = new URLSearchParams(window.location.search);
+    const accessToken = hashParams.get('access_token') || searchParams.get('access_token') || '';
+    const state = hashParams.get('state') || searchParams.get('state') || '';
+    const oauthError =
+      hashParams.get('error_description') ||
+      searchParams.get('error_description') ||
+      hashParams.get('error') ||
+      searchParams.get('error') ||
+      '';
+
+    // Immediately remove any access_token fragment/query from browser URL bar & history
+    if (window.location.hash || window.location.search) {
+      window.history.replaceState({}, '', '/signin/callback');
+    }
+
+    if (oauthError) {
+      setError(`Pi Network authorization was cancelled or denied (${oauthError}).`);
+      return;
+    }
+
+    if (!accessToken || !state) {
+      setError('Missing Pi authorization token or security state parameter. Please initiate Pi Sign-In again.');
+      return;
+    }
+
+    apiRequest<{ user: AuthUser; csrfToken: string }>('/api/v1/auth/pi-oauth/callback', {
+      method: 'POST',
+      body: JSON.stringify({ accessToken, state }),
+    })
+      .then((res) => {
+        setCsrfToken(res.csrfToken);
+        onAuthChange(res.user);
+        setStatusText('Pi account verified. Redirecting to your workspace...');
+        onNavigate(
+          res.user.role === 'ADMIN' || res.user.role === 'SUPER_ADMIN'
+            ? 'admin'
+            : res.user.role === 'MERCHANT'
+              ? 'merchant-dashboard'
+              : 'listings'
+        );
+      })
+      .catch((e) => {
+        setError(formatUserError(e, 'Unable to verify your Pi Network sign-in.'));
+      });
+  }, [onAuthChange, onNavigate]);
+
+  return (
+    <div className="mx-auto max-w-md px-4 sm:px-6 py-16 space-y-6">
+      <Card highlight className="space-y-4 text-center">
+        <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full border border-[#D4AF37]/40 bg-[#D4AF37]/15 font-mono text-lg font-bold text-[#D4AF37]">
+          π
+        </div>
+        <h1 className="font-display text-xl font-bold text-[#F1F3F7]">Pi Network Sign-In</h1>
+        {error ? (
+          <div className="space-y-4 text-left">
+            <AlertBanner variant="error" message={error} />
+            <Button type="button" className="w-full" onClick={() => onNavigate('register', 'login')}>
+              Return to Sign In
+            </Button>
+          </div>
+        ) : (
+          <p className="text-sm text-[#A3ACBE]">{statusText}</p>
+        )}
+      </Card>
     </div>
   );
 }

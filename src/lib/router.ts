@@ -15,6 +15,7 @@ const ROUTE_TITLES: Record<PageRoute, string> = {
   'api-docs': 'Developers & REST SDK Reference — TRADE CONNECT PI',
   pricing: 'Merchant Plans & Fee Calculator — TRADE CONNECT PI',
   register: 'Account & Sign In — TRADE CONNECT PI',
+  'signin-callback': 'Pi Sign-In Verification — TRADE CONNECT PI',
   checkout: 'Pi Payment Checkout — TRADE CONNECT PI',
   confirmation: 'Payment Receipt — TRADE CONNECT PI',
   transactions: 'Orders, Receipts, Disputes & Invoices — TRADE CONNECT PI',
@@ -80,6 +81,9 @@ export function parsePathToRoute(pathname: string, search = ''): RouteMatch {
     case '/auth':
     case '/account':
       return { page: 'register', subTab: clean === '/login' ? 'login' : tabParam };
+    case '/signin/callback':
+    case '/auth/pi/callback':
+      return { page: 'signin-callback' };
     case '/checkout':
       return { page: 'checkout' };
     case '/confirmation':
@@ -148,6 +152,8 @@ export function routeToPath(page: PageRoute, subTab?: string): string {
       return '/pricing';
     case 'register':
       return subTab === 'login' ? '/login' : '/register';
+    case 'signin-callback':
+      return '/signin/callback';
     case 'checkout':
       return '/checkout';
     case 'confirmation':

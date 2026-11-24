@@ -412,7 +412,7 @@ export function createCommerceRoutes() {
         listingType: z.enum(['PRODUCT', 'SERVICE', 'EXTERNAL_CART']),
         listingId: z.string().optional(),
         quantity: z.number().int().min(1).max(10000).default(1),
-        buyerEmail: z.string().email(),
+        buyerEmail: z.string().trim().email().optional().or(z.literal('')),
         externalOrderId: z.string().max(120).optional(),
         externalAmountPi: z.union([z.string(), z.number()]).optional(),
         externalTitle: z.string().max(200).optional(),
@@ -425,6 +425,18 @@ export function createCommerceRoutes() {
     const d = parsed.data;
     const db = c.env.DB;
     const auth = c.get('auth');
+    const resolvedBuyerEmail =
+      (d.buyerEmail ? d.buyerEmail.trim().toLowerCase() : '') ||
+      (auth?.authType === 'SESSION' && auth.email ? auth.email.trim().toLowerCase() : '');
+    if (!resolvedBuyerEmail && (!auth || auth.authType !== 'SESSION')) {
+      return c.json(
+        {
+          error: 'VALIDATION_ERROR',
+          message: 'Buyer email is required for guest or external checkout orders.',
+        },
+        400
+      );
+    }
 
     let merchantId = '';
     let planTier = PlanTier.FREE;
@@ -560,7 +572,7 @@ export function createCommerceRoutes() {
           merchantId,
           d.storeId ?? null,
           auth?.userId ?? null,
-          d.buyerEmail.toLowerCase(),
+          resolvedBuyerEmail || '',
           subtotalStroops,
           discountStroops,
           commission.feeStroops,
@@ -655,6 +667,7 @@ export function createCommerceRoutes() {
           (order.buyer_user_id && auth!.userId === String(order.buyer_user_id)) ||
           (!order.buyer_user_id &&
             order.buyer_email &&
+            auth!.email &&
             String(order.buyer_email).toLowerCase() === auth!.email.toLowerCase())));
 
     if (!isAuthorizedDetailViewer) {
@@ -706,13 +719,13 @@ export function createCommerceRoutes() {
                 (SELECT oi.quantity FROM order_items oi WHERE oi.order_id = o.id LIMIT 1) as item_quantity
          FROM orders o
          JOIN merchants m ON m.id = o.merchant_id
-         WHERE o.status = 'AWAITING_PAYMENT'
-           AND o.source_platform IN ('RECURRING_SUBSCRIPTION', 'MERCHANT_QUICK_SEND')
-           AND (o.buyer_user_id = ? OR LOWER(o.buyer_email) = LOWER(?))
-         ORDER BY o.created_at DESC
-         LIMIT 25`
+           WHERE o.status = 'AWAITING_PAYMENT'
+             AND o.source_platform IN ('RECURRING_SUBSCRIPTION', 'MERCHANT_QUICK_SEND')
+             AND (o.buyer_user_id = ? OR (? != '' AND LOWER(o.buyer_email) = LOWER(?)))
+           ORDER BY o.created_at DESC
+           LIMIT 25`
       )
-      .bind(auth.userId, auth.email)
+      .bind(auth.userId, auth.email || '', auth.email || '')
       .all<Record<string, unknown>>();
 
     return c.json({

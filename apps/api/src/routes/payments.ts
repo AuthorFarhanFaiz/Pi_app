@@ -57,6 +57,19 @@ export function createPaymentsRouter(
     );
   }
 
+  function matchesAuthBuyerEmail(orderBuyerEmail: unknown, authEmail: string | null | undefined): boolean {
+    const orderEmail = String(orderBuyerEmail || '').trim().toLowerCase();
+    const userEmail = String(authEmail || '').trim().toLowerCase();
+    return Boolean(orderEmail && userEmail && orderEmail === userEmail);
+  }
+
+  function getActorLabel(req: Request): string {
+    if (!req.auth) return 'Buyer';
+    if (req.auth.email) return req.auth.email;
+    if (req.auth.piUsername) return `@${req.auth.piUsername}`;
+    return req.auth.userId;
+  }
+
   function hasBuyerSessionOrderMismatch(req: Request, order: Record<string, unknown>): boolean {
     if (!req.auth || req.auth.authType !== 'SESSION' || req.auth.role !== 'BUYER') {
       return false;
@@ -64,11 +77,7 @@ export function createPaymentsRouter(
     if (order.buyer_user_id && String(order.buyer_user_id) !== req.auth.userId) {
       return true;
     }
-    if (
-      !order.buyer_user_id &&
-      order.buyer_email &&
-      String(order.buyer_email).toLowerCase() !== req.auth.email.toLowerCase()
-    ) {
+    if (!order.buyer_user_id && order.buyer_email && !matchesAuthBuyerEmail(order.buyer_email, req.auth.email)) {
       return true;
     }
     return false;
@@ -153,9 +162,7 @@ export function createPaymentsRouter(
       req.auth.role === 'SUPER_ADMIN' ||
       (req.auth.merchantId && req.auth.merchantId === String(order.merchant_id)) ||
       (order.buyer_user_id && String(order.buyer_user_id) === req.auth.userId) ||
-      (!order.buyer_user_id &&
-        order.buyer_email &&
-        String(order.buyer_email).toLowerCase() === req.auth.email.toLowerCase());
+      (!order.buyer_user_id && order.buyer_email && matchesAuthBuyerEmail(order.buyer_email, req.auth.email));
 
     if (!isOwner || hasBuyerSessionOrderMismatch(req, order)) {
       return {
@@ -202,6 +209,183 @@ export function createPaymentsRouter(
         throw new Error(`Pi network mismatch: Testnet expected "Pi Testnet", got "${piDto.network}"`);
       }
     }
+  }
+
+  class PaymentStateConflictError extends Error {
+    constructor(message: string) {
+      super(message);
+      this.name = 'PaymentStateConflictError';
+    }
+  }
+
+  function settleCompletedPaymentLocally(params: {
+    payment: Record<string, unknown>;
+    order: Record<string, unknown>;
+    txid: string;
+    actorUserId?: string;
+    actorRole?: string;
+    ipAddress?: string;
+    eventSource: 'PI_SERVER_COMPLETE' | 'PI_RECONCILE_RECOVERY';
+    auditAction: 'PAYMENT_COMPLETED' | 'PAYMENT_RECONCILED_COMPLETED';
+  }) {
+    const { payment, order, txid, actorUserId, actorRole, ipAddress, eventSource, auditAction } = params;
+    const merchant = db
+      .prepare('SELECT * FROM merchants WHERE id = ?')
+      .get(String(payment.merchant_id)) as Record<string, unknown> | undefined;
+    if (!merchant) {
+      throw new Error('MERCHANT_NOT_FOUND: Merchant account not found for payment.');
+    }
+
+    const monthlyVolRow = db
+      .prepare(
+        `SELECT COALESCE(SUM(amount_stroops), 0) as vol
+         FROM payments
+         WHERE merchant_id = ? AND status = 'COMPLETED' AND completed_at >= datetime('now', '-30 days')`
+      )
+      .get(String(merchant.id)) as { vol: number };
+
+    const settings = getComplianceSettings();
+    const commission = calculateCommission({
+      grossStroops: Number(payment.amount_stroops),
+      planTier: String(merchant.plan_tier) as PlanTier,
+      merchantMonthlyVolumeStroops: monthlyVolRow?.vol ?? 0,
+      merchantOverride: merchant.custom_fee_bps
+        ? { feePercentageBps: Number(merchant.custom_fee_bps) }
+        : undefined,
+    });
+
+    const settlementMode = settings.custodialA2uEnabled ? 'FACILITATED_LEDGER_PENDING_KYB' : 'DIRECT_MERCHANT_APP';
+    const paymentId = String(payment.id);
+    const orderId = String(order.id);
+    const previousStatus = String(payment.status);
+
+    const dbTx = db.transaction(() => {
+      const existingCaptureTx = db
+        .prepare("SELECT id FROM transactions WHERE payment_id = ? AND tx_type = 'PAYMENT_CAPTURE' LIMIT 1")
+        .get(paymentId) as { id: string } | undefined;
+
+      const updatePayment = db
+        .prepare(
+          `UPDATE payments
+           SET status = 'COMPLETED',
+               pi_txid = ?,
+               verified_by_pi_api = 1,
+               approved_at = COALESCE(approved_at, datetime('now')),
+               completed_at = COALESCE(completed_at, datetime('now')),
+               pi_completed_at = COALESCE(pi_completed_at, datetime('now')),
+               local_settlement_status = 'SETTLED',
+               last_recovery_error = NULL,
+               updated_at = datetime('now')
+           WHERE id = ?
+             AND (
+               status IN ('PENDING', 'APPROVED')
+               OR (status = 'COMPLETED' AND COALESCE(local_settlement_status, 'NONE') != 'SETTLED')
+             )`
+        )
+        .run(txid, paymentId);
+
+      if (updatePayment.changes === 0) {
+        const latest = db
+          .prepare('SELECT status, pi_txid, local_settlement_status FROM payments WHERE id = ?')
+          .get(paymentId) as { status: string; pi_txid: string | null; local_settlement_status: string | null } | undefined;
+        if (latest?.status === PaymentStatus.COMPLETED && latest.pi_txid === txid && latest.local_settlement_status === 'SETTLED') {
+          return { alreadySettled: true };
+        }
+        throw new Error('Race condition prevented: payment status changed concurrently');
+      }
+
+      db.prepare(
+        `UPDATE orders
+         SET status = CASE WHEN status = 'FULFILLED' THEN 'FULFILLED' ELSE 'PAID' END,
+             updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(orderId);
+
+      if (!existingCaptureTx) {
+        const items = db
+          .prepare("SELECT item_id, quantity FROM order_items WHERE order_id = ? AND item_type = 'PRODUCT'")
+          .all(orderId) as Array<{ item_id: string | null; quantity: number }>;
+        for (const item of items) {
+          if (item.item_id) {
+            const invRes = db
+              .prepare(
+                "UPDATE inventory SET quantity_available = quantity_available - ?, updated_at = datetime('now') WHERE product_id = ? AND quantity_available >= ?"
+              )
+              .run(item.quantity, item.item_id, item.quantity);
+            if (invRes.changes === 0) {
+              throw new Error('INSUFFICIENT_INVENTORY: Insufficient product inventory to complete this order.');
+            }
+          }
+        }
+
+        db.prepare("UPDATE merchants SET completed_order_count = completed_order_count + 1, updated_at = datetime('now') WHERE id = ?").run(
+          String(merchant.id)
+        );
+
+        const txId = `txn_${crypto.randomUUID().replace(/-/g, '')}`;
+        const commId = `com_${crypto.randomUUID().replace(/-/g, '')}`;
+
+        db.prepare(
+          `INSERT INTO transactions (id, payment_id, order_id, merchant_id, tx_type, gross_stroops, fee_stroops, net_stroops, blockchain_txid, settlement_mode)
+           VALUES (?, ?, ?, ?, 'PAYMENT_CAPTURE', ?, ?, ?, ?, ?)`
+        ).run(
+          txId,
+          paymentId,
+          orderId,
+          String(merchant.id),
+          commission.grossStroops,
+          commission.feeStroops,
+          commission.netSellerStroops,
+          txid,
+          settlementMode
+        );
+
+        db.prepare(
+          `INSERT INTO commissions (id, transaction_id, merchant_id, plan_tier, rule_applied, gross_stroops, fee_stroops, net_seller_stroops, effective_rate_bps)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          commId,
+          txId,
+          String(merchant.id),
+          String(merchant.plan_tier),
+          commission.ruleApplied,
+          commission.grossStroops,
+          commission.feeStroops,
+          commission.netSellerStroops,
+          commission.effectiveRateBps
+        );
+      }
+
+      db.prepare(
+        `INSERT INTO payment_events (id, payment_id, previous_status, new_status, event_source, payload_json)
+         VALUES (?, ?, ?, 'COMPLETED', ?, ?)`
+      ).run(
+        `pev_${crypto.randomUUID().replace(/-/g, '')}`,
+        paymentId,
+        previousStatus,
+        eventSource,
+        JSON.stringify({ txid, settlementMode, feeStroops: commission.feeStroops })
+      );
+
+      writeAuditLog(db, {
+        actorUserId,
+        actorRole,
+        action: auditAction,
+        entityType: 'payment',
+        entityId: paymentId,
+        natureOfChange:
+          auditAction === 'PAYMENT_RECONCILED_COMPLETED'
+            ? `Reconciled & settled completed Pi payment (${stroopsToPi(Number(payment.amount_stroops))} Pi) for order ${String(order.order_reference)}`
+            : `Completed Pi payment (${stroopsToPi(Number(payment.amount_stroops))} Pi) for order ${String(order.order_reference)}`,
+        metadata: { orderId: order.id, txid, amountStroops: payment.amount_stroops, eventSource },
+        ipAddress,
+      });
+
+      return { alreadySettled: false };
+    });
+
+    const txResult = dbTx();
+    return { merchant, commission, settlementMode, alreadySettled: txResult.alreadySettled };
   }
 
   /**
@@ -478,9 +662,15 @@ export function createPaymentsRouter(
       validateLivePiPaymentDto(piDto, String(payment.pi_payment_id), Number(payment.amount_stroops));
 
       const tx = db.transaction(() => {
-        db.prepare(
-          "UPDATE payments SET status = 'APPROVED', approved_at = datetime('now'), updated_at = datetime('now') WHERE id = ? AND status = 'PENDING'"
-        ).run(String(payment.id));
+        const upd = db
+          .prepare(
+            "UPDATE payments SET status = 'APPROVED', approved_at = datetime('now'), updated_at = datetime('now') WHERE id = ? AND status = 'PENDING'"
+          )
+          .run(String(payment.id));
+
+        if (upd.changes === 0) {
+          throw new PaymentStateConflictError('Payment status changed concurrently before approval could be committed.');
+        }
 
         db.prepare(
           `INSERT INTO payment_events (id, payment_id, previous_status, new_status, event_source, payload_json)
@@ -500,6 +690,13 @@ export function createPaymentsRouter(
         network: piDto.network,
       });
     } catch (err) {
+      if (err instanceof PaymentStateConflictError) {
+        return res.status(409).json({
+          error: 'PAYMENT_STATE_CONFLICT',
+          message: err.message,
+        });
+      }
+
       db.prepare(
         `INSERT INTO payment_events (id, payment_id, previous_status, new_status, event_source, payload_json)
          VALUES (?, ?, ?, 'FAILED', 'PI_APPROVE_ERROR', ?)`
@@ -558,211 +755,156 @@ export function createPaymentsRouter(
       });
     }
 
-    // Idempotent if already completed with same txid
-    if (payment.status === PaymentStatus.COMPLETED && payment.pi_txid === txid) {
+    const settlementState = String(payment.local_settlement_status || 'NONE');
+    const needsRecovery = settlementState === 'PI_COMPLETE_CONFIRMED' || settlementState === 'RECOVERY_REQUIRED';
+
+    // Idempotent if already completed and settled with same txid
+    if (payment.status === PaymentStatus.COMPLETED && payment.pi_txid === txid && !needsRecovery) {
       return res.json({
         completed: true,
         status: PaymentStatus.COMPLETED,
-        orderStatus: 'PAID',
+        orderStatus: String(order.status || 'PAID'),
         piPaymentId,
         txid,
         idempotent: true,
       });
     }
 
-    try {
-      assertValidPaymentTransition(payment.status as PaymentStatus, PaymentStatus.COMPLETED);
-
-      const merchant = db
-        .prepare('SELECT * FROM merchants WHERE id = ?')
-        .get(String(payment.merchant_id)) as Record<string, unknown> | undefined;
-      if (!merchant) {
-        return res.status(404).json({ error: 'MERCHANT_NOT_FOUND', message: 'Merchant account not found for payment.' });
-      }
-
-      const productItems = db
-        .prepare(
-          `SELECT oi.item_id, oi.quantity, i.quantity_available
-           FROM order_items oi
-           LEFT JOIN inventory i ON i.product_id = oi.item_id
-           WHERE oi.order_id = ? AND oi.item_type = 'PRODUCT'`
-        )
-        .all(String(order.id)) as Array<{ item_id: string | null; quantity: number; quantity_available: number | null }>;
-      for (const item of productItems) {
-        if (item.item_id && Number(item.quantity_available ?? -1) < Number(item.quantity)) {
-          return res.status(409).json({
-            error: 'INSUFFICIENT_INVENTORY',
-            message: 'Insufficient product inventory to complete this order.',
-          });
-        }
-      }
-
-      const piDto = await piClient.completePayment(piPaymentId, txid);
-      validateLivePiPaymentDto(piDto, piPaymentId, Number(payment.amount_stroops), txid);
-
-      if (!piDto.status.developer_completed || !piDto.status.transaction_verified) {
-        throw new Error('Pi Platform did not verify completion and blockchain transaction');
-      }
-
-      const monthlyVolRow = db
-        .prepare(
-          `SELECT COALESCE(SUM(amount_stroops), 0) as vol
-           FROM payments
-           WHERE merchant_id = ? AND status = 'COMPLETED' AND completed_at >= datetime('now', '-30 days')`
-        )
-        .get(String(merchant.id)) as { vol: number };
-
-      const settings = getComplianceSettings();
-      const commission = calculateCommission({
-        grossStroops: Number(payment.amount_stroops),
-        planTier: String(merchant.plan_tier) as PlanTier,
-        merchantMonthlyVolumeStroops: monthlyVolRow?.vol ?? 0,
-        merchantOverride: merchant.custom_fee_bps
-          ? { feePercentageBps: Number(merchant.custom_fee_bps) }
-          : undefined,
+    if (payment.pi_completed_at && payment.pi_txid && String(payment.pi_txid) !== txid) {
+      return res.status(409).json({
+        error: 'TXID_MISMATCH_ON_RECOVERY',
+        message: 'Payment was already confirmed on Pi Platform with a different txid.',
       });
+    }
 
-      const txId = `txn_${crypto.randomUUID().replace(/-/g, '')}`;
-      const commId = `com_${crypto.randomUUID().replace(/-/g, '')}`;
+    let piConfirmedOnPlatform = Boolean(payment.pi_completed_at);
+    let piNetworkName: string = payment.network_environment === 'MAINNET' ? 'Pi Network' : 'Pi Testnet';
 
-      const dbTx = db.transaction(() => {
-        const updatePayment = db
-          .prepare(
-            `UPDATE payments
-             SET status = 'COMPLETED', pi_txid = ?, verified_by_pi_api = 1, completed_at = datetime('now'), updated_at = datetime('now')
-             WHERE id = ? AND status = 'APPROVED'`
-          )
-          .run(txid, String(payment.id));
+    try {
+      if (!piConfirmedOnPlatform) {
+        assertValidPaymentTransition(payment.status as PaymentStatus, PaymentStatus.COMPLETED);
 
-        if (updatePayment.changes === 0) {
-          throw new Error('Race condition prevented: payment status changed concurrently');
+        const merchant = db
+          .prepare('SELECT id FROM merchants WHERE id = ?')
+          .get(String(payment.merchant_id)) as { id: string } | undefined;
+        if (!merchant) {
+          return res.status(404).json({ error: 'MERCHANT_NOT_FOUND', message: 'Merchant account not found for payment.' });
         }
 
-        db.prepare(
-          "UPDATE orders SET status = 'PAID', updated_at = datetime('now') WHERE id = ?"
-        ).run(String(order.id));
-
-        // Decrement inventory atomically without allowing negative balances
-        const items = db
-          .prepare("SELECT item_id, quantity FROM order_items WHERE order_id = ? AND item_type = 'PRODUCT'")
-          .all(String(order.id)) as Array<{ item_id: string | null; quantity: number }>;
-        for (const item of items) {
-          if (item.item_id) {
-            const invRes = db
-              .prepare(
-                "UPDATE inventory SET quantity_available = quantity_available - ?, updated_at = datetime('now') WHERE product_id = ? AND quantity_available >= ?"
-              )
-              .run(item.quantity, item.item_id, item.quantity);
-            if (invRes.changes === 0) {
-              throw new Error('INSUFFICIENT_INVENTORY: Insufficient product inventory to complete this order.');
-            }
+        const productItems = db
+          .prepare(
+            `SELECT oi.item_id, oi.quantity, i.quantity_available
+             FROM order_items oi
+             LEFT JOIN inventory i ON i.product_id = oi.item_id
+             WHERE oi.order_id = ? AND oi.item_type = 'PRODUCT'`
+          )
+          .all(String(order.id)) as Array<{ item_id: string | null; quantity: number; quantity_available: number | null }>;
+        for (const item of productItems) {
+          if (item.item_id && Number(item.quantity_available ?? -1) < Number(item.quantity)) {
+            return res.status(409).json({
+              error: 'INSUFFICIENT_INVENTORY',
+              message: 'Insufficient product inventory to complete this order.',
+            });
           }
         }
 
-        db.prepare(
-          'UPDATE merchants SET completed_order_count = completed_order_count + 1, updated_at = datetime(\'now\') WHERE id = ?'
-        ).run(String(merchant.id));
+        const piDto = await piClient.completePayment(piPaymentId, txid);
+        validateLivePiPaymentDto(piDto, piPaymentId, Number(payment.amount_stroops), txid);
 
-        const settlementMode = settings.custodialA2uEnabled
-          ? 'FACILITATED_LEDGER_PENDING_KYB'
-          : 'DIRECT_MERCHANT_APP';
-
-        db.prepare(
-          `INSERT INTO transactions (id, payment_id, order_id, merchant_id, tx_type, gross_stroops, fee_stroops, net_stroops, blockchain_txid, settlement_mode)
-           VALUES (?, ?, ?, ?, 'PAYMENT_CAPTURE', ?, ?, ?, ?, ?)`
-        ).run(
-          txId,
-          String(payment.id),
-          String(order.id),
-          String(merchant.id),
-          commission.grossStroops,
-          commission.feeStroops,
-          commission.netSellerStroops,
-          txid,
-          settlementMode
-        );
+        if (!piDto.status.developer_completed || !piDto.status.transaction_verified) {
+          throw new Error('Pi Platform did not verify completion and blockchain transaction');
+        }
+        piNetworkName = piDto.network || piNetworkName;
 
         db.prepare(
-          `INSERT INTO commissions (id, transaction_id, merchant_id, plan_tier, rule_applied, gross_stroops, fee_stroops, net_seller_stroops, effective_rate_bps)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        ).run(
-          commId,
-          txId,
-          String(merchant.id),
-          String(merchant.plan_tier),
-          commission.ruleApplied,
-          commission.grossStroops,
-          commission.feeStroops,
-          commission.netSellerStroops,
-          commission.effectiveRateBps
-        );
+          `UPDATE payments
+           SET pi_txid = ?,
+               verified_by_pi_api = 1,
+               pi_completed_at = COALESCE(pi_completed_at, datetime('now')),
+               local_settlement_status = CASE
+                 WHEN status = 'COMPLETED' AND local_settlement_status = 'SETTLED' THEN 'SETTLED'
+                 ELSE 'PI_COMPLETE_CONFIRMED'
+               END,
+               updated_at = datetime('now')
+           WHERE id = ?`
+        ).run(txid, String(payment.id));
+        piConfirmedOnPlatform = true;
+      }
 
-        db.prepare(
-          `INSERT INTO payment_events (id, payment_id, previous_status, new_status, event_source, payload_json)
-           VALUES (?, ?, 'APPROVED', 'COMPLETED', 'PI_SERVER_COMPLETE', ?)`
-        ).run(
-          `pev_${crypto.randomUUID().replace(/-/g, '')}`,
-          String(payment.id),
-          JSON.stringify({ txid, settlementMode, feeStroops: commission.feeStroops })
-        );
-
-        writeAuditLog(db, {
-          actorUserId: req.auth?.userId,
-          actorRole: req.auth?.role,
-          action: 'PAYMENT_COMPLETED',
-          entityType: 'payment',
-          entityId: String(payment.id),
-          natureOfChange: `Completed Pi payment (${stroopsToPi(Number(payment.amount_stroops))} Pi) for order ${String(order.order_reference)}`,
-          metadata: { orderId: order.id, txid, amountStroops: payment.amount_stroops },
-          ipAddress: req.ip,
-        });
-      });
-
-      dbTx();
-
-      // Dispatch signed webhook to merchant stores (e.g. WooCommerce)
-      void dispatchMerchantWebhook(db, String(merchant.id), 'payment.completed', {
-        paymentId: payment.id,
-        piPaymentId,
+      const settled = settleCompletedPaymentLocally({
+        payment,
+        order,
         txid,
-        orderId: order.id,
-        orderReference: order.order_reference,
-        externalOrderId: order.external_order_id,
-        amountPi: stroopsToPi(Number(payment.amount_stroops)),
-        status: PaymentStatus.COMPLETED,
+        actorUserId: req.auth?.userId,
+        actorRole: req.auth?.role,
+        ipAddress: req.ip,
+        eventSource: needsRecovery ? 'PI_RECONCILE_RECOVERY' : 'PI_SERVER_COMPLETE',
+        auditAction: needsRecovery ? 'PAYMENT_RECONCILED_COMPLETED' : 'PAYMENT_COMPLETED',
       });
+
+      if (!settled.alreadySettled) {
+        // Dispatch signed webhook to merchant stores (e.g. WooCommerce)
+        void dispatchMerchantWebhook(db, String(settled.merchant.id), 'payment.completed', {
+          paymentId: payment.id,
+          piPaymentId,
+          txid,
+          orderId: order.id,
+          orderReference: order.order_reference,
+          externalOrderId: order.external_order_id,
+          amountPi: stroopsToPi(Number(payment.amount_stroops)),
+          status: PaymentStatus.COMPLETED,
+        });
+      }
 
       return res.json({
         completed: true,
         status: PaymentStatus.COMPLETED,
+        localSettlementStatus: 'SETTLED',
         orderStatus: 'PAID',
         paymentId: payment.id,
         piPaymentId,
         txid,
         orderId: order.id,
         orderReference: order.order_reference,
+        recovered: needsRecovery,
+        idempotent: settled.alreadySettled,
         receipt: {
-          grossPi: commission.grossPi,
-          feePi: commission.feePi,
-          netSellerPi: commission.netSellerPi,
-          network: piDto.network,
+          grossPi: settled.commission.grossPi,
+          feePi: settled.commission.feePi,
+          netSellerPi: settled.commission.netSellerPi,
+          network: piNetworkName,
           verifiedByPiApi: true,
         },
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Completion error';
+      const isInventoryConflict = msg.includes('CHECK constraint failed') || msg.includes('INSUFFICIENT_INVENTORY');
       const isConflict =
-        msg.includes('CHECK constraint failed') ||
-        msg.includes('UNIQUE constraint failed') ||
-        msg.includes('INSUFFICIENT_INVENTORY') ||
-        msg.includes('Race condition prevented');
+        isInventoryConflict || msg.includes('UNIQUE constraint failed') || msg.includes('Race condition prevented');
+
+      if (piConfirmedOnPlatform) {
+        db.prepare(
+          `UPDATE payments
+           SET local_settlement_status = 'RECOVERY_REQUIRED',
+               recovery_attempts = recovery_attempts + 1,
+               last_recovery_error = ?,
+               updated_at = datetime('now')
+           WHERE id = ? AND local_settlement_status != 'SETTLED'`
+        ).run(msg.slice(0, 500), String(payment.id));
+
+        return res.status(isInventoryConflict ? 409 : 503).json({
+          error: isInventoryConflict ? 'INSUFFICIENT_INVENTORY' : 'LOCAL_SETTLEMENT_RECOVERY_REQUIRED',
+          recoveryRequired: true,
+          piCompleted: true,
+          message: isInventoryConflict
+            ? 'Pi payment was confirmed, but local inventory could not be reserved. Reconciliation or merchant review is required.'
+            : `Pi payment succeeded on Pi Platform, but local ledger settlement requires recovery: ${msg}`,
+        });
+      }
+
       return res.status(isConflict ? 409 : 400).json({
-        error: msg.includes('INSUFFICIENT_INVENTORY') || msg.includes('CHECK constraint failed')
-          ? 'INSUFFICIENT_INVENTORY'
-          : 'PAYMENT_COMPLETION_FAILED',
-        message: msg.includes('INSUFFICIENT_INVENTORY') || msg.includes('CHECK constraint failed')
-          ? 'Insufficient product inventory to complete this order.'
-          : msg,
+        error: isInventoryConflict ? 'INSUFFICIENT_INVENTORY' : 'PAYMENT_COMPLETION_FAILED',
+        message: isInventoryConflict ? 'Insufficient product inventory to complete this order.' : msg,
       });
     }
   });
@@ -826,13 +968,14 @@ export function createPaymentsRouter(
     if (hasApiKeyMerchantMismatch(req, String(payment.merchant_id))) {
       return res.status(403).json({ error: 'MERCHANT_SCOPE_MISMATCH' });
     }
-    const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(String(payment.order_id)) as Record<string, unknown>;
+    const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(String(payment.order_id)) as Record<string, unknown> | undefined;
+    if (!order) return res.status(404).json({ error: 'ORDER_NOT_FOUND' });
     const canReconcile =
       req.auth!.role === 'ADMIN' ||
       req.auth!.role === 'SUPER_ADMIN' ||
       (req.auth!.merchantId && req.auth!.merchantId === String(payment.merchant_id)) ||
       (order.buyer_user_id && String(order.buyer_user_id) === req.auth!.userId) ||
-      String(order.buyer_email || '').toLowerCase() === req.auth!.email.toLowerCase();
+      matchesAuthBuyerEmail(order.buyer_email, req.auth!.email);
 
     if (!canReconcile) {
       return res.status(403).json({ error: 'FORBIDDEN' });
@@ -843,9 +986,93 @@ export function createPaymentsRouter(
       validateLivePiPaymentDto(piDto, String(payment.pi_payment_id), Number(payment.amount_stroops));
 
       let reconciledStatus = String(payment.status);
+      let localSettlementStatus = String(payment.local_settlement_status || 'NONE');
       let actionTaken = 'NO_CHANGE';
 
+      const settlementIncomplete =
+        localSettlementStatus === 'PI_COMPLETE_CONFIRMED' || localSettlementStatus === 'RECOVERY_REQUIRED';
+
       if (
+        piDto.status.developer_completed &&
+        piDto.status.transaction_verified &&
+        (payment.status !== PaymentStatus.COMPLETED || settlementIncomplete)
+      ) {
+        const resolvedTxid = String(piDto.transaction?.txid || payment.pi_txid || '').trim();
+        if (!resolvedTxid) {
+          throw new Error('Pi API verified completion without a blockchain transaction ID.');
+        }
+
+        const existingTxid = db
+          .prepare('SELECT id FROM payments WHERE pi_txid = ? AND id != ?')
+          .get(resolvedTxid, String(payment.id));
+        if (existingTxid) {
+          return res.status(409).json({
+            error: 'DUPLICATE_TXID_BLOCKED',
+            message: 'Blockchain transaction ID already bound to another payment',
+          });
+        }
+
+        db.prepare(
+          `UPDATE payments
+           SET pi_txid = ?,
+               verified_by_pi_api = 1,
+               pi_completed_at = COALESCE(pi_completed_at, datetime('now')),
+               local_settlement_status = CASE
+                 WHEN local_settlement_status = 'RECOVERY_REQUIRED' THEN 'RECOVERY_REQUIRED'
+                 ELSE 'PI_COMPLETE_CONFIRMED'
+               END,
+               updated_at = datetime('now')
+           WHERE id = ?`
+        ).run(resolvedTxid, String(payment.id));
+
+        try {
+          const settled = settleCompletedPaymentLocally({
+            payment,
+            order,
+            txid: resolvedTxid,
+            actorUserId: req.auth!.userId,
+            actorRole: req.auth!.role,
+            ipAddress: req.ip,
+            eventSource: 'PI_RECONCILE_RECOVERY',
+            auditAction: 'PAYMENT_RECONCILED_COMPLETED',
+          });
+
+          if (!settled.alreadySettled) {
+            void dispatchMerchantWebhook(db, String(settled.merchant.id), 'payment.completed', {
+              paymentId: payment.id,
+              piPaymentId: String(payment.pi_payment_id),
+              txid: resolvedTxid,
+              orderId: order.id,
+              orderReference: order.order_reference,
+              externalOrderId: order.external_order_id,
+              amountPi: stroopsToPi(Number(payment.amount_stroops)),
+              status: PaymentStatus.COMPLETED,
+            });
+          }
+
+          reconciledStatus = PaymentStatus.COMPLETED;
+          localSettlementStatus = 'SETTLED';
+          actionTaken = 'RECOVERED_COMPLETED';
+        } catch (settleErr) {
+          const settleMsg = settleErr instanceof Error ? settleErr.message : 'Recovery settlement error';
+          db.prepare(
+            `UPDATE payments
+             SET local_settlement_status = 'RECOVERY_REQUIRED',
+                 recovery_attempts = recovery_attempts + 1,
+                 last_recovery_error = ?,
+                 updated_at = datetime('now')
+             WHERE id = ? AND local_settlement_status != 'SETTLED'`
+          ).run(settleMsg.slice(0, 500), String(payment.id));
+
+          const isInventoryConflict =
+            settleMsg.includes('CHECK constraint failed') || settleMsg.includes('INSUFFICIENT_INVENTORY');
+          return res.status(isInventoryConflict ? 409 : 503).json({
+            error: isInventoryConflict ? 'INSUFFICIENT_INVENTORY' : 'LOCAL_SETTLEMENT_RECOVERY_REQUIRED',
+            recoveryRequired: true,
+            message: settleMsg,
+          });
+        }
+      } else if (
         (piDto.status.cancelled || piDto.status.user_cancelled) &&
         (payment.status === PaymentStatus.PENDING || payment.status === PaymentStatus.APPROVED)
       ) {
@@ -902,6 +1129,7 @@ export function createPaymentsRouter(
         reconciled: true,
         actionTaken,
         localStatus: reconciledStatus,
+        localSettlementStatus,
         piStatus: piDto.status,
         txid: piDto.transaction?.txid ?? payment.pi_txid ?? null,
         transactionVerified: Boolean(piDto.status.transaction_verified),
@@ -935,11 +1163,11 @@ export function createPaymentsRouter(
          JOIN merchants m ON m.id = p.merchant_id
          LEFT JOIN transaction_notes tn ON tn.payment_id = p.id AND tn.user_id = ?
          LEFT JOIN disputes d ON d.payment_id = p.id
-         WHERE o.buyer_user_id = ? OR LOWER(o.buyer_email) = LOWER(?)
+         WHERE o.buyer_user_id = ? OR (? != '' AND LOWER(o.buyer_email) = LOWER(?))
          ORDER BY p.created_at DESC
          LIMIT 50`
       )
-      .all(req.auth!.userId, req.auth!.userId, req.auth!.email) as Array<Record<string, unknown>>;
+      .all(req.auth!.userId, req.auth!.userId, req.auth!.email || '', req.auth!.email || '') as Array<Record<string, unknown>>;
 
     const favorites = db
       .prepare(
@@ -1071,9 +1299,9 @@ export function createPaymentsRouter(
         `SELECT p.id
          FROM payments p
          JOIN orders o ON o.id = p.order_id
-         WHERE p.id = ? AND (o.buyer_user_id = ? OR o.buyer_email = ?)`
+         WHERE p.id = ? AND (o.buyer_user_id = ? OR (? != '' AND LOWER(o.buyer_email) = LOWER(?)))`
       )
-      .get(req.params.paymentId, req.auth!.userId, req.auth!.email) as { id: string } | undefined;
+      .get(req.params.paymentId, req.auth!.userId, req.auth!.email || '', req.auth!.email || '') as { id: string } | undefined;
 
     if (!owned) {
       return res.status(404).json({
@@ -1148,7 +1376,7 @@ export function createPaymentsRouter(
         req.auth!.role === 'SUPER_ADMIN' ||
         (req.auth!.merchantId && req.auth!.merchantId === String(payment.merchant_id)) ||
         (payment.buyer_user_id && req.auth!.userId === String(payment.buyer_user_id)) ||
-        String(payment.buyer_email || '').toLowerCase() === req.auth!.email.toLowerCase());
+        matchesAuthBuyerEmail(payment.buyer_email, req.auth!.email));
 
     const safePayment = { ...payment };
     delete safePayment.buyer_user_id;
@@ -1180,7 +1408,7 @@ export function createPaymentsRouter(
 
     const isOwner =
       (order.buyer_user_id && String(order.buyer_user_id) === req.auth!.userId) ||
-      String(order.buyer_email || '').toLowerCase() === req.auth!.email.toLowerCase() ||
+      matchesAuthBuyerEmail(order.buyer_email, req.auth!.email) ||
       (req.auth!.merchantId && String(order.merchant_id) === req.auth!.merchantId);
 
     if (!isOwner && req.auth!.role !== 'ADMIN' && req.auth!.role !== 'SUPER_ADMIN') {
@@ -1234,7 +1462,7 @@ export function createPaymentsRouter(
           `ntf_${crypto.randomUUID().replace(/-/g, '')}`,
           merchant.user_id,
           `Refund Requested: Order ${String(order.order_reference)}`,
-          `${req.auth!.email} requested a refund of ${stroopsToPi(Number(payment.amount_stroops))} Pi. Reason: ${parsed.data.reason.slice(0, 140)}`
+          `${getActorLabel(req)} requested a refund of ${stroopsToPi(Number(payment.amount_stroops))} Pi. Reason: ${parsed.data.reason.slice(0, 140)}`
         );
       }
 
@@ -1281,7 +1509,7 @@ export function createPaymentsRouter(
 
     const isBuyerOwner =
       (order.buyer_user_id && String(order.buyer_user_id) === req.auth!.userId) ||
-      String(order.buyer_email || '').toLowerCase() === req.auth!.email.toLowerCase();
+      matchesAuthBuyerEmail(order.buyer_email, req.auth!.email);
     if (!isBuyerOwner) {
       return res.status(403).json({
         error: 'FORBIDDEN',
@@ -1359,7 +1587,7 @@ export function createPaymentsRouter(
           `ntf_${crypto.randomUUID().replace(/-/g, '')}`,
           merchant.user_id,
           `Dispute Opened: Order ${String(order.order_reference)}`,
-          `Buyer ${req.auth!.email} marked payment (${stroopsToPi(Number(payment.amount_stroops))} Pi) as DISPUTED (${parsed.data.reasonCategory}). ${parsed.data.evidence ? `Evidence provided: ${parsed.data.evidence.slice(0, 160)}` : parsed.data.description.slice(0, 160)}`
+          `Buyer ${getActorLabel(req)} marked payment (${stroopsToPi(Number(payment.amount_stroops))} Pi) as DISPUTED (${parsed.data.reasonCategory}). ${parsed.data.evidence ? `Evidence provided: ${parsed.data.evidence.slice(0, 160)}` : parsed.data.description.slice(0, 160)}`
         );
       }
 
@@ -1422,7 +1650,7 @@ export function createPaymentsRouter(
 
     const isOrderBuyer =
       (order.buyer_user_id && String(order.buyer_user_id) === req.auth!.userId) ||
-      String(order.buyer_email || '').toLowerCase() === req.auth!.email.toLowerCase();
+      matchesAuthBuyerEmail(order.buyer_email, req.auth!.email);
     if (!isOrderBuyer) {
       return res.status(403).json({
         error: 'FORBIDDEN',

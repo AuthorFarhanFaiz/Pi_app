@@ -153,14 +153,16 @@ export async function triggerVerifiedDownload(
 
 export interface AuthUser {
   id: string;
-  email: string;
+  email: string | null;
   fullName: string;
   role: 'BUYER' | 'MERCHANT' | 'ADMIN' | 'SUPER_ADMIN';
   emailVerified: boolean;
+  hasPassword?: boolean;
   mfaEnabled?: boolean;
   mfaSetupRequired?: boolean;
   piUid?: string | null;
   piUsername?: string | null;
+  piWalletAddress?: string | null;
   merchantId?: string;
   businessName?: string;
   merchantVerificationStatus?: string;
@@ -173,6 +175,7 @@ export type PageRoute =
   | 'explore'
   | 'how-it-works'
   | 'register'
+  | 'signin-callback'
   | 'listings'
   | 'checkout'
   | 'confirmation'

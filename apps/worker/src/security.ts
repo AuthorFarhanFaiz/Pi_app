@@ -1,6 +1,6 @@
 import type { MiddlewareHandler } from 'hono';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
-import { UserRole } from '../../../packages/shared/src/types.ts';
+import { normalizePublicEmail, UserRole } from '../../../packages/shared/src/types.ts';
 import {
   generateId,
   generateOpaqueToken,
@@ -374,7 +374,7 @@ export const attachAuthMiddleware: AppMiddleware = async (c, next) => {
       const keyHash = await sha256HexAsync(rawKey);
       const row = await db
         .prepare(
-          `SELECT ac.id as cred_id, ac.merchant_id, m.user_id, u.email, u.full_name, u.role, u.status
+          `SELECT ac.id as cred_id, ac.merchant_id, m.user_id, u.email, u.pi_username, u.full_name, u.role, u.status
            FROM api_credentials ac
            JOIN merchants m ON m.id = ac.merchant_id
            JOIN users u ON u.id = m.user_id
@@ -385,7 +385,8 @@ export const attachAuthMiddleware: AppMiddleware = async (c, next) => {
           cred_id: string;
           merchant_id: string;
           user_id: string;
-          email: string;
+          email: string | null;
+          pi_username: string | null;
           full_name: string;
           role: UserRole;
           status: string;
@@ -399,7 +400,8 @@ export const attachAuthMiddleware: AppMiddleware = async (c, next) => {
         c.set('auth', {
           userId: row.user_id,
           role: row.role,
-          email: row.email,
+          email: normalizePublicEmail(row.email),
+          piUsername: row.pi_username ?? null,
           fullName: row.full_name,
           merchantId: row.merchant_id,
           authType: 'API_KEY',
@@ -416,7 +418,7 @@ export const attachAuthMiddleware: AppMiddleware = async (c, next) => {
         .prepare(
           `SELECT s.id as session_id, s.csrf_token, s.expires_at,
                   COALESCE(s.last_activity_at, s.created_at) as last_activity_at,
-                  u.id as user_id, u.email, u.full_name, u.role, u.status,
+                  u.id as user_id, u.email, u.pi_username, u.full_name, u.role, u.status,
                   m.id as merchant_id
            FROM sessions s
            JOIN users u ON u.id = s.user_id
@@ -430,7 +432,8 @@ export const attachAuthMiddleware: AppMiddleware = async (c, next) => {
           expires_at: string;
           last_activity_at: string;
           user_id: string;
-          email: string;
+          email: string | null;
+          pi_username: string | null;
           full_name: string;
           role: UserRole;
           status: string;
@@ -473,7 +476,8 @@ export const attachAuthMiddleware: AppMiddleware = async (c, next) => {
         c.set('auth', {
           userId: sessionRow.user_id,
           role: sessionRow.role,
-          email: sessionRow.email,
+          email: normalizePublicEmail(sessionRow.email),
+          piUsername: sessionRow.pi_username ?? null,
           fullName: sessionRow.full_name,
           merchantId: sessionRow.merchant_id || undefined,
           sessionId: sessionRow.session_id,

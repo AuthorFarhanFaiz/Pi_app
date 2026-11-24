@@ -6,12 +6,16 @@ export interface PublicPiConfig {
   version: string;
   appUrl: string;
   piAppId: string;
+  piOauthClientId?: string;
+  piOauthConfigured?: boolean;
+  piOauthCallbackUrl?: string;
   piNetworkMode: PiNetworkMode;
   piSdkSandboxMode: boolean;
   sandboxHarnessActive: boolean;
   piCredentialsConfigured: {
     appId: boolean;
     serverApiKey: boolean;
+    oauthClientId?: boolean;
   };
   highValuePaymentsEnabled: boolean;
   custodialA2uPayoutsEnabled: boolean;
@@ -41,12 +45,16 @@ const DEFAULT_PUBLIC_CONFIG: PublicPiConfig = {
   version: '1.0.1',
   appUrl: typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000',
   piAppId: '',
+  piOauthClientId: '',
+  piOauthConfigured: false,
+  piOauthCallbackUrl: typeof window !== 'undefined' ? `${window.location.origin}/signin/callback` : 'http://localhost:3000/signin/callback',
   piNetworkMode: 'testnet_sandbox',
   piSdkSandboxMode: true,
   sandboxHarnessActive: true,
   piCredentialsConfigured: {
     appId: false,
     serverApiKey: false,
+    oauthClientId: false,
   },
   highValuePaymentsEnabled: false,
   custodialA2uPayoutsEnabled: false,

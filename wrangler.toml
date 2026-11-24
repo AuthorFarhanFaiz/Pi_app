@@ -28,7 +28,7 @@ migrations_dir = "database/d1/migrations"
 [vars]
 ENVIRONMENT = "production"
 APP_URL = "https://testnet.pi-trade-connect.site"
-ALLOWED_ORIGINS = "https://testnet.pi-trade-connect.site"
+ALLOWED_ORIGINS = "https://testnet.pi-trade-connect.site,https://pi-app.farhanfaiz-author.workers.dev"
 WEBAUTHN_RP_ID = "testnet.pi-trade-connect.site"
 WEBAUTHN_ORIGIN = "https://testnet.pi-trade-connect.site"
 PI_NETWORK_MODE = "testnet_sandbox"

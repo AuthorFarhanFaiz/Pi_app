@@ -21,6 +21,7 @@ export interface RuntimeConfig {
   piApiBaseUrl: string;
   piApiKey: string;
   piAppId: string;
+  piOauthClientId: string;
   enableCustodialA2uPayouts: boolean;
   enableHighValuePayments: boolean;
   highValueThresholdStroops: number;
@@ -88,12 +89,16 @@ export interface PublicClientConfig {
   version: string;
   appUrl: string;
   piAppId: string;
+  piOauthClientId: string;
+  piOauthConfigured: boolean;
+  piOauthCallbackUrl: string;
   piNetworkMode: PiNetworkMode;
   piSdkSandboxMode: boolean;
   sandboxHarnessActive: boolean;
   piCredentialsConfigured: {
     appId: boolean;
     serverApiKey: boolean;
+    oauthClientId: boolean;
   };
   highValuePaymentsEnabled: boolean;
   custodialA2uPayoutsEnabled: boolean;
@@ -187,6 +192,10 @@ export function loadRuntimeConfig(env: Record<string, string | undefined> = proc
   const rawPiAppId = env.PI_APP_ID?.trim() || '';
   const piAppId = rawPiAppId && !isPlaceholderSecretValue(rawPiAppId) ? rawPiAppId : '';
 
+  const rawPiOauthClientId = env.PI_OAUTH_CLIENT_ID?.trim() || '';
+  const piOauthClientId =
+    rawPiOauthClientId && !isPlaceholderSecretValue(rawPiOauthClientId) ? rawPiOauthClientId : '';
+
   const piApiBaseUrl = (env.PI_API_BASE_URL?.trim() || OFFICIAL_PI_API_BASE_URL).replace(/\/+$/, '');
 
   return {
@@ -206,6 +215,7 @@ export function loadRuntimeConfig(env: Record<string, string | undefined> = proc
     piApiBaseUrl,
     piApiKey,
     piAppId,
+    piOauthClientId,
     enableCustodialA2uPayouts: env.ENABLE_CUSTODIAL_A2U_PAYOUTS === 'true',
     enableHighValuePayments: env.ENABLE_HIGH_VALUE_PAYMENTS === 'true',
     highValueThresholdStroops: parsePositiveInt(env.HIGH_VALUE_THRESHOLD_STROOPS, 10_000_000_000),
@@ -278,12 +288,16 @@ export function buildPublicClientConfig(
     version: '1.0.1',
     appUrl: config.appUrl,
     piAppId: config.piAppId,
+    piOauthClientId: config.piOauthClientId,
+    piOauthConfigured: Boolean(config.piOauthClientId),
+    piOauthCallbackUrl: `${config.appUrl}/signin/callback`,
     piNetworkMode: mode,
     piSdkSandboxMode,
     sandboxHarnessActive,
     piCredentialsConfigured: {
       appId: Boolean(config.piAppId),
       serverApiKey: Boolean(config.piApiKey),
+      oauthClientId: Boolean(config.piOauthClientId),
     },
     highValuePaymentsEnabled,
     custodialA2uPayoutsEnabled,
@@ -587,6 +601,29 @@ export function buildConfigDiagnostics(
           : 'WARNING',
     source: isPlaceholderSecretValue(piAppIdRaw) ? 'placeholder' : piAppConfigured ? 'env' : 'missing',
     note: 'Public Pi Developer Portal App ID safely exposed via GET /api/v1/config/public for Pi SDK readiness.',
+  });
+
+  const piOauthRaw = env.PI_OAUTH_CLIENT_ID?.trim() || '';
+  const piOauthConfigured = Boolean(config.piOauthClientId);
+  if (!piOauthConfigured) {
+    warnings.push(
+      'PI_OAUTH_CLIENT_ID is not configured; browser "Sign in with Pi" OAuth 2.0 redirect is inactive unless sandbox mode is used.'
+    );
+  }
+  variables.push({
+    name: 'PI_OAUTH_CLIENT_ID',
+    category: 'Pi Network',
+    scope: 'BACKEND_CONFIG',
+    requiredInProduction: false,
+    configured: piOauthConfigured,
+    valid: true,
+    status: isPlaceholderSecretValue(piOauthRaw)
+      ? 'PLACEHOLDER'
+      : piOauthConfigured
+        ? 'CONFIGURED'
+        : 'WARNING',
+    source: isPlaceholderSecretValue(piOauthRaw) ? 'placeholder' : piOauthConfigured ? 'env' : 'missing',
+    note: `Pi Developer Portal OAuth 2.0 Client ID (callback URI: ${config.appUrl}/signin/callback).`,
   });
 
   // 16-20. Compliance Gates & Thresholds

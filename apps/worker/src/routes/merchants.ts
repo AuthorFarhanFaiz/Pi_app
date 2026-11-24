@@ -676,7 +676,7 @@ export function createMerchantsRoutes() {
         test: true,
         merchantId,
         endpointId: endpoint.id,
-        triggeredBy: auth.email,
+        triggeredBy: auth.email || (auth.piUsername ? `@${auth.piUsername}` : auth.fullName),
         timestamp: new Date().toISOString(),
       },
       { endpointIdFilter: endpoint.id, preferQueue: false }

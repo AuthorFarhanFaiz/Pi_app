@@ -43,7 +43,9 @@ type AdminTab = 'kyb' | 'disputes' | 'compliance' | 'users' | 'environment' | 'a
 
 interface GovernanceUserRow {
   id: string;
-  email: string;
+  email: string | null;
+  pi_username?: string | null;
+  has_password?: number;
   full_name: string;
   role: 'BUYER' | 'MERCHANT' | 'ADMIN' | 'SUPER_ADMIN';
   email_verified: number;
@@ -399,7 +401,8 @@ export function AdminDashboardPage({
       });
       setStepUpMfaCode('');
       setStepUpPassword('');
-      setMsg(`Updated ${targetUser.email} role to ${humanizeRole(nextRole)} and revoked active sessions.`);
+      const targetLabel = targetUser.email || (targetUser.pi_username ? `@${targetUser.pi_username}` : targetUser.id);
+      setMsg(`Updated ${targetLabel} role to ${humanizeRole(nextRole)} and revoked active sessions.`);
       await loadOverview();
     } catch (e) {
       setErr(formatUserError(e));
@@ -992,13 +995,14 @@ export function AdminDashboardPage({
                       {governanceUsers.map((u) => {
                         const isProtectedOwner =
                           u.role === 'SUPER_ADMIN' ||
-                          u.email.toLowerCase() === 'author.farhanfaiz@gmail.com';
+                          (u.email || '').toLowerCase() === 'author.farhanfaiz@gmail.com';
                         const isMerchantLinked = u.role === 'MERCHANT' || Boolean(u.merchant_id);
+                        const userIdentifier = u.email || (u.pi_username ? `@${u.pi_username}` : u.id);
                         return (
                           <tr key={u.id}>
                             <td className="py-3 pr-4">
                               <div className="font-medium text-[#F1F3F7]">{u.full_name}</div>
-                              <div className="font-mono text-[11px] text-[#9AA3B5]">{u.email}</div>
+                              <div className="font-mono text-[11px] text-[#9AA3B5]">{userIdentifier}</div>
                             </td>
                             <td className="py-3 pr-4">
                               <StatusText
@@ -1014,8 +1018,14 @@ export function AdminDashboardPage({
                               </StatusText>
                             </td>
                             <td className="py-3 pr-4 text-[11px] text-[#9AA3B5]">
-                              {u.email_verified ? 'Email Verified' : 'Unverified'} ·{' '}
-                              {u.mfa_enabled ? '2FA Active' : '2FA Off'}
+                              {u.email
+                                ? u.email_verified
+                                  ? 'Email Verified'
+                                  : 'Unverified'
+                                : u.pi_username
+                                  ? `Pi @${u.pi_username}`
+                                  : 'Pi OAuth'}{' '}
+                              · {u.mfa_enabled ? '2FA Active' : '2FA Off'}
                             </td>
                             <td className="py-3 pr-4 text-[#9AA3B5]">
                               {u.business_name || '—'}
@@ -1038,7 +1048,7 @@ export function AdminDashboardPage({
                                     setConfirmState({
                                       open: true,
                                       title: 'Revoke Administrator Role',
-                                      message: `Demote ${u.email} from Administrator to Shopper (BUYER) and sign out their active sessions?`,
+                                      message: `Demote ${userIdentifier} from Administrator to Shopper (BUYER) and sign out their active sessions?`,
                                       confirmLabel: 'Demote to Shopper',
                                       danger: true,
                                       action: () => handleUpdateUserRole(u, 'BUYER'),
@@ -1056,7 +1066,7 @@ export function AdminDashboardPage({
                                     setConfirmState({
                                       open: true,
                                       title: 'Grant Administrator Role',
-                                      message: `Promote ${u.email} to Administrator (ADMIN) and refresh their active sessions?`,
+                                      message: `Promote ${userIdentifier} to Administrator (ADMIN) and refresh their active sessions?`,
                                       confirmLabel: 'Promote to Admin',
                                       action: () => handleUpdateUserRole(u, 'ADMIN'),
                                     })

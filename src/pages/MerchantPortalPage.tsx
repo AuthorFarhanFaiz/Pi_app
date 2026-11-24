@@ -2331,8 +2331,8 @@ export function MerchantDashboardPage({
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 text-xs">
                   <div className="rounded-md border border-white/10 bg-[#0B0D12] p-3">
                     <div className="text-[#7E8799]">Email</div>
-                    <div className={`mt-1 font-mono font-semibold ${user.emailVerified ? 'text-emerald-300' : 'text-amber-300'}`}>
-                      {user.emailVerified ? 'Verified' : 'Unverified'}
+                    <div className={`mt-1 font-mono font-semibold ${user.email ? (user.emailVerified ? 'text-emerald-300' : 'text-amber-300') : 'text-emerald-300'}`}>
+                      {user.email ? (user.emailVerified ? 'Verified' : 'Unverified') : 'Pi OAuth'}
                     </div>
                   </div>
                   <div className="rounded-md border border-white/10 bg-[#0B0D12] p-3">

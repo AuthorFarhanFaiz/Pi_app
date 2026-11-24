@@ -110,3 +110,28 @@ export interface PiPaymentDTO {
     _link: string;
   };
 }
+
+export const INTERNAL_PI_OAUTH_EMAIL_DOMAIN = '@pi-oauth.local';
+
+export function isInternalPiOauthEmail(email: string | null | undefined): boolean {
+  return Boolean(email && email.trim().toLowerCase().endsWith(INTERNAL_PI_OAUTH_EMAIL_DOMAIN));
+}
+
+export function normalizePublicEmail(email: string | null | undefined): string | null {
+  if (!email || !email.trim() || isInternalPiOauthEmail(email)) {
+    return null;
+  }
+  return email;
+}
+
+export function formatInternalPiOauthEmail(piUid: string): string {
+  const clean = piUid.trim().toLowerCase().replace(/[^a-z0-9._-]/g, '_');
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < piUid.length; i++) {
+    hash ^= piUid.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  const suffix = (hash >>> 0).toString(16).padStart(8, '0');
+  return `pi-uid.${clean}.${suffix}${INTERNAL_PI_OAUTH_EMAIL_DOMAIN}`;
+}
+

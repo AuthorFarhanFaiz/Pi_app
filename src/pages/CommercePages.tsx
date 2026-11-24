@@ -298,7 +298,7 @@ export function ListingsAndMatchingPage({
     if (orderingId) return;
     setError('');
     const emailToUse = buyerEmail.trim() || user?.email || '';
-    if (!emailToUse || !emailToUse.includes('@')) {
+    if (!user && (!emailToUse || !emailToUse.includes('@'))) {
       setError('Please enter your email address for order receipts before starting checkout.');
       return;
     }
@@ -310,7 +310,7 @@ export function ListingsAndMatchingPage({
           listingType: item.listingType,
           listingId: item.id,
           quantity: Math.max(1, qty),
-          buyerEmail: emailToUse,
+          ...(emailToUse ? { buyerEmail: emailToUse } : {}),
           sourcePlatform: 'DIRECT_WEB',
         }),
       });
@@ -940,13 +940,13 @@ export function ListingsAndMatchingPage({
             )}
 
             <label className="block space-y-1.5 text-xs text-[#A3ACBE]">
-              <span>Buyer Receipt Email</span>
+              <span>Buyer Receipt Email {user ? '(optional if signed in with Pi)' : ''}</span>
               <input
                 type="email"
-                required
+                required={!user}
                 value={buyerEmail}
                 onChange={(e) => setBuyerEmail(e.target.value)}
-                placeholder="you@example.com"
+                placeholder={user && !user.email ? 'Optional for Pi OAuth orders' : 'you@example.com'}
                 className="w-full min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-sm text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
               />
             </label>
@@ -1877,7 +1877,8 @@ export function TransactionHistoryPage({
     doc.text('TRADE CONNECT PI — TRANSACTION REPORT', 36, 30);
     doc.setTextColor(225, 229, 238);
     doc.setFontSize(9.5);
-    doc.text(`Account: ${user.email}   |   Generated: ${generatedAt}`, 36, 48);
+    const accountLabel = user.email || (user.piUsername ? `@${user.piUsername}` : user.fullName || user.id);
+    doc.text(`Account: ${accountLabel}   |   Generated: ${generatedAt}`, 36, 48);
 
     doc.setTextColor(40, 44, 52);
     doc.setFontSize(9.5);
@@ -2491,7 +2492,9 @@ export function TransactionHistoryPage({
       <PageHeader
         eyebrow="Orders, Receipts & Disputes"
         title="My Orders & Payment History"
-        subtitle={`Verified receipts, open invoices, and transaction exports for ${user.email}`}
+        subtitle={`Verified receipts, open invoices, and transaction exports for ${
+          user.email || (user.piUsername ? `@${user.piUsername}` : user.fullName)
+        }`}
         breadcrumbs={[
           { label: 'Home', page: 'home' },
           { label: 'Orders & Receipts' },
@@ -2533,7 +2536,7 @@ export function TransactionHistoryPage({
           timeRange={timeRange}
           onTimeRangeChange={setTimeRange}
           groupBy={groupBy}
-          userEmail={user.email}
+          userEmail={user.email || (user.piUsername ? `@${user.piUsername}` : user.fullName)}
           activeFiltersSummary={activeFiltersSummary}
           onReportGenerated={(message) => {
             setErr('');

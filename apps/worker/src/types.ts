@@ -38,6 +38,7 @@ export interface WorkerEnv {
   CREDENTIAL_ENCRYPTION_KEY?: string;
   CREDENTIAL_ENCRYPTION_LEGACY_KEYS?: string;
   PI_API_KEY?: string;
+  PI_OAUTH_CLIENT_ID?: string;
   GEMINI_API_KEY?: string;
   AI_API_KEY?: string;
 
@@ -58,7 +59,8 @@ export interface WebhookQueueMessage {
 export interface AuthenticatedContext {
   userId: string;
   role: UserRole;
-  email: string;
+  email: string | null;
+  piUsername?: string | null;
   fullName: string;
   merchantId?: string;
   sessionId?: string;

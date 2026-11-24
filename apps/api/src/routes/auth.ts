@@ -4,6 +4,7 @@ import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import {
   hashPassword,
+  hmacSha256Hex,
   verifyPassword,
   generateOpaqueToken,
   sha256Hex,
@@ -13,8 +14,14 @@ import {
   isSafeHttpUrl,
 } from '../../../../packages/security/src/crypto.ts';
 import { PiNetworkClient } from '../../../../packages/payment-core/src/pi-network-client.ts';
-import { UserRole } from '../../../../packages/shared/src/types.ts';
+import {
+  formatInternalPiOauthEmail,
+  isInternalPiOauthEmail,
+  normalizePublicEmail,
+  UserRole,
+} from '../../../../packages/shared/src/types.ts';
 import QRCode from 'qrcode';
+import { loadRuntimeConfig } from '../config/env.ts';
 import {
   createRateLimiter,
   generateSessionCsrfToken,
@@ -23,6 +30,11 @@ import {
   writeAuditLog,
 } from '../middleware/security.ts';
 import { createWebAuthnRouter } from './webauthn.ts';
+
+function timingSafeHexEqual(a: string, b: string): boolean {
+  if (!a || !b || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+}
 
 const registerSchema = z.object({
   email: z.string().email().max(254),
@@ -65,6 +77,9 @@ export function createAuthRouter(
     }
 
     const normalizedEmail = data.email.trim().toLowerCase();
+    if (isInternalPiOauthEmail(normalizedEmail)) {
+      return res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Please provide a valid external email address.' });
+    }
 
     const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(normalizedEmail);
     if (existing) {
@@ -173,6 +188,7 @@ export function createAuthRouter(
         emailVerified: false,
         mfaEnabled: false,
         mfaSetupRequired: role === UserRole.MERCHANT,
+        hasPassword: true,
         merchantId,
       },
       csrfToken,
@@ -221,6 +237,9 @@ export function createAuthRouter(
     }
 
     const normalizedEmail = parsed.data.email.trim().toLowerCase();
+    if (isInternalPiOauthEmail(normalizedEmail)) {
+      return res.status(401).json({ error: 'INVALID_CREDENTIALS', message: 'Invalid email or password' });
+    }
     const user = db
       .prepare(
         `SELECT u.*, m.id as merchant_id
@@ -231,13 +250,16 @@ export function createAuthRouter(
       .get(normalizedEmail) as
       | {
           id: string;
-          email: string;
-          password_hash: string;
+          email: string | null;
+          password_hash: string | null;
           role: UserRole;
           full_name: string;
           email_verified: number;
           mfa_enabled: number;
           mfa_secret: string | null;
+          pi_uid: string | null;
+          pi_username: string | null;
+          pi_wallet_address: string | null;
           status: string;
           failed_login_attempts: number;
           locked_until: string | null;
@@ -245,7 +267,7 @@ export function createAuthRouter(
         }
       | undefined;
 
-    if (!user) {
+    if (!user || !user.password_hash) {
       return res.status(401).json({ error: 'INVALID_CREDENTIALS', message: 'Invalid email or password' });
     }
 
@@ -338,9 +360,240 @@ export function createAuthRouter(
         emailVerified: Boolean(user.email_verified),
         mfaEnabled: Boolean(user.mfa_enabled),
         mfaSetupRequired: user.role === UserRole.MERCHANT && !user.mfa_enabled,
+        hasPassword: true,
+        piUid: user.pi_uid,
+        piUsername: user.pi_username,
+        piWalletAddress: user.pi_wallet_address,
         merchantId: user.merchant_id || undefined,
       },
       csrfToken,
+      idlePolicy: getIdleSessionPolicy(db),
+    });
+  });
+
+  router.post('/pi-oauth/start', authLimiter, (req, res) => {
+    const cfg = loadRuntimeConfig();
+    const clientId =
+      cfg.piOauthClientId ||
+      (!cfg.isProduction && piClient.isSandboxHarnessActive() ? 'sandbox_trade_connect_pi' : '');
+
+    if (!clientId) {
+      return res.status(503).json({
+        error: 'PI_OAUTH_NOT_CONFIGURED',
+        message: 'Pi OAuth Client ID is not configured on the server.',
+      });
+    }
+
+    const state = generateOpaqueToken(24);
+    const issuedAt = Math.floor(Date.now() / 1000);
+    const sig = hmacSha256Hex(cfg.cookieSecret, `${state}.${issuedAt}`);
+
+    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+    res.cookie('ptc_pi_oauth_state', `${state}.${issuedAt}.${sig}`, {
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: cfg.isProduction && isHttps,
+      path: '/',
+      maxAge: 600_000,
+    });
+
+    const redirectUri = `${cfg.appUrl}/signin/callback`;
+    const authorizeUrl =
+      `https://app-cdn.minepi.com/oauth2/authorize` +
+      `?response_type=token` +
+      `&client_id=${encodeURIComponent(clientId)}` +
+      `&redirect_uri=${encodeURIComponent(redirectUri)}` +
+      `&scope=${encodeURIComponent('username payments wallet_address')}` +
+      `&state=${encodeURIComponent(state)}`;
+
+    return res.json({
+      authorizeUrl,
+      state,
+      redirectUri,
+    });
+  });
+
+  router.post('/pi-oauth/callback', authLimiter, async (req, res) => {
+    const parsed = z
+      .object({
+        accessToken: z.string().min(10).max(4096),
+        state: z.string().min(16).max(256),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() });
+    }
+
+    const cfg = loadRuntimeConfig();
+    const rawStateCookie = req.cookies?.ptc_pi_oauth_state as string | undefined;
+    res.clearCookie('ptc_pi_oauth_state', { path: '/' });
+
+    const parts = rawStateCookie ? rawStateCookie.split('.') : [];
+    const cookieState = parts[0] || '';
+    const issuedAt = Number(parts[1]);
+    const sig = parts[2] || '';
+    const nowSec = Math.floor(Date.now() / 1000);
+    const expectedSig =
+      cookieState && Number.isFinite(issuedAt) ? hmacSha256Hex(cfg.cookieSecret, `${cookieState}.${parts[1]}`) : '';
+
+    const stateValid =
+      parts.length === 3 &&
+      Boolean(cookieState) &&
+      Boolean(sig) &&
+      Number.isFinite(issuedAt) &&
+      issuedAt <= nowSec + 30 &&
+      nowSec - issuedAt <= 600 &&
+      timingSafeHexEqual(sig, expectedSig) &&
+      timingSafeHexEqual(cookieState, parsed.data.state);
+
+    if (!stateValid) {
+      return res.status(403).json({
+        error: 'INVALID_OAUTH_STATE',
+        message: 'Invalid or expired Pi sign-in state. Please try signing in again.',
+      });
+    }
+
+    let piUser: { uid: string; username: string; wallet_address?: string };
+    try {
+      piUser = await piClient.verifyUserAccessToken(parsed.data.accessToken);
+    } catch (err) {
+      return res.status(401).json({
+        error: 'INVALID_PI_TOKEN',
+        message: err instanceof Error ? err.message : 'Unable to verify Pi access token',
+      });
+    }
+
+    const piUid = (piUser.uid || '').trim();
+    const piUsername = (piUser.username || '').trim();
+    const piWalletAddress = piUser.wallet_address?.trim() || null;
+    if (!piUid || !piUsername) {
+      return res.status(401).json({
+        error: 'INVALID_PI_PROFILE',
+        message: 'Pi Network did not return a valid Pioneer profile.',
+      });
+    }
+
+    const existing = db
+      .prepare(
+        `SELECT u.id, u.email, u.full_name, u.role, u.status, u.email_verified, u.mfa_enabled,
+                (u.password_hash IS NOT NULL AND u.password_hash != '') as has_password, u.pi_uid, u.pi_username, u.pi_wallet_address,
+                m.id as merchant_id, m.business_name, m.verification_status, m.plan_tier
+         FROM users u
+         LEFT JOIN merchants m ON m.user_id = u.id
+         WHERE u.pi_uid = ?`
+      )
+      .get(piUid) as
+      | {
+          id: string;
+          email: string | null;
+          full_name: string;
+          role: UserRole;
+          status: string;
+          email_verified: number;
+          mfa_enabled: number;
+          has_password: number;
+          pi_uid: string | null;
+          pi_username: string | null;
+          pi_wallet_address: string | null;
+          merchant_id: string | null;
+          business_name: string | null;
+          verification_status: string | null;
+          plan_tier: string | null;
+        }
+      | undefined;
+
+    if (existing && existing.status !== 'ACTIVE') {
+      return res.status(403).json({ error: 'ACCOUNT_DISABLED', message: 'Account is suspended or locked' });
+    }
+
+    const isNewUser = !existing;
+    const userId = existing ? existing.id : `usr_${crypto.randomUUID().replace(/-/g, '')}`;
+    const role: UserRole = existing ? existing.role : UserRole.BUYER;
+    const fullName = existing ? existing.full_name : `@${piUsername}`;
+    const email = existing ? normalizePublicEmail(existing.email) : null;
+    const emailVerified = existing ? Boolean(existing.email_verified) : false;
+    const mfaEnabled = existing ? Boolean(existing.mfa_enabled) : false;
+    const hasPassword = existing ? Boolean(existing.has_password) : false;
+    const finalWalletAddress = piWalletAddress ?? existing?.pi_wallet_address ?? null;
+
+    const sessionToken = generateOpaqueToken(32);
+    const sessionId = `ses_${crypto.randomUUID().replace(/-/g, '')}`;
+    const csrfToken = generateSessionCsrfToken(sessionId);
+
+    db.transaction(() => {
+      if (existing) {
+        db.prepare(
+          `UPDATE users
+           SET pi_username = ?, pi_wallet_address = COALESCE(?, pi_wallet_address), updated_at = datetime('now')
+           WHERE id = ?`
+        ).run(piUsername, piWalletAddress, userId);
+      } else {
+        db.prepare(
+          `INSERT INTO users (id, email, password_hash, role, full_name, email_verified, pi_uid, pi_username, pi_wallet_address)
+           VALUES (?, ?, '', 'BUYER', ?, 0, ?, ?, ?)`
+        ).run(userId, formatInternalPiOauthEmail(piUid), fullName, piUid, piUsername, piWalletAddress);
+
+        db.prepare(`INSERT INTO buyer_profiles (id, user_id, default_region) VALUES (?, ?, 'GLOBAL')`).run(
+          `buy_${crypto.randomUUID().replace(/-/g, '')}`,
+          userId
+        );
+      }
+
+      db.prepare(
+        `INSERT INTO sessions (id, user_id, token_hash, csrf_token, ip_address, user_agent, last_activity_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now', '+7 days'))`
+      ).run(
+        sessionId,
+        userId,
+        sha256Hex(sessionToken),
+        csrfToken,
+        req.ip || null,
+        req.headers['user-agent'] || null
+      );
+
+      writeAuditLog(db, {
+        actorUserId: userId,
+        actorRole: role,
+        action: 'PI_OAUTH_LOGIN_SUCCEEDED',
+        entityType: 'user',
+        entityId: userId,
+        natureOfChange: isNewUser
+          ? `Provisioned Pi OAuth buyer account (@${piUsername}) via ${piClient.getMode()}`
+          : `Authenticated existing ${role} via Pi OAuth (@${piUsername})`,
+        metadata: { piUid, piUsername, isNewUser, mode: piClient.getMode() },
+        ipAddress: req.ip,
+      });
+    })();
+
+    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+    res.cookie('ptc_session', sessionToken, {
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: process.env.NODE_ENV === 'production' && isHttps,
+      path: '/',
+      maxAge: 7 * 24 * 60 * 60 * 1000,
+    });
+
+    return res.json({
+      user: {
+        id: userId,
+        email,
+        fullName,
+        role,
+        emailVerified,
+        mfaEnabled,
+        mfaSetupRequired: role === UserRole.MERCHANT && !mfaEnabled,
+        hasPassword,
+        piUid,
+        piUsername,
+        piWalletAddress: finalWalletAddress,
+        merchantId: existing?.merchant_id || undefined,
+        businessName: existing?.business_name || undefined,
+        merchantVerificationStatus: existing?.verification_status || undefined,
+        planTier: existing?.plan_tier || undefined,
+      },
+      csrfToken,
+      isNewUser,
       idlePolicy: getIdleSessionPolicy(db),
     });
   });
@@ -390,7 +643,8 @@ export function createAuthRouter(
     }
     const row = db
       .prepare(
-        `SELECT u.id, u.email, u.full_name, u.role, u.email_verified, u.mfa_enabled, u.pi_uid, u.pi_username,
+        `SELECT u.id, u.email, u.full_name, u.role, u.email_verified, u.mfa_enabled, u.pi_uid, u.pi_username, u.pi_wallet_address,
+                (u.password_hash IS NOT NULL AND u.password_hash != '') as has_password,
                 m.id as merchant_id, m.business_name, m.verification_status, m.plan_tier
          FROM users u
          LEFT JOIN merchants m ON m.user_id = u.id
@@ -408,14 +662,16 @@ export function createAuthRouter(
       idlePolicy: getIdleSessionPolicy(db),
       user: {
         id: row.id,
-        email: row.email,
+        email: normalizePublicEmail(row.email as string | null),
         fullName: row.full_name,
         role: row.role,
         emailVerified: Boolean(row.email_verified),
         mfaEnabled: Boolean(row.mfa_enabled),
         mfaSetupRequired: row.role === UserRole.MERCHANT && !row.mfa_enabled,
+        hasPassword: Boolean(row.has_password),
         piUid: row.pi_uid,
         piUsername: row.pi_username,
+        piWalletAddress: row.pi_wallet_address ?? null,
         merchantId: row.merchant_id,
         businessName: row.business_name,
         merchantVerificationStatus: row.verification_status,
@@ -494,7 +750,7 @@ export function createAuthRouter(
 
   router.post('/change-password', authLimiter, requireAuth, (req, res) => {
     const schema = z.object({
-      currentPassword: z.string().min(1),
+      currentPassword: z.string().min(1).optional(),
       newPassword: z.string().min(8).max(128),
     });
     const parsed = schema.safeParse(req.body);
@@ -507,22 +763,33 @@ export function createAuthRouter(
       return res.status(400).json({ error: 'WEAK_PASSWORD', message: pwCheck.reason });
     }
 
-    if (parsed.data.currentPassword === parsed.data.newPassword) {
-      return res.status(400).json({
-        error: 'PASSWORD_REUSE_BLOCKED',
-        message: 'New password must differ from your current password.',
-      });
-    }
-
     const user = db
       .prepare('SELECT id, password_hash, role FROM users WHERE id = ?')
-      .get(req.auth!.userId) as { id: string; password_hash: string; role: string } | undefined;
+      .get(req.auth!.userId) as { id: string; password_hash: string | null; role: string } | undefined;
 
-    if (!user || !verifyPassword(parsed.data.currentPassword, user.password_hash)) {
-      return res.status(401).json({
-        error: 'INVALID_CURRENT_PASSWORD',
-        message: 'Current password is incorrect.',
-      });
+    if (!user) {
+      return res.status(401).json({ error: 'UNAUTHORIZED', message: 'User account not found.' });
+    }
+
+    if (user.password_hash) {
+      if (!parsed.data.currentPassword) {
+        return res.status(400).json({
+          error: 'CURRENT_PASSWORD_REQUIRED',
+          message: 'Current password is required to update password.',
+        });
+      }
+      if (parsed.data.currentPassword === parsed.data.newPassword) {
+        return res.status(400).json({
+          error: 'PASSWORD_REUSE_BLOCKED',
+          message: 'New password must differ from your current password.',
+        });
+      }
+      if (!verifyPassword(parsed.data.currentPassword, user.password_hash)) {
+        return res.status(401).json({
+          error: 'INVALID_CURRENT_PASSWORD',
+          message: 'Current password is incorrect.',
+        });
+      }
     }
 
     const newHash = hashPassword(parsed.data.newPassword);
@@ -545,7 +812,7 @@ export function createAuthRouter(
       writeAuditLog(db, {
         actorUserId: user.id,
         actorRole: user.role,
-        action: 'PASSWORD_CHANGED',
+        action: user.password_hash ? 'PASSWORD_CHANGED' : 'PASSWORD_SET',
         entityType: 'user',
         entityId: user.id,
         metadata: { revokedOtherSessions },
@@ -553,13 +820,14 @@ export function createAuthRouter(
       });
     })();
 
-    return res.json({ changed: true, revokedOtherSessions });
+    return res.json({ changed: true, passwordSet: !user.password_hash, revokedOtherSessions });
   });
 
   router.post('/mfa/setup', authLimiter, requireAuth, async (req, res) => {
     const secret = generateTotpSecret();
     db.prepare('UPDATE users SET mfa_secret = ? WHERE id = ?').run(secret, req.auth!.userId);
-    const otpauthUrl = `otpauth://totp/PI%20TRADE%20CONNECT:${encodeURIComponent(req.auth!.email)}?secret=${secret}&issuer=PI%20TRADE%20CONNECT`;
+    const accountLabel = req.auth!.email || (req.auth!.piUsername ? `@${req.auth!.piUsername}` : req.auth!.userId);
+    const otpauthUrl = `otpauth://totp/PI%20TRADE%20CONNECT:${encodeURIComponent(accountLabel)}?secret=${secret}&issuer=PI%20TRADE%20CONNECT`;
     const qrCodeDataUrl = await QRCode.toDataURL(otpauthUrl, { width: 220, margin: 1 });
 
     writeAuditLog(db, {
@@ -612,7 +880,7 @@ export function createAuthRouter(
 
     const parsed = z
       .object({
-        currentPassword: z.string().min(1),
+        currentPassword: z.string().min(1).optional(),
         code: z.string().length(6).optional(),
       })
       .safeParse(req.body);
@@ -623,11 +891,34 @@ export function createAuthRouter(
     const user = db
       .prepare('SELECT password_hash, mfa_enabled, mfa_secret FROM users WHERE id = ?')
       .get(req.auth!.userId) as
-      | { password_hash: string; mfa_enabled: number; mfa_secret: string | null }
+      | { password_hash: string | null; mfa_enabled: number; mfa_secret: string | null }
       | undefined;
 
-    if (!user || !verifyPassword(parsed.data.currentPassword, user.password_hash)) {
-      return res.status(401).json({ error: 'INVALID_CURRENT_PASSWORD', message: 'Current password is incorrect.' });
+    if (!user) {
+      return res.status(401).json({ error: 'UNAUTHORIZED', message: 'User account not found.' });
+    }
+
+    if (user.password_hash) {
+      if (!parsed.data.currentPassword || !verifyPassword(parsed.data.currentPassword, user.password_hash)) {
+        return res.status(401).json({ error: 'INVALID_CURRENT_PASSWORD', message: 'Current password is incorrect.' });
+      }
+    } else if (!user.mfa_enabled || !user.mfa_secret) {
+      let stepUpVerified = false;
+      if (req.auth!.sessionId) {
+        const sess = db
+          .prepare('SELECT webauthn_verified_at FROM sessions WHERE id = ?')
+          .get(req.auth!.sessionId) as { webauthn_verified_at: string | null } | undefined;
+        if (sess?.webauthn_verified_at) {
+          const verifiedMs = new Date(`${sess.webauthn_verified_at.replace(' ', 'T')}Z`).getTime();
+          stepUpVerified = Number.isFinite(verifiedMs) && Date.now() - verifiedMs <= 15 * 60 * 1000;
+        }
+      }
+      if (!stepUpVerified) {
+        return res.status(403).json({
+          error: 'STEP_UP_VERIFICATION_REQUIRED',
+          message: 'Set a password or complete biometric passkey verification before modifying MFA.',
+        });
+      }
     }
 
     if (user.mfa_enabled && user.mfa_secret) {
@@ -661,9 +952,23 @@ export function createAuthRouter(
     }
     try {
       const piUser = await piClient.verifyUserAccessToken(parsed.data.accessToken);
+      const conflictUser = db
+        .prepare('SELECT id FROM users WHERE pi_uid = ? AND id != ?')
+        .get(piUser.uid, req.auth!.userId) as { id: string } | undefined;
+
+      if (conflictUser) {
+        return res.status(409).json({
+          error: 'PI_IDENTITY_ALREADY_LINKED',
+          message: 'This Pi Network identity is already linked to another account.',
+        });
+      }
+
+      const walletAddress = piUser.wallet_address?.trim() || null;
       db.prepare(
-        "UPDATE users SET pi_uid = ?, pi_username = ?, updated_at = datetime('now') WHERE id = ?"
-      ).run(piUser.uid, piUser.username, req.auth!.userId);
+        `UPDATE users
+         SET pi_uid = ?, pi_username = ?, pi_wallet_address = COALESCE(?, pi_wallet_address), updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(piUser.uid, piUser.username, walletAddress, req.auth!.userId);
 
       writeAuditLog(db, {
         actorUserId: req.auth!.userId,
@@ -680,6 +985,7 @@ export function createAuthRouter(
         linked: true,
         piUid: piUser.uid,
         piUsername: piUser.username,
+        piWalletAddress: walletAddress,
         mode: piClient.getMode(),
       });
     } catch (err) {

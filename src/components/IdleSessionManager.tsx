@@ -341,7 +341,11 @@ export function IdleSessionManager({
               Are you still there?
             </h2>
             <p id="idle-timeout-desc" className="text-xs leading-relaxed text-[#A3ACBE]">
-              No activity has been detected for your <span className="text-[#F1F3F7] font-medium">{user.email}</span> session. For account protection, you will be signed out automatically when the countdown expires.
+              No activity has been detected for your{' '}
+              <span className="text-[#F1F3F7] font-medium">
+                {user.email || (user.piUsername ? `@${user.piUsername}` : user.fullName)}
+              </span>{' '}
+              session. For account protection, you will be signed out automatically when the countdown expires.
             </p>
           </div>
         </div>

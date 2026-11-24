@@ -10,7 +10,7 @@ PI TRADE CONNECT deploys completely on Cloudflare edge infrastructure without ex
 
 1. **Frontend (`dist/` + `public/validation-key.txt`)** — Served from **Cloudflare Workers Static Assets** (`[assets]` in `wrangler.toml`) with `run_worker_first = ["/api/*", "/downloads/*"]`.
 2. **Backend API (`apps/worker/src/index.ts`)** — Runs on **Cloudflare Workers** using **TypeScript + Hono** with Web Crypto (`PBKDF2-SHA256`, `AES-256-GCM`, `HMAC-SHA256`, `TOTP`), `@simplewebauthn/server`, and `decimal.js`.
-3. **Database (`DB` binding)** — **Cloudflare D1** relational SQL database (`database/d1/migrations/0001..0007_*.sql`) storing monetary values in exact integer stroops with immutable `audit_logs` triggers.
+3. **Database (`DB` binding)** — **Cloudflare D1** relational SQL database (`database/d1/migrations/0001..0010_*.sql`) storing monetary values in exact integer stroops with immutable `audit_logs` triggers.
 4. **Edge Cache & Rate Limiting (`KV_STORE` binding, optional)** — **Cloudflare KV** for distributed edge rate limiting and 60s catalog/metrics caching (with clean in-isolate fallback when unbound).
 5. **Object Storage (`STORAGE_BUCKET` binding, optional)** — **Cloudflare R2** for `/downloads/PI-TRADE-CONNECT-COMPLETE.zip` and `/downloads/PI-TRADE-CONNECT-WOOCOMMERCE-PLUGIN.zip`.
 6. **Scheduled Maintenance (`[triggers] crons`)** — **Cloudflare Cron Triggers** (`*/15 * * * *`) expire stale `PENDING` payments, purge expired sessions/WebAuthn challenges, and retry failed outbound webhooks.
@@ -62,9 +62,10 @@ npx wrangler secret put CREDENTIAL_ENCRYPTION_KEY
 When activating real Pi Testnet (`PI_NETWORK_MODE = "testnet_live"`):
 1. Set `PI_APP_ID = "<your-pi-app-slug>"` in `wrangler.toml` `[vars]`.
 2. Update `PI_NETWORK_MODE = "testnet_live"` in `wrangler.toml` `[vars]`.
-3. Push your Pi Developer Portal Server API Key:
+3. Push your Pi Developer Portal Server API Key and Pi OAuth Client ID:
    ```bash
    npx wrangler secret put PI_API_KEY
+   npx wrangler secret put PI_OAUTH_CLIENT_ID
    ```
 
 ### Step 5: Build & Deploy

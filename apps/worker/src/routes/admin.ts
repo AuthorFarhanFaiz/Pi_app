@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { stroopsToPi } from '../../../../packages/payment-core/src/decimal-money.ts';
-import { UserRole } from '../../../../packages/shared/src/types.ts';
+import { normalizePublicEmail, UserRole } from '../../../../packages/shared/src/types.ts';
 import { buildConfigDiagnostics } from '../config.ts';
 import {
   AUTHORIZED_SUPER_ADMIN_EMAIL,
@@ -38,9 +38,9 @@ async function requireSuperAdminGovernance(
     .bind(auth.userId)
     .first<{
       id: string;
-      email: string;
+      email: string | null;
       role: string;
-      password_hash: string;
+      password_hash: string | null;
       email_verified: number;
       mfa_enabled: number;
       mfa_secret: string | null;
@@ -49,7 +49,7 @@ async function requireSuperAdminGovernance(
   if (
     !user ||
     user.role !== UserRole.SUPER_ADMIN ||
-    user.email.toLowerCase() !== AUTHORIZED_SUPER_ADMIN_EMAIL
+    (user.email || '').toLowerCase() !== AUTHORIZED_SUPER_ADMIN_EMAIL
   ) {
     return {
       ok: false,
@@ -96,7 +96,9 @@ async function requireSuperAdminGovernance(
   }
 
   if (options.reauthPassword) {
-    const validPw = await verifyPasswordAsync(options.reauthPassword, user.password_hash);
+    const validPw = user.password_hash
+      ? await verifyPasswordAsync(options.reauthPassword, user.password_hash)
+      : false;
     if (!validPw) {
       return {
         ok: false,
@@ -490,16 +492,22 @@ export function createAdminRoutes(
 
     const res = await db
       .prepare(
-        `SELECT u.id, u.email, u.full_name, u.role, u.status, u.email_verified, u.mfa_enabled,
+        `SELECT u.id, u.email, u.pi_username, (u.password_hash IS NOT NULL AND u.password_hash != '') as has_password,
+                u.full_name, u.role, u.status, u.email_verified, u.mfa_enabled,
                 u.created_at, u.updated_at, m.id as merchant_id, m.business_name
          FROM users u
          LEFT JOIN merchants m ON m.user_id = u.id
          ORDER BY u.created_at DESC
          LIMIT 200`
       )
-      .all();
+      .all<Record<string, unknown>>();
 
-    return c.json({ users: res.results || [] });
+    const users = (res.results || []).map((u) => ({
+      ...u,
+      email: normalizePublicEmail(u.email as string | null),
+    }));
+
+    return c.json({ users });
   });
 
   app.patch('/users/:id/role', async (c) => {
@@ -530,17 +538,17 @@ export function createAdminRoutes(
     const targetId = c.req.param('id');
     const target = await db
       .prepare(
-        `SELECT u.id, u.email, u.role, m.id as merchant_id
+        `SELECT u.id, u.email, u.pi_username, u.role, m.id as merchant_id
          FROM users u
          LEFT JOIN merchants m ON m.user_id = u.id
          WHERE u.id = ?`
       )
       .bind(targetId)
-      .first<{ id: string; email: string; role: string; merchant_id: string | null }>();
+      .first<{ id: string; email: string | null; pi_username: string | null; role: string; merchant_id: string | null }>();
 
     if (!target) return c.json({ error: 'USER_NOT_FOUND' }, 404);
     if (
-      target.email.toLowerCase() === AUTHORIZED_SUPER_ADMIN_EMAIL ||
+      (target.email || '').toLowerCase() === AUTHORIZED_SUPER_ADMIN_EMAIL ||
       target.role === UserRole.SUPER_ADMIN
     ) {
       return c.json(
@@ -558,15 +566,18 @@ export function createAdminRoutes(
       );
     }
 
+    const targetEmail = normalizePublicEmail(target.email);
+    const targetLabel = targetEmail || (target.pi_username ? `@${target.pi_username}` : target.id);
     const auditStmt = await buildAuditInsertStatement(db, {
       actorUserId: auth.userId,
       actorRole: auth.role,
       action: 'ADMIN_USER_ROLE_UPDATED',
       entityType: 'user',
       entityId: target.id,
-      natureOfChange: `Super Admin updated role for ${target.email} from ${target.role} to ${parsed.data.role}`,
+      natureOfChange: `Super Admin updated role for ${targetLabel} from ${target.role} to ${parsed.data.role}`,
       metadata: {
-        targetEmail: target.email,
+        targetEmail,
+        targetPiUsername: target.pi_username,
         previousRole: target.role,
         newRole: parsed.data.role,
         reason: parsed.data.reason,

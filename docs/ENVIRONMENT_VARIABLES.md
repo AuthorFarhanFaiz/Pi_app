@@ -28,6 +28,7 @@ Inspect **Admin Dashboard → Production Environment & Live Pi Configuration Aud
 | `PI_API_BASE_URL` | `WORKER_VAR` | Optional | Official Pi Platform API v2 endpoint (`https://api.minepi.com/v2`). |
 | `PI_API_KEY` | **Worker Secret** | **Required for `testnet_live` & `mainnet`** | Pi Developer Portal Server API Key (`Authorization: Key ...`). **Never expose to browser or `wrangler.toml [vars]`.** |
 | `PI_APP_ID` | `WORKER_VAR` | **Required for `testnet_live` & `mainnet`** | Registered Pi Developer Portal App ID/Slug safely exposed to frontend via `GET /api/v1/config/public`. |
+| `PI_OAUTH_CLIENT_ID` | **Worker Secret / Var** | **Required for live Pi OAuth 2.0** | Registered Pi Developer Portal OAuth Client ID used on `/api/v1/auth/pi-oauth/start` (callback URI: `<APP_URL>/signin/callback`). |
 | `ENABLE_CUSTODIAL_A2U_PAYOUTS` | `WORKER_VAR` | Optional (keep `false`) | Compliance gate blocking automated custodial App-to-User payouts until Pi Business KYB approval. |
 | `ENABLE_HIGH_VALUE_PAYMENTS` | `WORKER_VAR` | Optional (keep `false`) | Financial risk gate blocking payments above `HIGH_VALUE_THRESHOLD_STROOPS` until liquidity & compliance sign-off. |
 | `HIGH_VALUE_THRESHOLD_STROOPS` | `WORKER_VAR` | Optional | Default `10000000000` (1,000 Pi). |
