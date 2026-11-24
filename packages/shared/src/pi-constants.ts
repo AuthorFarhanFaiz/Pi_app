@@ -6,6 +6,8 @@ export const MAX_PI_DECIMALS = 7;
 
 export const OFFICIAL_PI_API_BASE_URL = 'https://api.minepi.com/v2';
 export const OFFICIAL_PI_SDK_URL = 'https://sdk.minepi.com/pi-sdk.js';
+export const OFFICIAL_PI_OAUTH_AUTHORIZE_URL = 'https://accounts.pinet.com/oauth/authorize';
+export const OFFICIAL_PI_OAUTH_SCOPES = 'username wallet_address';
 
 export const ALLOWED_PAYMENT_TRANSITIONS: Record<PaymentStatus, PaymentStatus[]> = {
   [PaymentStatus.PENDING]: [

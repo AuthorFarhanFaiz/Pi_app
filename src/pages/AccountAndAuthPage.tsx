@@ -284,7 +284,7 @@ export function AuthRegisterPage({
       if (isSandboxClient && windowPi) {
         const cfg: PublicPiConfig = await fetchPublicPiConfig();
         const pi = ensurePiSdkInitialized(cfg);
-        const piAuth = await pi.authenticate(['username', 'payments']);
+        const piAuth = await pi.authenticate(['username', 'wallet_address']);
         const callbackRes = await apiRequest<{ user: AuthUser; csrfToken: string }>('/api/v1/auth/pi-oauth/callback', {
           method: 'POST',
           body: JSON.stringify({ accessToken: piAuth.accessToken, state: startRes.state }),
@@ -490,7 +490,7 @@ export function AuthRegisterPage({
                   try {
                     const cfg: PublicPiConfig = await fetchPublicPiConfig();
                     const pi = ensurePiSdkInitialized(cfg);
-                    const auth = await pi.authenticate(['username', 'payments']);
+                    const auth = await pi.authenticate(['username', 'wallet_address']);
                     const res = await apiRequest<{ piUsername: string; piUid: string }>('/api/v1/auth/pi-verify', {
                       method: 'POST',
                       body: JSON.stringify({ accessToken: auth.accessToken }),
@@ -893,10 +893,12 @@ export function PiOAuthCallbackPage({
     const accessToken = hashParams.get('access_token') || searchParams.get('access_token') || '';
     const state = hashParams.get('state') || searchParams.get('state') || '';
     const oauthError =
-      hashParams.get('error_description') ||
-      searchParams.get('error_description') ||
       hashParams.get('error') ||
       searchParams.get('error') ||
+      '';
+    const oauthErrorDescription =
+      hashParams.get('error_description') ||
+      searchParams.get('error_description') ||
       '';
 
     // Immediately remove any access_token fragment/query from browser URL bar & history
@@ -905,7 +907,25 @@ export function PiOAuthCallbackPage({
     }
 
     if (oauthError) {
-      setError(`Pi Network authorization was cancelled or denied (${oauthError}).`);
+      apiRequest('/api/v1/auth/pi-oauth/callback', {
+        method: 'POST',
+        body: JSON.stringify({
+          error: oauthError,
+          errorDescription: oauthErrorDescription || undefined,
+          state: state || '',
+        }),
+      })
+        .then(() => {
+          setError(`Pi Network authorization was cancelled or denied (${oauthErrorDescription || oauthError}).`);
+        })
+        .catch((e) => {
+          setError(
+            formatUserError(
+              e,
+              `Pi Network authorization failed or returned an invalid security state (${oauthErrorDescription || oauthError}).`
+            )
+          );
+        });
       return;
     }
 

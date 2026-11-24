@@ -15,6 +15,10 @@ import {
 } from '../../../../packages/security/src/crypto.ts';
 import { PiNetworkClient } from '../../../../packages/payment-core/src/pi-network-client.ts';
 import {
+  OFFICIAL_PI_OAUTH_AUTHORIZE_URL,
+  OFFICIAL_PI_OAUTH_SCOPES,
+} from '../../../../packages/shared/src/pi-constants.ts';
+import {
   formatInternalPiOauthEmail,
   isInternalPiOauthEmail,
   normalizePublicEmail,
@@ -399,11 +403,11 @@ export function createAuthRouter(
 
     const redirectUri = `${cfg.appUrl}/signin/callback`;
     const authorizeUrl =
-      `https://app-cdn.minepi.com/oauth2/authorize` +
+      `${OFFICIAL_PI_OAUTH_AUTHORIZE_URL}` +
       `?response_type=token` +
       `&client_id=${encodeURIComponent(clientId)}` +
       `&redirect_uri=${encodeURIComponent(redirectUri)}` +
-      `&scope=${encodeURIComponent('username payments wallet_address')}` +
+      `&scope=${encodeURIComponent(OFFICIAL_PI_OAUTH_SCOPES)}` +
       `&state=${encodeURIComponent(state)}`;
 
     return res.json({
@@ -415,41 +419,90 @@ export function createAuthRouter(
 
   router.post('/pi-oauth/callback', authLimiter, async (req, res) => {
     const parsed = z
-      .object({
-        accessToken: z.string().min(10).max(4096),
-        state: z.string().min(16).max(256),
-      })
+      .union([
+        z.object({
+          accessToken: z.string().min(10).max(4096),
+          state: z.string().min(16).max(256),
+          mfaCode: z.string().length(6).optional(),
+        }),
+        z.object({
+          error: z.string().min(1).max(200),
+          errorDescription: z.string().max(500).optional(),
+          state: z.string().max(256).optional(),
+        }),
+      ])
       .safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() });
     }
 
     const cfg = loadRuntimeConfig();
+    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
     const rawStateCookie = req.cookies?.ptc_pi_oauth_state as string | undefined;
-    res.clearCookie('ptc_pi_oauth_state', { path: '/' });
+    res.clearCookie('ptc_pi_oauth_state', {
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: cfg.isProduction && isHttps,
+      path: '/',
+    });
 
     const parts = rawStateCookie ? rawStateCookie.split('.') : [];
     const cookieState = parts[0] || '';
     const issuedAt = Number(parts[1]);
     const sig = parts[2] || '';
     const nowSec = Math.floor(Date.now() / 1000);
+    const incomingState = parsed.data.state || '';
     const expectedSig =
       cookieState && Number.isFinite(issuedAt) ? hmacSha256Hex(cfg.cookieSecret, `${cookieState}.${parts[1]}`) : '';
 
     const stateValid =
       parts.length === 3 &&
       Boolean(cookieState) &&
+      Boolean(incomingState) &&
       Boolean(sig) &&
       Number.isFinite(issuedAt) &&
       issuedAt <= nowSec + 30 &&
       nowSec - issuedAt <= 600 &&
       timingSafeHexEqual(sig, expectedSig) &&
-      timingSafeHexEqual(cookieState, parsed.data.state);
+      timingSafeHexEqual(cookieState, incomingState);
 
     if (!stateValid) {
       return res.status(403).json({
         error: 'INVALID_OAUTH_STATE',
         message: 'Invalid or expired Pi sign-in state. Please try signing in again.',
+      });
+    }
+
+    const stateConsumeHash = sha256Hex(cookieState);
+    const consumeRes = db
+      .prepare(
+        `INSERT OR IGNORE INTO idempotency_keys (idempotency_key, scope, response_status, response_body_json)
+         VALUES (?, 'pi_oauth_state', 200, '{}')`
+      )
+      .run(`pi_oauth_state:${stateConsumeHash}`);
+
+    if (consumeRes.changes === 0) {
+      return res.status(403).json({
+        error: 'INVALID_OAUTH_STATE',
+        message: 'Pi sign-in state has already been used. Please initiate sign-in again.',
+      });
+    }
+
+    if ('error' in parsed.data) {
+      const safeError = parsed.data.error.replace(/[\r\n]/g, ' ').slice(0, 120);
+      const safeDesc = (parsed.data.errorDescription || '').replace(/[\r\n]/g, ' ').slice(0, 240);
+      writeAuditLog(db, {
+        action: 'PI_OAUTH_PROVIDER_ERROR',
+        entityType: 'oauth',
+        entityId: stateConsumeHash.slice(0, 24),
+        natureOfChange: `Pi OAuth authorization returned error (${safeError})`,
+        metadata: { error: safeError, description: safeDesc || undefined },
+        ipAddress: req.ip,
+      });
+      return res.status(400).json({
+        error: 'PI_OAUTH_PROVIDER_ERROR',
+        stateValidated: true,
+        message: `Pi Network authorization was cancelled or denied (${safeDesc || safeError}).`,
       });
     }
 
@@ -475,7 +528,8 @@ export function createAuthRouter(
 
     const existing = db
       .prepare(
-        `SELECT u.id, u.email, u.full_name, u.role, u.status, u.email_verified, u.mfa_enabled,
+        `SELECT u.id, u.email, u.full_name, u.role, u.status, u.email_verified, u.mfa_enabled, u.mfa_secret,
+                u.locked_until,
                 (u.password_hash IS NOT NULL AND u.password_hash != '') as has_password, u.pi_uid, u.pi_username, u.pi_wallet_address,
                 m.id as merchant_id, m.business_name, m.verification_status, m.plan_tier
          FROM users u
@@ -491,6 +545,8 @@ export function createAuthRouter(
           status: string;
           email_verified: number;
           mfa_enabled: number;
+          mfa_secret: string | null;
+          locked_until: string | null;
           has_password: number;
           pi_uid: string | null;
           pi_username: string | null;
@@ -504,6 +560,35 @@ export function createAuthRouter(
 
     if (existing && existing.status !== 'ACTIVE') {
       return res.status(403).json({ error: 'ACCOUNT_DISABLED', message: 'Account is suspended or locked' });
+    }
+
+    if (existing && existing.locked_until && new Date(existing.locked_until).getTime() > Date.now()) {
+      return res.status(429).json({
+        error: 'ACCOUNT_TEMPORARILY_LOCKED',
+        message: 'Too many failed attempts. Please wait 15 minutes before trying again.',
+      });
+    }
+
+    if (
+      existing &&
+      (existing.role === UserRole.SUPER_ADMIN ||
+        existing.role === UserRole.MERCHANT ||
+        (existing.role === UserRole.ADMIN && normalizePublicEmail(existing.email) !== null))
+    ) {
+      return res.status(403).json({
+        error: 'PRIVILEGED_AUTH_REQUIRED',
+        message:
+          'Merchant, Admin, and Super Admin accounts must sign in using their email, password, and 2FA credentials.',
+      });
+    }
+
+    if (existing && existing.mfa_enabled && existing.mfa_secret) {
+      if (!parsed.data.mfaCode || !verifyTotpCode(existing.mfa_secret, parsed.data.mfaCode)) {
+        return res.status(401).json({
+          error: 'MFA_REQUIRED',
+          message: 'Valid 6-digit authenticator MFA code required',
+        });
+      }
     }
 
     const isNewUser = !existing;
@@ -565,7 +650,6 @@ export function createAuthRouter(
       });
     })();
 
-    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
     res.cookie('ptc_session', sessionToken, {
       httpOnly: true,
       sameSite: 'lax',
@@ -582,7 +666,7 @@ export function createAuthRouter(
         role,
         emailVerified,
         mfaEnabled,
-        mfaSetupRequired: role === UserRole.MERCHANT && !mfaEnabled,
+        mfaSetupRequired: false,
         hasPassword,
         piUid,
         piUsername,

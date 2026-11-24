@@ -228,7 +228,8 @@ export async function buildAuditInsertStatement(
     metadata?: Record<string, unknown>;
     ipAddress?: string;
   },
-  overridePrevHash?: string
+  overridePrevHash?: string,
+  whereCondition?: { clause: string; bindings: unknown[] }
 ): Promise<{ id: string; entryHash: string; statement: D1PreparedStatement }> {
   const id = generateId('aud');
   const createdAt = new Date().toISOString().replace('T', ' ').slice(0, 19);
@@ -258,26 +259,37 @@ export async function buildAuditInsertStatement(
     createdAt,
   });
 
-  const statement = db
-    .prepare(
-      `INSERT INTO audit_logs
-         (id, actor_user_id, actor_role, action, entity_type, entity_id, metadata_json, nature_of_change, prev_hash, entry_hash, ip_address, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .bind(
-      id,
-      params.actorUserId ?? null,
-      params.actorRole ?? null,
-      params.action,
-      params.entityType,
-      params.entityId,
-      metadataJson,
-      natureOfChange,
-      prevHash,
-      entryHash,
-      params.ipAddress ?? null,
-      createdAt
-    );
+  const baseBindings = [
+    id,
+    params.actorUserId ?? null,
+    params.actorRole ?? null,
+    params.action,
+    params.entityType,
+    params.entityId,
+    metadataJson,
+    natureOfChange,
+    prevHash,
+    entryHash,
+    params.ipAddress ?? null,
+    createdAt,
+  ];
+
+  const statement = whereCondition
+    ? db
+        .prepare(
+          `INSERT INTO audit_logs
+             (id, actor_user_id, actor_role, action, entity_type, entity_id, metadata_json, nature_of_change, prev_hash, entry_hash, ip_address, created_at)
+           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+           WHERE ${whereCondition.clause}`
+        )
+        .bind(...baseBindings, ...whereCondition.bindings)
+    : db
+        .prepare(
+          `INSERT INTO audit_logs
+             (id, actor_user_id, actor_role, action, entity_type, entity_id, metadata_json, nature_of_change, prev_hash, entry_hash, ip_address, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(...baseBindings);
 
   return { id, entryHash, statement };
 }

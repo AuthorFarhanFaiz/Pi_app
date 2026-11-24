@@ -3,10 +3,14 @@
 ## 1. Verified Official Pi Platform API v2 Capabilities
 - **Frontend SDK (`https://sdk.minepi.com/pi-sdk.js`)**:
   - `Pi.init({ version: "2.0", sandbox })` (`sandbox: true` for **both** `testnet_sandbox` and real `testnet_live`; `sandbox: false` ONLY for `mainnet`)
-  - `Pi.authenticate(['username', 'payments'], onIncompletePaymentFound)`
+  - `Pi.authenticate(['username', 'payments'], onIncompletePaymentFound)` (payment authorization flow during checkout)
   - `Pi.createPayment({ amount, memo, metadata }, { onReadyForServerApproval, onReadyForServerCompletion, onCancel, onError })`
+- **Pi OAuth 2.0 Sign-In (Identity Only)**:
+  - Authorization endpoint: `https://accounts.pinet.com/oauth/authorize`
+  - Scopes: `username wallet_address` (never mixes the payment scope into identity OAuth)
+  - Callback URI: `<APP_URL>/signin/callback` with single-use HMAC-signed state verification on both success and error callbacks
 - **Backend Platform API (`https://api.minepi.com/v2`)** — Server-only via `Authorization: Key <PI_API_KEY>`:
-  - `GET /v2/me` (`Authorization: Bearer <accessToken>`) — Verifies Pi Browser user access token and UID/username
+  - `GET /v2/me` (`Authorization: Bearer <accessToken>`) — Verifies Pi user access token and UID/username/wallet address
   - `POST /v2/payments/{payment_id}/approve`
   - `POST /v2/payments/{payment_id}/complete` (body `{ txid }`)
   - `GET /v2/payments/{payment_id}` (authoritative lookup & `/reconcile`)

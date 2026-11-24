@@ -288,20 +288,6 @@ export function createPaymentsRoutes(
     const orderId = String(order.id);
     const previousStatus = String(payment.status);
 
-    const auditStmt = await buildAuditInsertStatement(db, {
-      actorUserId,
-      actorRole,
-      action: auditAction,
-      entityType: 'payment',
-      entityId: paymentId,
-      natureOfChange:
-        auditAction === 'PAYMENT_RECONCILED_COMPLETED'
-          ? `Reconciled & settled completed Pi payment (${stroopsToPi(Number(payment.amount_stroops))} Pi) for order ${String(order.order_reference)}`
-          : `Completed Pi payment (${stroopsToPi(Number(payment.amount_stroops))} Pi) for order ${String(order.order_reference)}`,
-      metadata: { orderId, txid, amountStroops: payment.amount_stroops, eventSource },
-      ipAddress,
-    });
-
     const eligiblePaymentPredicate = `EXISTS (
       SELECT 1 FROM payments p_guard
       WHERE p_guard.id = ?
@@ -310,6 +296,25 @@ export function createPaymentsRoutes(
           OR (p_guard.status = 'COMPLETED' AND COALESCE(p_guard.local_settlement_status, 'NONE') != 'SETTLED')
         )
     )`;
+
+    const auditStmt = await buildAuditInsertStatement(
+      db,
+      {
+        actorUserId,
+        actorRole,
+        action: auditAction,
+        entityType: 'payment',
+        entityId: paymentId,
+        natureOfChange:
+          auditAction === 'PAYMENT_RECONCILED_COMPLETED'
+            ? `Reconciled & settled completed Pi payment (${stroopsToPi(Number(payment.amount_stroops))} Pi) for order ${String(order.order_reference)}`
+            : `Completed Pi payment (${stroopsToPi(Number(payment.amount_stroops))} Pi) for order ${String(order.order_reference)}`,
+        metadata: { orderId, txid, amountStroops: payment.amount_stroops, eventSource },
+        ipAddress,
+      },
+      undefined,
+      { clause: eligiblePaymentPredicate, bindings: [paymentId] }
+    );
 
     const statements: D1PreparedStatement[] = [
       db
@@ -885,7 +890,23 @@ export function createPaymentsRoutes(
           }
         }
 
-        const piDto = await piClient.completePayment(piPaymentId, txid);
+        let piDto;
+        try {
+          piDto = await piClient.completePayment(piPaymentId, txid);
+        } catch (completeErr) {
+          // If Pi Platform already completed externally before a local checkpoint was saved, verify authoritatively via getPayment
+          const checkDto = await piClient.getPayment(piPaymentId).catch(() => null);
+          if (
+            checkDto &&
+            checkDto.status?.developer_completed &&
+            checkDto.status?.transaction_verified &&
+            checkDto.transaction?.txid === txid
+          ) {
+            piDto = checkDto;
+          } else {
+            throw completeErr;
+          }
+        }
         validateLivePiPaymentDto(piClient, piDto, piPaymentId, Number(payment.amount_stroops), txid);
 
         if (!piDto.status.developer_completed || !piDto.status.transaction_verified) {

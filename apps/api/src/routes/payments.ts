@@ -808,7 +808,22 @@ export function createPaymentsRouter(
           }
         }
 
-        const piDto = await piClient.completePayment(piPaymentId, txid);
+        let piDto;
+        try {
+          piDto = await piClient.completePayment(piPaymentId, txid);
+        } catch (completeErr) {
+          const checkDto = await piClient.getPayment(piPaymentId).catch(() => null);
+          if (
+            checkDto &&
+            checkDto.status?.developer_completed &&
+            checkDto.status?.transaction_verified &&
+            checkDto.transaction?.txid === txid
+          ) {
+            piDto = checkDto;
+          } else {
+            throw completeErr;
+          }
+        }
         validateLivePiPaymentDto(piDto, piPaymentId, Number(payment.amount_stroops), txid);
 
         if (!piDto.status.developer_completed || !piDto.status.transaction_verified) {

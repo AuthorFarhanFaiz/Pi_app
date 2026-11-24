@@ -7,10 +7,12 @@ import { describe, expect, it } from 'vitest';
 import { createApiApp } from '../../apps/api/src/app.ts';
 import workerEntry, { createWorkerApp } from '../../apps/worker/src/index.ts';
 import { WorkerPiNetworkClient } from '../../apps/worker/src/pi-client.ts';
+import { verifyAuditLogChain } from '../../apps/worker/src/security.ts';
 import { generateTotpCodeAsync } from '../../apps/worker/src/crypto.ts';
 import type { WorkerEnv } from '../../apps/worker/src/types.ts';
 import { redactPossibleSecrets } from '../../packages/ai-core/src/service.ts';
 import { openConfiguredDatabase } from '../../packages/payment-core/src/db.ts';
+import { PiNetworkClient } from '../../packages/payment-core/src/pi-network-client.ts';
 import { generateTotpCode } from '../../packages/security/src/crypto.ts';
 
 function createWorkerD1(): { sqlite: Database.Database; d1: D1Database } {
@@ -763,15 +765,46 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
         redirectUri: string;
       };
       expect(redirectUri).toBe('https://pi-app.farhanfaiz-author.workers.dev/signin/callback');
-      expect(authorizeUrl).toContain('https://app-cdn.minepi.com/oauth2/authorize');
+      const authUrlObj = new URL(authorizeUrl);
+      expect(`${authUrlObj.origin}${authUrlObj.pathname}`).toBe('https://accounts.pinet.com/oauth/authorize');
+      expect(authUrlObj.searchParams.get('scope')).toBe('username wallet_address');
+      expect(authUrlObj.searchParams.get('scope')).not.toContain('payments');
+      expect(authUrlObj.searchParams.get('redirect_uri')).toBe('https://pi-app.farhanfaiz-author.workers.dev/signin/callback');
 
-      // Mismatched state against valid signed cookie fails with 403
+      // Mismatched state against valid signed cookie fails with 403 (both success and error callbacks)
       const tamperedStateRes = await call('/api/v1/auth/pi-oauth/callback', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Cookie: stateCookie },
         body: JSON.stringify({ accessToken: 'pi_sandbox_token_alpha_123456', state: 'tampered_state_value_99999999' }),
       });
       expect(tamperedStateRes.status).toBe(403);
+
+      const tamperedErrRes = await call('/api/v1/auth/pi-oauth/callback', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: stateCookie },
+        body: JSON.stringify({ error: 'access_denied', state: 'tampered_state_value_99999999' }),
+      });
+      expect(tamperedErrRes.status).toBe(403);
+
+      // Valid error callback passes state check, logs denial cleanly, and consumes state single-use
+      const validErrRes = await call('/api/v1/auth/pi-oauth/callback', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: stateCookie },
+        body: JSON.stringify({ error: 'access_denied', errorDescription: 'User cancelled', state }),
+      });
+      expect(validErrRes.status).toBe(400);
+      const validErrJson = (await validErrRes.json()) as { error: string; stateValidated: boolean };
+      expect(validErrJson.error).toBe('PI_OAUTH_PROVIDER_ERROR');
+      expect(validErrJson.stateValidated).toBe(true);
+
+      // Reusing the same state/cookie after error callback is rejected with 403 INVALID_OAUTH_STATE
+      const reusedAfterErrRes = await call('/api/v1/auth/pi-oauth/callback', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: stateCookie },
+        body: JSON.stringify({ accessToken: 'pi_sandbox_token_alpha_123456', state }),
+      });
+      expect(reusedAfterErrRes.status).toBe(403);
+      expect(((await reusedAfterErrRes.json()) as { error: string }).error).toBe('INVALID_OAUTH_STATE');
 
       // Fresh start -> valid callback creates null-email, password-less BUYER
       const startOkRes = await call('/api/v1/auth/pi-oauth/start', { method: 'POST' });
@@ -936,7 +969,16 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
         ).status
       ).toBe(200);
 
-      // Promote Pi-only user to ADMIN via Super Admin, then re-login via Pi OAuth & confirm role preserved (NOT downgraded to BUYER)
+      // Re-playing the consumed success state/cookie is rejected with 403 INVALID_OAUTH_STATE
+      const replaySuccessRes = await call('/api/v1/auth/pi-oauth/callback', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: okStateCookie },
+        body: JSON.stringify({ accessToken: piToken, state: okState }),
+      });
+      expect(replaySuccessRes.status).toBe(403);
+      expect(((await replaySuccessRes.json()) as { error: string }).error).toBe('INVALID_OAUTH_STATE');
+
+      // Promote Pi-only user to ADMIN via Super Admin; MFA-enabled account must NOT bypass MFA on Pi OAuth
       const ownerReg = await call('/api/v1/auth/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -982,24 +1024,85 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       });
       expect(promotePiRes.status).toBe(200);
 
-      // Re-login with same Pi OAuth user preserves ADMIN role
+      // Re-login without mfaCode fails with 401 MFA_REQUIRED
+      const reStartNoMfa = await call('/api/v1/auth/pi-oauth/start', { method: 'POST' });
+      const reCookieNoMfa = reStartNoMfa.headers.get('set-cookie')!.split(';')[0];
+      const { state: reStateNoMfa } = (await reStartNoMfa.json()) as { state: string };
+      const reCbNoMfa = await call('/api/v1/auth/pi-oauth/callback', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: reCookieNoMfa },
+        body: JSON.stringify({ accessToken: piToken, state: reStateNoMfa }),
+      });
+      expect(reCbNoMfa.status).toBe(401);
+      expect(((await reCbNoMfa.json()) as { error: string }).error).toBe('MFA_REQUIRED');
+
+      // Re-login with valid MFA code succeeds & preserves ADMIN role
       const reStart = await call('/api/v1/auth/pi-oauth/start', { method: 'POST' });
       const reCookie = reStart.headers.get('set-cookie')!.split(';')[0];
       const { state: reState } = (await reStart.json()) as { state: string };
       const reCb = await call('/api/v1/auth/pi-oauth/callback', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Cookie: reCookie },
-        body: JSON.stringify({ accessToken: piToken, state: reState }),
+        body: JSON.stringify({
+          accessToken: piToken,
+          state: reState,
+          mfaCode: await generateTotpCodeAsync(piUserMfa),
+        }),
       });
       expect(reCb.status).toBe(200);
       const reCbJson = (await reCb.json()) as { isNewUser: boolean; user: { role: string } };
       expect(reCbJson.isNewUser).toBe(false);
       expect(reCbJson.user.role).toBe('ADMIN');
+
+      // Privileged accounts (SUPER_ADMIN & MERCHANT) cannot bypass password/2FA via Pi OAuth
+      const superPiToken = 'pi_sandbox_token_super_admin_link_01';
+      expect(
+        (
+          await call('/api/v1/auth/pi-verify', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: ownerCookie, 'X-CSRF-Token': ownerJson.csrfToken },
+            body: JSON.stringify({ accessToken: superPiToken }),
+          })
+        ).status
+      ).toBe(200);
+
+      const superStart = await call('/api/v1/auth/pi-oauth/start', { method: 'POST' });
+      const superCookie = superStart.headers.get('set-cookie')!.split(';')[0];
+      const { state: superState } = (await superStart.json()) as { state: string };
+      const superBlockedCb = await call('/api/v1/auth/pi-oauth/callback', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: superCookie },
+        body: JSON.stringify({ accessToken: superPiToken, state: superState }),
+      });
+      expect(superBlockedCb.status).toBe(403);
+      expect(((await superBlockedCb.json()) as { error: string }).error).toBe('PRIVILEGED_AUTH_REQUIRED');
+
+      const merchPiToken = 'pi_sandbox_token_merchant_link_01';
+      expect(
+        (
+          await call('/api/v1/auth/pi-verify', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: merchCookie, 'X-CSRF-Token': merchJson.csrfToken },
+            body: JSON.stringify({ accessToken: merchPiToken }),
+          })
+        ).status
+      ).toBe(200);
+
+      const merchStart = await call('/api/v1/auth/pi-oauth/start', { method: 'POST' });
+      const merchStateCookie = merchStart.headers.get('set-cookie')!.split(';')[0];
+      const { state: merchState } = (await merchStart.json()) as { state: string };
+      const merchBlockedCb = await call('/api/v1/auth/pi-oauth/callback', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: merchStateCookie },
+        body: JSON.stringify({ accessToken: merchPiToken, state: merchState }),
+      });
+      expect(merchBlockedCb.status).toBe(403);
+      expect(((await merchBlockedCb.json()) as { error: string }).error).toBe('PRIVILEGED_AUTH_REQUIRED');
     } finally {
       sqlite.close();
     }
 
-    // 3. Express Pi OAuth parity check (sandbox state & null-email buyer)
+    // 3. Express Pi OAuth parity check (official endpoint/scopes, error/replay checks, null-email buyer)
     const expDb = openConfiguredDatabase(':memory:');
     const { app: expApp } = createApiApp({ db: expDb });
     const expServer = await new Promise<http.Server>((resolve) => {
@@ -1010,16 +1113,34 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       const startExp = await fetch(`${expUrl}/api/v1/auth/pi-oauth/start`, { method: 'POST' });
       expect(startExp.status).toBe(200);
       const expStateCookie = startExp.headers.get('set-cookie')!.split(';')[0];
-      const { state: expState } = (await startExp.json()) as { state: string };
+      const { state: expState, authorizeUrl: expAuthorizeUrl } = (await startExp.json()) as {
+        state: string;
+        authorizeUrl: string;
+      };
+      const expUrlObj = new URL(expAuthorizeUrl);
+      expect(`${expUrlObj.origin}${expUrlObj.pathname}`).toBe('https://accounts.pinet.com/oauth/authorize');
+      expect(expUrlObj.searchParams.get('scope')).toBe('username wallet_address');
+      expect(expUrlObj.searchParams.get('scope')).not.toContain('payments');
+
       const cbExp = await fetch(`${expUrl}/api/v1/auth/pi-oauth/callback`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Cookie: expStateCookie },
         body: JSON.stringify({ accessToken: 'pi_sandbox_token_express_user_001', state: expState }),
       });
       expect(cbExp.status).toBe(200);
-      const cbExpJson = (await cbExp.json()) as { user: { email: string | null; hasPassword: boolean } };
+      const cbExpJson = (await cbExp.json()) as { isNewUser: boolean; user: { email: string | null; hasPassword: boolean; role: string } };
+      expect(cbExpJson.isNewUser).toBe(true);
       expect(cbExpJson.user.email).toBeNull();
       expect(cbExpJson.user.hasPassword).toBe(false);
+      expect(cbExpJson.user.role).toBe('BUYER');
+
+      const replayExp = await fetch(`${expUrl}/api/v1/auth/pi-oauth/callback`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: expStateCookie },
+        body: JSON.stringify({ accessToken: 'pi_sandbox_token_express_user_001', state: expState }),
+      });
+      expect(replayExp.status).toBe(403);
+      expect(((await replayExp.json()) as { error: string }).error).toBe('INVALID_OAUTH_STATE');
     } finally {
       await new Promise<void>((resolve) => expServer.close(() => resolve()));
       expDb.close();
@@ -1325,6 +1446,350 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       expect((sqlite.prepare('SELECT quantity_available FROM inventory WHERE product_id = ?').get(itemA) as { quantity_available: number }).quantity_available).toBe(4);
     } finally {
       sqlite.close();
+    }
+  });
+
+  it('enforces DB-level negative inventory constraint, concurrent /complete atomicity with audit hash integrity, and external-completion /complete recovery across Worker+D1 and Express', async () => {
+    // 1. Worker+D1 concurrency & external-completion recovery
+    const { sqlite, d1 } = createWorkerD1();
+    let completeThrowsAlreadyCompleted = false;
+    let externalCompletedTxid = '';
+
+    class MockRaceWorkerPiClient extends WorkerPiNetworkClient {
+      constructor() {
+        super({ mode: 'testnet_live', apiKey: 'test_live_mock_key_0123456789' });
+      }
+      override isSandboxHarnessActive(): boolean {
+        return false;
+      }
+      override async approvePayment(paymentId: string) {
+        const payRow = sqlite
+          .prepare('SELECT amount_stroops FROM payments WHERE pi_payment_id = ?')
+          .get(paymentId) as { amount_stroops: number } | undefined;
+        return {
+          identifier: paymentId,
+          user_uid: 'pi_uid_race_1',
+          amount: (payRow?.amount_stroops ?? 50000000) / 10000000,
+          memo: 'Concurrency test',
+          metadata: {},
+          from_address: 'G_FROM',
+          to_address: 'G_TO',
+          direction: 'user_to_app' as const,
+          created_at: new Date().toISOString(),
+          network: 'Pi Testnet' as const,
+          status: {
+            developer_approved: true,
+            transaction_verified: false,
+            developer_completed: false,
+            cancelled: false,
+            user_cancelled: false,
+          },
+          transaction: null,
+        };
+      }
+      override async completePayment(paymentId: string, txid: string) {
+        if (completeThrowsAlreadyCompleted) {
+          throw new Error('Pi /complete failed (400): Payment already completed externally');
+        }
+        const payRow = sqlite
+          .prepare('SELECT amount_stroops FROM payments WHERE pi_payment_id = ?')
+          .get(paymentId) as { amount_stroops: number } | undefined;
+        return {
+          identifier: paymentId,
+          user_uid: 'pi_uid_race_1',
+          amount: (payRow?.amount_stroops ?? 50000000) / 10000000,
+          memo: 'Concurrency test',
+          metadata: {},
+          from_address: 'G_FROM',
+          to_address: 'G_TO',
+          direction: 'user_to_app' as const,
+          created_at: new Date().toISOString(),
+          network: 'Pi Testnet' as const,
+          status: {
+            developer_approved: true,
+            transaction_verified: true,
+            developer_completed: true,
+            cancelled: false,
+            user_cancelled: false,
+          },
+          transaction: { txid, verified: true, _link: '' },
+        };
+      }
+      override async getPayment(paymentId: string) {
+        const payRow = sqlite
+          .prepare('SELECT amount_stroops FROM payments WHERE pi_payment_id = ?')
+          .get(paymentId) as { amount_stroops: number } | undefined;
+        return {
+          identifier: paymentId,
+          user_uid: 'pi_uid_race_1',
+          amount: (payRow?.amount_stroops ?? 50000000) / 10000000,
+          memo: 'External recovery check',
+          metadata: {},
+          from_address: 'G_FROM',
+          to_address: 'G_TO',
+          direction: 'user_to_app' as const,
+          created_at: new Date().toISOString(),
+          network: 'Pi Testnet' as const,
+          status: {
+            developer_approved: true,
+            transaction_verified: Boolean(externalCompletedTxid),
+            developer_completed: Boolean(externalCompletedTxid),
+            cancelled: false,
+            user_cancelled: false,
+          },
+          transaction: externalCompletedTxid ? { txid: externalCompletedTxid, verified: true, _link: '' } : null,
+        };
+      }
+    }
+
+    const workerApp = createWorkerApp({ piClient: new MockRaceWorkerPiClient() });
+    const env = makeEnv(d1);
+    const call = (p: string, init: RequestInit = {}) =>
+      workerApp.fetch(new Request(`https://pi-app.farhanfaiz-author.workers.dev${p}`, init), env, {} as ExecutionContext);
+
+    try {
+      const merchRes = await call('/api/v1/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'race-guard-seller@example.com',
+          password: 'SellerPassword123!',
+          fullName: 'Race Guard Seller',
+          accountType: 'MERCHANT',
+          businessName: 'Race Guard Shop',
+        }),
+      });
+      const merchCookie = merchRes.headers.get('set-cookie')!.split(';')[0];
+      const merchJson = (await merchRes.json()) as { csrfToken: string };
+
+      const pRes = await call('/api/v1/merchants/products', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: merchCookie, 'X-CSRF-Token': merchJson.csrfToken },
+        body: JSON.stringify({
+          sku: 'CHECK-INV-1',
+          title: 'Strict Stock Product',
+          description: 'Verifies DB CHECK constraint and concurrent /complete atomicity',
+          categoryId: 'cat_electronics',
+          pricePi: '5',
+          stock: 2,
+        }),
+      });
+      const { productId } = (await pRes.json()) as { productId: string };
+
+      // Database-level CHECK constraint prevents negative quantity_available directly
+      expect(() => {
+        sqlite.prepare('UPDATE inventory SET quantity_available = -1 WHERE product_id = ?').run(productId);
+      }).toThrow(/CHECK constraint failed/);
+
+      // Concurrent duplicate /complete requests on same payment settle inventory, ledger, and audit chain cleanly
+      const ord1Res = await call('/api/v1/commerce/orders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ listingType: 'PRODUCT', listingId: productId, quantity: 1, buyerEmail: 'race1@example.com' }),
+      });
+      const { order: ord1 } = (await ord1Res.json()) as { order: { id: string; guestCheckoutToken: string } };
+      const ord1Headers = { 'Content-Type': 'application/json', 'X-Guest-Checkout-Token': ord1.guestCheckoutToken };
+      await call('/api/v1/payments/create', {
+        method: 'POST',
+        headers: ord1Headers,
+        body: JSON.stringify({ orderId: ord1.id, piPaymentId: 'pi_concurrent_complete_1' }),
+      });
+      await call('/api/v1/payments/approve', {
+        method: 'POST',
+        headers: ord1Headers,
+        body: JSON.stringify({ piPaymentId: 'pi_concurrent_complete_1' }),
+      });
+
+      const [c1, c2] = await Promise.all([
+        call('/api/v1/payments/complete', {
+          method: 'POST',
+          headers: ord1Headers,
+          body: JSON.stringify({ piPaymentId: 'pi_concurrent_complete_1', txid: 'tx_concurrent_complete_001' }),
+        }),
+        call('/api/v1/payments/complete', {
+          method: 'POST',
+          headers: ord1Headers,
+          body: JSON.stringify({ piPaymentId: 'pi_concurrent_complete_1', txid: 'tx_concurrent_complete_001' }),
+        }),
+      ]);
+      expect(c1.status).toBe(200);
+      expect(c2.status).toBe(200);
+      expect(
+        (sqlite.prepare('SELECT quantity_available FROM inventory WHERE product_id = ?').get(productId) as { quantity_available: number })
+          .quantity_available
+      ).toBe(1);
+      expect(
+        (sqlite.prepare("SELECT COUNT(*) as c FROM transactions WHERE payment_id IN (SELECT id FROM payments WHERE pi_payment_id = 'pi_concurrent_complete_1')").get() as { c: number }).c
+      ).toBe(1);
+      expect(
+        (sqlite.prepare("SELECT COUNT(*) as c FROM commissions").get() as { c: number }).c
+      ).toBe(1);
+      expect((await verifyAuditLogChain(d1)).valid).toBe(true);
+
+      // External Pi completion followed by local crash before checkpoint -> retrying /complete recovers via getPayment once
+      const ord2Res = await call('/api/v1/commerce/orders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ listingType: 'PRODUCT', listingId: productId, quantity: 1, buyerEmail: 'extrec@example.com' }),
+      });
+      const { order: ord2 } = (await ord2Res.json()) as { order: { id: string; guestCheckoutToken: string } };
+      const ord2Headers = { 'Content-Type': 'application/json', 'X-Guest-Checkout-Token': ord2.guestCheckoutToken };
+      await call('/api/v1/payments/create', {
+        method: 'POST',
+        headers: ord2Headers,
+        body: JSON.stringify({ orderId: ord2.id, piPaymentId: 'pi_ext_completed_rec_2' }),
+      });
+      await call('/api/v1/payments/approve', {
+        method: 'POST',
+        headers: ord2Headers,
+        body: JSON.stringify({ piPaymentId: 'pi_ext_completed_rec_2' }),
+      });
+
+      completeThrowsAlreadyCompleted = true;
+      externalCompletedTxid = 'tx_ext_completed_002';
+
+      const recoveredComplete = await call('/api/v1/payments/complete', {
+        method: 'POST',
+        headers: ord2Headers,
+        body: JSON.stringify({ piPaymentId: 'pi_ext_completed_rec_2', txid: 'tx_ext_completed_002' }),
+      });
+      expect(recoveredComplete.status).toBe(200);
+      expect(
+        (sqlite.prepare('SELECT quantity_available FROM inventory WHERE product_id = ?').get(productId) as { quantity_available: number })
+          .quantity_available
+      ).toBe(0);
+      expect((sqlite.prepare('SELECT COUNT(*) as c FROM transactions').get() as { c: number }).c).toBe(2);
+      expect((await verifyAuditLogChain(d1)).valid).toBe(true);
+    } finally {
+      sqlite.close();
+    }
+
+    // 2. Express SQLite parity: CHECK constraint & external-completion recovery without duplicate ledger
+    const expDb = openConfiguredDatabase(':memory:');
+    class MockExpressRecoveryClient extends PiNetworkClient {
+      constructor() {
+        super({ mode: 'testnet_live', apiKey: 'test_live_exp_key_0123456789' });
+      }
+      override isSandboxHarnessActive(): boolean {
+        return false;
+      }
+      override async approvePayment(paymentId: string) {
+        const payRow = expDb.prepare('SELECT amount_stroops FROM payments WHERE pi_payment_id = ?').get(paymentId) as { amount_stroops: number };
+        return {
+          identifier: paymentId,
+          user_uid: 'pi_exp_uid_1',
+          amount: payRow.amount_stroops / 10000000,
+          memo: 'Express recovery',
+          metadata: {},
+          from_address: 'G_FROM',
+          to_address: 'G_TO',
+          direction: 'user_to_app' as const,
+          created_at: new Date().toISOString(),
+          network: 'Pi Testnet' as const,
+          status: { developer_approved: true, transaction_verified: false, developer_completed: false, cancelled: false, user_cancelled: false },
+          transaction: null,
+        };
+      }
+      override async completePayment(): Promise<never> {
+        throw new Error('Pi /complete failed (400): Payment already completed externally');
+      }
+      override async getPayment(paymentId: string) {
+        const payRow = expDb.prepare('SELECT amount_stroops FROM payments WHERE pi_payment_id = ?').get(paymentId) as { amount_stroops: number };
+        return {
+          identifier: paymentId,
+          user_uid: 'pi_exp_uid_1',
+          amount: payRow.amount_stroops / 10000000,
+          memo: 'Express recovery',
+          metadata: {},
+          from_address: 'G_FROM',
+          to_address: 'G_TO',
+          direction: 'user_to_app' as const,
+          created_at: new Date().toISOString(),
+          network: 'Pi Testnet' as const,
+          status: { developer_approved: true, transaction_verified: true, developer_completed: true, cancelled: false, user_cancelled: false },
+          transaction: { txid: 'tx_express_ext_recovery_001', verified: true, _link: '' },
+        };
+      }
+    }
+    const { app: expApp } = createApiApp({ db: expDb, piClient: new MockExpressRecoveryClient() });
+    const expServer = await new Promise<http.Server>((resolve) => {
+      const s = expApp.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const expUrl = `http://127.0.0.1:${(expServer.address() as { port: number }).port}`;
+    try {
+      const mReg = await fetch(`${expUrl}/api/v1/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'exp-rec-seller@example.com',
+          password: 'SellerPassword123!',
+          fullName: 'Exp Rec Seller',
+          accountType: 'MERCHANT',
+          businessName: 'Express Recovery Shop',
+        }),
+      });
+      const mCookie = mReg.headers.get('set-cookie')!.split(';')[0];
+      const mJson = (await mReg.json()) as { csrfToken: string };
+      const pRes = await fetch(`${expUrl}/api/v1/merchants/products`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: mCookie, 'X-CSRF-Token': mJson.csrfToken },
+        body: JSON.stringify({
+          sku: 'EXP-REC-1',
+          title: 'Express Recovery Item',
+          description: 'Verifies SQLite CHECK constraint and recovery idempotency',
+          categoryId: 'cat_electronics',
+          pricePi: '5',
+          stock: 1,
+        }),
+      });
+      const { productId } = (await pRes.json()) as { productId: string };
+
+      expect(() => {
+        expDb.prepare('UPDATE inventory SET quantity_available = -1 WHERE product_id = ?').run(productId);
+      }).toThrow(/CHECK constraint failed/);
+
+      const ordRes = await fetch(`${expUrl}/api/v1/commerce/orders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ listingType: 'PRODUCT', listingId: productId, quantity: 1, buyerEmail: 'exprec@example.com' }),
+      });
+      const { order } = (await ordRes.json()) as { order: { id: string; guestCheckoutToken: string } };
+      const guestHeaders = { 'Content-Type': 'application/json', 'X-Guest-Checkout-Token': order.guestCheckoutToken };
+      await fetch(`${expUrl}/api/v1/payments/create`, {
+        method: 'POST',
+        headers: guestHeaders,
+        body: JSON.stringify({ orderId: order.id, piPaymentId: 'pi_exp_ext_rec_1' }),
+      });
+      await fetch(`${expUrl}/api/v1/payments/approve`, {
+        method: 'POST',
+        headers: guestHeaders,
+        body: JSON.stringify({ piPaymentId: 'pi_exp_ext_rec_1' }),
+      });
+
+      // Concurrent /complete calls on Express both return 200, stock decremented once, single ledger entry
+      const [e1, e2] = await Promise.all([
+        fetch(`${expUrl}/api/v1/payments/complete`, {
+          method: 'POST',
+          headers: guestHeaders,
+          body: JSON.stringify({ piPaymentId: 'pi_exp_ext_rec_1', txid: 'tx_express_ext_recovery_001' }),
+        }),
+        fetch(`${expUrl}/api/v1/payments/complete`, {
+          method: 'POST',
+          headers: guestHeaders,
+          body: JSON.stringify({ piPaymentId: 'pi_exp_ext_rec_1', txid: 'tx_express_ext_recovery_001' }),
+        }),
+      ]);
+      expect(e1.status).toBe(200);
+      expect(e2.status).toBe(200);
+      expect(
+        (expDb.prepare('SELECT quantity_available FROM inventory WHERE product_id = ?').get(productId) as { quantity_available: number })
+          .quantity_available
+      ).toBe(0);
+      expect((expDb.prepare('SELECT COUNT(*) as c FROM transactions').get() as { c: number }).c).toBe(1);
+      expect((expDb.prepare('SELECT COUNT(*) as c FROM commissions').get() as { c: number }).c).toBe(1);
+    } finally {
+      await new Promise<void>((resolve) => expServer.close(() => resolve()));
+      expDb.close();
     }
   });
 });
