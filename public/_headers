@@ -5,7 +5,6 @@
   Permissions-Policy: camera=(self), microphone=(), geolocation=(), payment=(self)
   Cross-Origin-Opener-Policy: same-origin-allow-popups
   Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline' https://sdk.minepi.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' https://api.minepi.com https://sdk.minepi.com; frame-ancestors 'self';
-*/
 
 /downloads/*
   X-Content-Type-Options: nosniff
