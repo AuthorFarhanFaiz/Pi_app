@@ -193,16 +193,16 @@ export function ExplorePage({
         {roleHubs.map((hub) => {
           const Icon = hub.icon;
           return (
-            <div key={hub.title} className="flex flex-col justify-between rounded-lg border border-white/10 bg-[#121620] p-6 space-y-6">
+            <div key={hub.title} className="flex flex-col justify-between rounded-lg border border-subtle bg-surface p-6 space-y-6 shadow-xs">
               <div className="space-y-3">
-                <div className="flex items-center gap-2 text-xs font-medium text-[#D4AF37]">
+                <div className="flex items-center gap-2 text-xs font-semibold text-accent">
                   <Icon className="h-4 w-4 shrink-0" />
                   <span>{hub.eyebrow}</span>
                 </div>
-                <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">{hub.title}</h2>
-                <p className="text-xs leading-relaxed text-[#A3ACBE]">{hub.desc}</p>
+                <h2 className="font-display text-lg font-semibold text-ink">{hub.title}</h2>
+                <p className="text-xs leading-relaxed text-ink-2">{hub.desc}</p>
               </div>
-              <div className="flex flex-wrap gap-2.5 pt-2 border-t border-white/10">
+              <div className="flex flex-wrap gap-2.5 pt-2 border-t border-subtle">
                 <Button size="sm" onClick={hub.primaryAction}>
                   {hub.primaryLabel}
                   <ArrowRight className="h-3.5 w-3.5" />
@@ -220,11 +220,11 @@ export function ExplorePage({
       <section className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="space-y-1">
-            <h2 className="font-display text-xl font-semibold text-[#F1F3F7]">Available Store Connectors &amp; Payment Modes</h2>
-            <p className="text-xs text-[#9AA3B5]">Clear implementation status so store owners know exactly what is ready today.</p>
+            <h2 className="font-display text-xl font-semibold text-ink">Available Store Connectors &amp; Payment Modes</h2>
+            <p className="text-xs text-ink-muted">Clear implementation status so store owners know exactly what is ready today.</p>
           </div>
           {metrics && (
-            <div className="font-mono text-xs text-[#9AA3B5] tabular-nums">
+            <div className="font-mono text-xs text-ink-muted tabular-nums">
               {formatInteger(metrics.merchantsRegistered)} Merchants · {formatInteger(metrics.connectedStores)} Stores · {formatInteger(metrics.activeListings)} Active Listings
             </div>
           )}
@@ -232,22 +232,22 @@ export function ExplorePage({
 
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
           {connectors.map((c) => (
-            <div key={c.title} className="rounded-lg border border-white/10 bg-[#121620] p-6 flex flex-col justify-between gap-4">
+            <div key={c.title} className="rounded-lg border border-subtle bg-surface p-6 flex flex-col justify-between gap-4 shadow-xs">
               <div className="space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-sm font-semibold text-[#F1F3F7]">
-                    <Blocks className="h-4 w-4 text-[#D4AF37] shrink-0" />
+                  <div className="flex items-center gap-2 text-sm font-semibold text-ink">
+                    <Blocks className="h-4 w-4 text-accent shrink-0" />
                     <span>{c.title}</span>
                   </div>
                   <StatusText tone={c.tone}>{c.status}</StatusText>
                 </div>
-                <p className="text-xs leading-relaxed text-[#A3ACBE]">{c.detail}</p>
+                <p className="text-xs leading-relaxed text-ink-2">{c.detail}</p>
               </div>
               <div>
                 <button
                   type="button"
                   onClick={() => onNavigate(c.page)}
-                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#D4AF37] hover:underline cursor-pointer"
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-accent hover:underline cursor-pointer"
                 >
                   {c.actionLabel}
                   <ArrowRight className="h-3.5 w-3.5" />
@@ -262,13 +262,13 @@ export function ExplorePage({
       <section className="space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <Compass className="h-5 w-5 text-[#D4AF37]" />
-            <h2 className="font-display text-xl font-semibold text-[#F1F3F7]">Browse Categories &amp; Featured Listings</h2>
+            <Compass className="h-5 w-5 text-accent" />
+            <h2 className="font-display text-xl font-semibold text-ink">Browse Categories &amp; Featured Listings</h2>
           </div>
           <button
             type="button"
             onClick={() => onNavigate('listings', 'matching')}
-            className="text-xs font-semibold text-[#D4AF37] hover:underline cursor-pointer"
+            className="text-xs font-semibold text-accent hover:underline cursor-pointer"
           >
             Post a Buyer Purchase Request &rarr;
           </button>
@@ -281,8 +281,8 @@ export function ExplorePage({
               onClick={() => setSelectedCat('')}
               className={`min-h-[38px] rounded-md border px-3 py-1.5 text-xs font-medium cursor-pointer transition-colors ${
                 selectedCat === ''
-                  ? 'border-[#D4AF37] bg-[#D4AF37]/15 text-[#D4AF37]'
-                  : 'border-white/15 bg-[#121620] text-[#A3ACBE] hover:text-white'
+                  ? 'border-accent bg-accent-soft text-accent font-semibold'
+                  : 'border-strong bg-surface text-ink-2 hover:text-ink hover:border-accent'
               }`}
             >
               All Categories
@@ -294,8 +294,8 @@ export function ExplorePage({
                 onClick={() => setSelectedCat(c.slug)}
                 className={`min-h-[38px] rounded-md border px-3 py-1.5 text-xs font-medium cursor-pointer transition-colors ${
                   selectedCat === c.slug
-                    ? 'border-[#D4AF37] bg-[#D4AF37]/15 text-[#D4AF37]'
-                    : 'border-white/15 bg-[#121620] text-[#A3ACBE] hover:text-white'
+                    ? 'border-accent bg-accent-soft text-accent font-semibold'
+                    : 'border-strong bg-surface text-ink-2 hover:text-ink hover:border-accent'
                 }`}
               >
                 {c.name}
@@ -323,24 +323,24 @@ export function ExplorePage({
         ) : (
           <div className="grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3">
             {featuredProducts.map((p) => (
-              <div key={p.id} className="rounded-lg border border-white/10 bg-[#121620] p-5 flex flex-col justify-between gap-4">
+              <div key={p.id} className="rounded-lg border border-subtle bg-surface p-5 flex flex-col justify-between gap-4 shadow-xs">
                 <div className="space-y-2">
                   <div className="flex items-center justify-between gap-2 text-xs">
-                    <span className="text-[#9AA3B5]">{p.category_name}</span>
+                    <span className="text-ink-muted">{p.category_name}</span>
                     <StatusText tone={p.verification_status === 'VERIFIED' ? 'good' : 'gold'}>
                       {humanizeStatus(p.verification_status)}
                     </StatusText>
                   </div>
-                  <h3 className="font-display text-base font-semibold text-[#F1F3F7]">{p.title}</h3>
-                  <p className="text-xs text-[#A3ACBE] line-clamp-2">{p.description}</p>
+                  <h3 className="font-display text-base font-semibold text-ink">{p.title}</h3>
+                  <p className="text-xs text-ink-2 line-clamp-2">{p.description}</p>
                 </div>
 
-                <div className="border-t border-white/10 pt-3 flex items-center justify-between gap-2">
+                <div className="border-t border-subtle pt-3 flex items-center justify-between gap-2">
                   <div>
-                    <div className="font-mono text-base font-bold text-[#D4AF37] tabular-nums">
+                    <div className="font-mono text-base font-bold text-accent tabular-nums">
                       {formatPi(Number(p.price_stroops || 0) / 1e7, 2)}
                     </div>
-                    <div className="text-[11px] text-[#7E8799] truncate max-w-[160px]">{p.business_name}</div>
+                    <div className="text-[11px] text-ink-muted truncate max-w-[160px]">{p.business_name}</div>
                   </div>
                   <Button size="sm" onClick={() => onNavigate('listings', 'catalog')}>
                     <Wallet className="h-3.5 w-3.5" />
@@ -353,12 +353,12 @@ export function ExplorePage({
         )}
       </section>
 
-      <div className="rounded-lg border border-white/10 bg-[#121620] p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <div className="rounded-lg border border-subtle bg-surface p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-xs">
         <div className="flex items-start gap-3">
-          <ShieldCheck className="h-5 w-5 text-[#D4AF37] shrink-0 mt-0.5" />
+          <ShieldCheck className="h-5 w-5 text-accent shrink-0 mt-0.5" />
           <div className="space-y-1">
-            <div className="text-sm font-semibold text-[#F1F3F7]">Built-In Security &amp; Buyer Protection</div>
-            <div className="text-xs text-[#A3ACBE]">
+            <div className="text-sm font-semibold text-ink">Built-In Security &amp; Buyer Protection</div>
+            <div className="text-xs text-ink-2">
               Server-verified payment checks, mandatory merchant 2FA, biometric step-up for high-value orders, and immutable transaction logs.
             </div>
           </div>

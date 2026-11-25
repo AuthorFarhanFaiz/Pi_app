@@ -1,8 +1,19 @@
 import { useEffect, useRef } from 'react';
-import { Bot, Sparkles, User as UserIcon } from 'lucide-react';
+import { BookOpen, ShieldCheck, Sparkles, User } from 'lucide-react';
+import { AiMarkdownText } from './AiMarkdownText';
 import type { AiChatMessage, AiCitationItem, AiSuggestedPrompt } from '../lib/ai-assistant';
 import { formatDateTime } from '../lib/format';
-import { AiMarkdownText } from './AiMarkdownText';
+
+export interface AiConversationHistoryProps {
+  messages: AiChatMessage[];
+  loadingThread: boolean;
+  sending: boolean;
+  userName?: string;
+  suggestedPrompts: AiSuggestedPrompt[];
+  persistedInAccount: boolean;
+  onSelectPrompt: (prompt: string) => void;
+  onSelectCitation: (citation: AiCitationItem) => void;
+}
 
 export function AiConversationHistory({
   messages,
@@ -13,153 +24,146 @@ export function AiConversationHistory({
   persistedInAccount,
   onSelectPrompt,
   onSelectCitation,
-}: {
-  messages: AiChatMessage[];
-  loadingThread: boolean;
-  sending: boolean;
-  userName?: string | null;
-  suggestedPrompts: AiSuggestedPrompt[];
-  persistedInAccount: boolean;
-  onSelectPrompt: (prompt: string) => void;
-  onSelectCitation: (citation: AiCitationItem) => void;
-}) {
-  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+}: AiConversationHistoryProps) {
+  const bottomRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-  }, [messages, sending]);
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [messages.length, sending]);
 
   return (
-    <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 space-y-5">
+    <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 space-y-4 bg-canvas/40">
       {loadingThread ? (
-        <div className="space-y-3 animate-pulse" aria-label="Loading conversation history">
-          <div className="h-14 w-3/4 rounded-lg bg-white/5" />
-          <div className="h-24 w-5/6 rounded-lg bg-white/10" />
-          <div className="h-16 w-2/3 rounded-lg bg-white/5" />
+        <div className="space-y-3 py-6">
+          {[1, 2, 3].map((i) => (
+            <div key={i} className="h-16 rounded-lg border border-subtle bg-surface-alt animate-pulse" />
+          ))}
         </div>
       ) : messages.length === 0 ? (
-        <div className="space-y-6 py-4">
-          <div className="max-w-xl space-y-2">
-            <div className="inline-flex items-center gap-2 text-xs font-medium text-[#D4AF37]">
-              <Sparkles className="h-4 w-4" />
-              Welcome{userName ? `, ${userName}` : ''}
+        <div className="mx-auto max-w-2xl py-6 space-y-6">
+          <div className="rounded-lg border border-subtle bg-surface p-5 space-y-2 text-center shadow-xs">
+            <div className="mx-auto inline-flex h-10 w-10 items-center justify-center rounded-full border border-accent/40 bg-accent-soft text-accent">
+              <Sparkles className="h-5 w-5" />
             </div>
-            <h2 className="font-display text-xl font-bold text-[#F1F3F7]">
-              How can TRADE CONNECT AI help you today?
+            <h2 className="font-display text-lg font-semibold text-ink">
+              {userName ? `Welcome, ${userName}` : 'Ask TRADE CONNECT AI'}
             </h2>
-            <p className="text-xs leading-relaxed text-[#9AA3B5]">
-              I can explain platform workflows, compare seller options, clarify Pi payment verification and fees, or summarize your own orders and store status. I am read-only and never perform transactions without your explicit button click.
+            <p className="text-xs leading-relaxed text-ink-2">
+              {persistedInAccount
+                ? 'This conversation is saved to your signed-in account. Ask about Pi payments, WooCommerce setup, merchant KYB, orders, or account security.'
+                : 'Ask about buying with Pi, WooCommerce setup, orders, refunds, passkeys, or platform security — grounded strictly in verified platform documentation.'}
             </p>
           </div>
 
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-            {suggestedPrompts.map((item) => (
-              <button
-                key={item.label}
-                type="button"
-                disabled={sending}
-                onClick={() => onSelectPrompt(item.prompt)}
-                className="min-h-[52px] rounded-lg border border-white/10 bg-[#0B0D12] p-3.5 text-left transition-colors hover:border-[#D4AF37]/55 hover:bg-[#161B28] cursor-pointer disabled:opacity-50"
-              >
-                <div className="text-[11px] font-medium text-[#D4AF37]">{item.category}</div>
-                <div className="mt-0.5 text-xs font-semibold text-[#F1F3F7]">{item.label}</div>
-              </button>
-            ))}
-          </div>
+          {suggestedPrompts.length > 0 && (
+            <div className="space-y-2.5">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-ink-muted">
+                Suggested Questions
+              </div>
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                {suggestedPrompts.map((p) => (
+                  <button
+                    key={p.label}
+                    type="button"
+                    onClick={() => onSelectPrompt(p.prompt)}
+                    className="rounded-lg border border-subtle bg-surface p-3.5 text-left hover:border-accent hover:bg-surface-hover transition-colors cursor-pointer"
+                  >
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-accent">
+                      {p.category}
+                    </div>
+                    <div className="mt-1 text-xs font-medium text-ink">{p.label}</div>
+                    <div className="mt-1 text-[11px] text-ink-muted line-clamp-2">{p.prompt}</div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       ) : (
-        <>
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-white/5 bg-[#0B0D12]/60 px-3 py-1.5 text-[11px] text-[#7E8799]">
-            <span>
-              {messages.length} message{messages.length === 1 ? '' : 's'} in active thread
-            </span>
-            <span>
-              {persistedInAccount
-                ? 'Synced with account & active browser session'
-                : 'Preserved locally while your session is active'}
-            </span>
-          </div>
-
-          <div className="space-y-4" role="log" aria-label="Conversation message history">
-            {messages.map((m) => {
-              const isUser = m.sender === 'USER';
-              return (
-                <article
-                  key={m.id}
-                  data-sender={m.sender}
-                  className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}
+        <div className="space-y-4">
+          {messages.map((m) => {
+            const isUser = m.sender === 'USER';
+            return (
+              <div key={m.id} className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}>
+                <div
+                  className={`max-w-[90%] sm:max-w-[82%] rounded-xl px-4 py-3 space-y-2 shadow-xs ${
+                    isUser
+                      ? 'bg-accent-fill text-[#0B0D12]'
+                      : 'border border-subtle bg-surface text-ink'
+                  }`}
                 >
-                  <div
-                    className={`mb-1 flex items-center gap-2 text-[11px] text-[#7E8799] ${
-                      isUser ? 'flex-row-reverse' : 'flex-row'
-                    }`}
-                  >
-                    <span className="inline-flex items-center gap-1 font-medium text-[#A3ACBE]">
-                      {isUser ? (
-                        <>
-                          <UserIcon className="h-3 w-3 text-[#D4AF37]" />
-                          You
-                        </>
-                      ) : (
-                        <>
-                          <Bot className="h-3 w-3 text-[#D4AF37]" />
-                          TRADE CONNECT AI
-                        </>
-                      )}
-                    </span>
-                    {!isUser && m.model && (
-                      <span className="font-mono text-[10px] text-[#667085]">{m.model}</span>
+                  <div className="flex items-center gap-2 text-[11px]">
+                    {isUser ? (
+                      <>
+                        <User className="h-3.5 w-3.5 shrink-0 opacity-80" />
+                        <span className="font-semibold">{userName || 'You'}</span>
+                      </>
+                    ) : (
+                      <>
+                        <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-accent" />
+                        <span className="font-semibold text-ink">TRADE CONNECT AI</span>
+                        {m.provider && (
+                          <span className="font-mono text-[10px] text-ink-muted">
+                            · {m.provider}
+                          </span>
+                        )}
+                      </>
                     )}
                     {m.createdAt && (
-                      <span className="text-[10px] text-[#667085]">
+                      <span
+                        className={`ml-auto font-mono text-[10px] ${
+                          isUser ? 'text-[#0B0D12]/70' : 'text-ink-muted'
+                        }`}
+                      >
                         {formatDateTime(m.createdAt)}
                       </span>
                     )}
                   </div>
 
-                  <div
-                    className={`max-w-[92%] sm:max-w-[82%] rounded-xl px-4 py-3 text-sm ${
-                      isUser
-                        ? 'bg-[#D4AF37] text-[#0B0D12] font-medium'
-                        : 'border border-white/10 bg-[#0B0D12] text-[#F1F3F7]'
-                    }`}
-                  >
-                    {isUser ? (
-                      <p className="whitespace-pre-wrap leading-relaxed">{m.content}</p>
-                    ) : (
-                      <AiMarkdownText content={m.content} />
-                    )}
-                  </div>
+                  {isUser ? (
+                    <p className="text-sm leading-relaxed whitespace-pre-wrap">{m.content}</p>
+                  ) : (
+                    <AiMarkdownText text={m.content} />
+                  )}
 
-                  {!isUser && m.citations.length > 0 && (
-                    <div className="mt-2 flex flex-wrap items-center gap-1.5 max-w-[92%] sm:max-w-[82%]">
-                      <span className="text-[11px] text-[#7E8799]">Verified sources:</span>
-                      {m.citations.map((c) => (
-                        <button
-                          key={c.id}
-                          type="button"
-                          onClick={() => onSelectCitation(c)}
-                          className="rounded border border-white/10 bg-[#121620] px-2 py-1 text-[11px] text-[#A3ACBE] hover:border-[#D4AF37]/50 hover:text-[#D4AF37] cursor-pointer"
-                        >
-                          {c.title}
-                        </button>
-                      ))}
+                  {!isUser && Array.isArray(m.citations) && m.citations.length > 0 && (
+                    <div className="border-t border-subtle pt-2.5 space-y-1.5">
+                      <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
+                        <BookOpen className="h-3 w-3 text-accent" />
+                        <span>Verified Sources</span>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {m.citations.map((c) => (
+                          <button
+                            key={c.id}
+                            type="button"
+                            onClick={() => onSelectCitation(c)}
+                            className="inline-flex items-center gap-1.5 rounded-md border border-subtle bg-surface-alt px-2.5 py-1 text-[11px] font-medium text-ink-2 hover:border-accent hover:text-accent cursor-pointer transition-colors"
+                          >
+                            <span className="text-accent">{c.categoryLabel}</span>
+                            <span className="text-ink-muted">·</span>
+                            <span className="truncate max-w-[180px]">{c.title}</span>
+                          </button>
+                        ))}
+                      </div>
                     </div>
                   )}
-                </article>
-              );
-            })}
-          </div>
-        </>
-      )}
+                </div>
+              </div>
+            );
+          })}
 
-      {sending && (
-        <div className="flex items-center gap-2.5 text-xs text-[#9AA3B5]" aria-live="polite">
-          <Sparkles className="h-4 w-4 text-[#D4AF37] animate-spin" />
-          <span>TRADE CONNECT AI is reviewing verified docs and authorized context...</span>
+          {sending && (
+            <div className="flex justify-start">
+              <div className="inline-flex items-center gap-2 rounded-xl border border-subtle bg-surface px-4 py-3 text-xs text-ink-2">
+                <Sparkles className="h-4 w-4 text-accent animate-spin" />
+                <span>Analyzing verified documentation...</span>
+              </div>
+            </div>
+          )}
         </div>
       )}
-      <div ref={messagesEndRef} />
+      <div ref={bottomRef} />
     </div>
   );
 }

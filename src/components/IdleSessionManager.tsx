@@ -75,17 +75,17 @@ export function IdleTimeoutPreferenceControl({
   };
 
   return (
-    <div className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-3">
+    <div className="rounded-lg border border-subtle bg-surface p-6 space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-sm font-semibold text-[#F1F3F7]">
-          <Clock className="h-4 w-4 text-[#D4AF37]" />
+        <div className="flex items-center gap-2 text-sm font-semibold text-ink">
+          <Clock className="h-4 w-4 text-accent" />
           Idle-Session Auto-Logout Policy
         </div>
-        <span className="font-mono text-[11px] text-[#9AA3B5]">
+        <span className="font-mono text-[11px] text-ink-muted">
           Server Cap: {Math.round(serverPolicy.timeoutSeconds / 60)}m · Warning: {serverPolicy.warningSeconds}s
         </span>
       </div>
-      <p className="text-xs text-[#9AA3B5]">
+      <p className="text-xs text-ink-muted">
         Automatically displays a security countdown modal and terminates your session if you step away from this device.
       </p>
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
@@ -93,7 +93,7 @@ export function IdleTimeoutPreferenceControl({
           aria-label="Inactivity auto-logout timeout"
           value={selected}
           onChange={(e) => handleChange(e.target.value)}
-          className="flex-1 rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
+          className="flex-1 min-h-[42px] rounded-md border border-strong bg-surface-alt px-3 py-2 text-xs text-ink focus:border-accent focus:outline-none"
         >
           <option value="">
             Server Default ({Math.round(serverPolicy.timeoutSeconds / 60)} minutes)
@@ -108,14 +108,14 @@ export function IdleTimeoutPreferenceControl({
           <button
             type="button"
             onClick={onLockNow}
-            className="inline-flex items-center justify-center gap-1.5 rounded-md border border-white/15 bg-[#0B0D12] px-3.5 py-2 text-xs font-medium text-[#F1F3F7] hover:border-[#D4AF37] hover:text-[#D4AF37] whitespace-nowrap cursor-pointer"
+            className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-md border border-strong bg-surface-alt px-3.5 py-2 text-xs font-medium text-ink hover:border-accent hover:text-accent whitespace-nowrap cursor-pointer"
           >
             <LogOut className="h-3.5 w-3.5" />
             Sign Out Now
           </button>
         )}
       </div>
-      {savedMsg && <div className="text-[11px] text-emerald-300">{savedMsg}</div>}
+      {savedMsg && <div className="text-[11px] font-medium text-good">{savedMsg}</div>}
     </div>
   );
 }
@@ -321,28 +321,28 @@ export function IdleSessionManager({
   const pct = Math.max(0, Math.min(100, (secondsLeft / effectiveWarningSeconds) * 100));
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
       <div
         role="alertdialog"
         aria-modal="true"
         aria-labelledby="idle-timeout-title"
         aria-describedby="idle-timeout-desc"
-        className="w-full max-w-md rounded-lg border border-[#D4AF37]/45 bg-[#121620] p-6 shadow-2xl space-y-5"
+        className="w-full max-w-md rounded-lg border border-accent/50 bg-surface p-6 shadow-2xl space-y-5"
       >
         <div className="flex items-start gap-3">
-          <div className="rounded-md border border-amber-500/35 bg-amber-500/15 p-2.5 text-amber-300 shrink-0">
+          <div className="rounded-md border border-warn-border bg-warn-soft p-2.5 text-warn shrink-0">
             <ShieldAlert className="h-5 w-5" />
           </div>
           <div className="space-y-1">
-            <div className="font-mono text-[11px] uppercase tracking-wider text-[#D4AF37]">
+            <div className="font-mono text-[11px] uppercase tracking-wider text-accent">
               Session Security Timeout
             </div>
-            <h2 id="idle-timeout-title" className="font-display text-lg font-bold text-[#F1F3F7]">
+            <h2 id="idle-timeout-title" className="font-display text-lg font-bold text-ink">
               Are you still there?
             </h2>
-            <p id="idle-timeout-desc" className="text-xs leading-relaxed text-[#A3ACBE]">
+            <p id="idle-timeout-desc" className="text-xs leading-relaxed text-ink-2">
               No activity has been detected for your{' '}
-              <span className="text-[#F1F3F7] font-medium">
+              <span className="text-ink font-medium">
                 {user.email || (user.piUsername ? `@${user.piUsername}` : user.fullName)}
               </span>{' '}
               session. For account protection, you will be signed out automatically when the countdown expires.
@@ -350,22 +350,22 @@ export function IdleSessionManager({
           </div>
         </div>
 
-        <div className="rounded-md border border-white/10 bg-[#0B0D12] p-4 space-y-3">
+        <div className="rounded-md border border-subtle bg-surface-alt p-4 space-y-3">
           <div className="flex items-center justify-between text-xs">
-            <span className="text-[#9AA3B5]">Automatic Sign-Out In</span>
+            <span className="text-ink-muted">Automatic Sign-Out In</span>
             <span
               aria-live="polite"
               className={`font-mono text-2xl font-bold tabular-nums ${
-                secondsLeft <= 10 ? 'text-red-400' : 'text-[#D4AF37]'
+                secondsLeft <= 10 ? 'text-bad' : 'text-accent'
               }`}
             >
               {formatCountdown(secondsLeft)}
             </span>
           </div>
-          <div className="h-2 w-full overflow-hidden rounded-full bg-white/10">
+          <div className="h-2 w-full overflow-hidden rounded-full bg-subtle">
             <div
               className={`h-full transition-all duration-500 ${
-                secondsLeft <= 10 ? 'bg-red-500' : 'bg-[#D4AF37]'
+                secondsLeft <= 10 ? 'bg-red-500' : 'bg-accent-fill'
               }`}
               style={{ width: `${pct}%` }}
             />
@@ -377,7 +377,7 @@ export function IdleSessionManager({
             type="button"
             disabled={keepingAlive}
             onClick={() => void performLogout('MANUAL')}
-            className="inline-flex items-center justify-center gap-1.5 rounded-md border border-white/15 px-4 py-2 text-xs font-medium text-[#A3ACBE] hover:border-red-500/40 hover:text-red-200 whitespace-nowrap cursor-pointer disabled:opacity-50"
+            className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-md border border-strong px-4 py-2 text-xs font-medium text-ink-2 hover:border-bad-border hover:text-bad whitespace-nowrap cursor-pointer disabled:opacity-50"
           >
             <LogOut className="h-3.5 w-3.5" />
             Sign Out Now
@@ -386,7 +386,7 @@ export function IdleSessionManager({
             type="button"
             disabled={keepingAlive}
             onClick={() => void handleStaySignedIn()}
-            className="inline-flex items-center justify-center gap-1.5 rounded-md bg-[#D4AF37] px-5 py-2 text-xs font-semibold text-[#0B0D12] hover:bg-[#E5C158] whitespace-nowrap cursor-pointer disabled:opacity-50"
+            className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-md bg-accent-fill px-5 py-2 text-xs font-semibold text-[#0B0D12] hover:bg-accent-fill-hover whitespace-nowrap cursor-pointer disabled:opacity-50"
           >
             <ShieldCheck className="h-3.5 w-3.5" />
             {keepingAlive ? 'Extending Session...' : 'Stay Signed In'}

@@ -4,13 +4,33 @@ const ERROR_GUIDANCE: Record<string, string> = {
   API_BACKEND_UNREACHABLE:
     'Unable to reach the commerce API right now. Please check your connection and try again.',
   INTERNAL_SERVER_ERROR:
-    'The server could not complete that request right now. If this deployment was recently updated, ensure database migrations have been applied, then try again.',
+    'The server encountered an unexpected error processing that request. Please retry shortly.',
   INVALID_CREDENTIALS:
     'That email or password did not match our records. Double-check your spelling and try again.',
+  PASSWORD_MISMATCH:
+    'Passwords do not match. Enter the exact same password in both fields.',
+  WEAK_PASSWORD:
+    'Password must be at least 8 characters and include uppercase, lowercase, and a number.',
+  ACCOUNT_LOCKED:
+    'This account is temporarily locked after multiple unsuccessful attempts. Wait a few minutes or reset your password.',
+  INVALID_OR_EXPIRED_RESET_TOKEN:
+    'That password reset token is invalid or has expired. Request a new password reset code to continue.',
   MFA_CODE_REQUIRED:
-    'This account requires a 6-digit authenticator code. Open your authenticator app and enter the current code.',
+    'This account requires a 6-digit authenticator code or an 8-character single-use recovery code.',
+  MFA_REQUIRED:
+    'Two-factor authentication is enabled on this account. Enter your 6-digit authenticator code or a single-use recovery code to finish signing in.',
+  MFA_CODE_REPLAYED:
+    'That authenticator code has already been used. Wait up to 30 seconds for the next code and try again.',
   INVALID_MFA_CODE:
-    'The 6-digit authenticator code was incorrect or expired. Wait for the next code and try again.',
+    'The authenticator or recovery code was incorrect or expired. Wait for the next 6-digit code or use an unused recovery code.',
+  INVALID_RECOVERY_CODE:
+    'That recovery code is invalid or has already been used.',
+  MFA_NOT_ENABLED:
+    'Two-factor authentication is not enabled on this account yet.',
+  MFA_SETUP_REQUIRED:
+    'Generate a 2FA setup secret and scan the QR code before confirming.',
+  MFA_REQUIRED_FOR_MERCHANT:
+    'Merchant accounts require active Two-Factor Authentication and cannot disable 2FA.',
   EMAIL_EXISTS:
     'An account with this email address already exists. Try signing in instead.',
   UNAUTHORIZED:
@@ -23,6 +43,28 @@ const ERROR_GUIDANCE: Record<string, string> = {
     'Some required fields appear incomplete or invalid. Check the highlighted inputs and try again.',
   WEBAUTHN_STEP_UP_REQUIRED:
     'Orders of 100 Pi or more require biometric or hardware passkey confirmation before proceeding.',
+  INVALID_WEBAUTHN_RESPONSE:
+    'The browser did not return a complete passkey credential. If this browser or WebView restricts passkeys (such as some versions of Pi Browser), use Email + Password or open this page in Chrome/Safari.',
+  WEBAUTHN_OPTIONS_ERROR:
+    'Unable to prepare passkey options for this host right now. Use Email + Password sign-in or verify the domain.',
+  WEBAUTHN_CHALLENGE_EXPIRED:
+    'Your passkey prompt expired before completion. Click Sign In with Passkey again to start a fresh prompt.',
+  WEBAUTHN_VERIFICATION_FAILED:
+    'Passkey verification failed for this domain or credential. If you enrolled on another host (for example .workers.dev vs testnet.pi-trade-connect.site), enroll a passkey for this host or sign in with password.',
+  WEBAUTHN_NOT_SUPPORTED:
+    'This browser does not support WebAuthn biometric passkeys. Use Email + Password or Pi Sign-In instead.',
+  REAUTH_REQUIRED:
+    'For account security, re-enter your current password, confirm a 2FA code, or sign in recently before linking or unlinking accounts.',
+  CANNOT_UNLINK_LAST_AUTH_METHOD:
+    'Cannot unlink Pi right now because it is your only sign-in method. Set an account password first so you do not get locked out.',
+  SESSION_MISMATCH:
+    'Your sign-in session changed during the Pi OAuth flow. Start the link request again from Account Settings.',
+  PI_IDENTITY_ALREADY_LINKED:
+    'This Pi account is already linked to another TRADE CONNECT PI user. Accounts cannot be merged automatically.',
+  PI_OAUTH_NOT_CONFIGURED:
+    'Pi OAuth Client ID is not configured on this deployment yet. Use Email + Password sign-in or open in Pi Browser SDK.',
+  INVALID_OAUTH_STATE:
+    'The Pi Sign-In state expired or did not match. Start a fresh Pi Sign-In request.',
   HIGH_VALUE_PAYMENT_BLOCKED:
     'High-value transactions are currently locked until administrator verification and compliance approval are completed.',
   PI_SERVER_API_KEY_MISSING:
@@ -78,6 +120,31 @@ const ERROR_GUIDANCE: Record<string, string> = {
   CONVERSATION_NOT_FOUND:
     'That saved conversation could not be found or belongs to another account.',
 };
+
+export function formatWebAuthnBrowserError(err: unknown): string {
+  const name = err && typeof err === 'object' && 'name' in err ? String((err as { name?: unknown }).name) : '';
+  const raw = err instanceof Error ? err.message : '';
+
+  if (name === 'NotAllowedError') {
+    return 'Passkey prompt was cancelled or timed out by your browser/device. Try again or sign in with your email and password.';
+  }
+  if (name === 'NotSupportedError') {
+    return 'This browser or WebView does not support WebAuthn passkeys ("This Browser Can\'t support this"). Open in Chrome/Safari or use Email + Password sign-in.';
+  }
+  if (name === 'SecurityError') {
+    return 'Passkeys cannot run on this origin or insecure context. Open https://testnet.pi-trade-connect.site or use Email + Password sign-in.';
+  }
+  if (name === 'InvalidStateError') {
+    return 'This device already has a matching passkey registered for this account.';
+  }
+  if (name === 'AbortError') {
+    return 'Passkey request was interrupted. You can retry or use Email + Password sign-in.';
+  }
+  if (raw && /not supported|not available|WebAuthn/i.test(raw)) {
+    return 'This browser does not support WebAuthn passkeys. Please use Email + Password sign-in or open in a supported browser.';
+  }
+  return formatUserError(err, 'Passkey verification did not complete. Try again or use Email + Password sign-in.');
+}
 
 export function formatUserError(err: unknown, fallback = 'Something went wrong. Please try again.'): string {
   if (err instanceof ApiError) {

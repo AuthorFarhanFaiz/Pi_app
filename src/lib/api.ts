@@ -160,9 +160,11 @@ export interface AuthUser {
   hasPassword?: boolean;
   mfaEnabled?: boolean;
   mfaSetupRequired?: boolean;
+  recoveryCodesRemaining?: number;
   piUid?: string | null;
   piUsername?: string | null;
   piWalletAddress?: string | null;
+  piLinkedAt?: string | null;
   merchantId?: string;
   businessName?: string;
   merchantVerificationStatus?: string;

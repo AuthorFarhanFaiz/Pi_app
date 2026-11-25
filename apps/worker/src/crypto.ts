@@ -304,15 +304,135 @@ export async function generateTotpCodeAsync(secret: string, timeStepOffset = 0):
   return String(binary % 1_000_000).padStart(6, '0');
 }
 
-export async function verifyTotpCodeAsync(secret: string, code: string): Promise<boolean> {
-  if (!/^\d{6}$/.test(code)) return false;
+export async function verifyTotpCodeWithStepAsync(
+  secret: string,
+  code: string,
+  lastUsedStep?: number | null
+): Promise<{ valid: boolean; matchedStep: number | null; replayed?: boolean }> {
+  const cleaned = code.trim();
+  if (!/^\d{6}$/.test(cleaned)) {
+    return { valid: false, matchedStep: null };
+  }
+  const baseStep = Math.floor(Date.now() / 1000 / 30);
   for (const offset of [-1, 0, 1]) {
     const expected = await generateTotpCodeAsync(secret, offset);
-    if (constantTimeBytesEqual(encoder.encode(expected), encoder.encode(code))) {
-      return true;
+    if (constantTimeBytesEqual(encoder.encode(expected), encoder.encode(cleaned))) {
+      const matchedStep = baseStep + offset;
+      if (typeof lastUsedStep === 'number' && Number.isFinite(lastUsedStep) && matchedStep <= lastUsedStep) {
+        return { valid: false, matchedStep, replayed: true };
+      }
+      return { valid: true, matchedStep };
     }
   }
-  return false;
+  return { valid: false, matchedStep: null };
+}
+
+export async function verifyTotpCodeAsync(secret: string, code: string): Promise<boolean> {
+  return (await verifyTotpCodeWithStepAsync(secret, code)).valid;
+}
+
+const RECOVERY_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+export interface StoredMfaRecoveryCode {
+  hash: string;
+  usedAt: string | null;
+}
+
+export function normalizeRecoveryCode(raw: string): string {
+  return raw.toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+export function generateMfaRecoveryCodes(count = 10): string[] {
+  const codes: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const bytes = new Uint8Array(8);
+    crypto.getRandomValues(bytes);
+    let raw = '';
+    for (let j = 0; j < 8; j++) {
+      raw += RECOVERY_CODE_ALPHABET[bytes[j] & 31];
+    }
+    codes.push(`${raw.slice(0, 4)}-${raw.slice(4)}`);
+  }
+  return codes;
+}
+
+export async function hashMfaRecoveryCodesAsync(codes: string[]): Promise<StoredMfaRecoveryCode[]> {
+  return Promise.all(
+    codes.map(async (c) => ({
+      hash: await sha256HexAsync(normalizeRecoveryCode(c)),
+      usedAt: null,
+    }))
+  );
+}
+
+export function parseStoredRecoveryCodes(jsonStr: string | null | undefined): StoredMfaRecoveryCode[] {
+  if (!jsonStr) return [];
+  try {
+    const parsed = JSON.parse(jsonStr);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is StoredMfaRecoveryCode =>
+        Boolean(item && typeof item === 'object' && typeof item.hash === 'string')
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function countRemainingRecoveryCodes(jsonStr: string | null | undefined): number {
+  return parseStoredRecoveryCodes(jsonStr).filter((c) => !c.usedAt).length;
+}
+
+export async function consumeMfaRecoveryCodeAsync(
+  jsonStr: string | null | undefined,
+  candidateCode: string
+): Promise<{ valid: boolean; updatedJson: string | null; remaining: number }> {
+  const list = parseStoredRecoveryCodes(jsonStr);
+  const normalized = normalizeRecoveryCode(candidateCode);
+  if (normalized.length !== 8 || list.length === 0) {
+    return { valid: false, updatedJson: null, remaining: list.filter((c) => !c.usedAt).length };
+  }
+  const candidateHash = await sha256HexAsync(normalized);
+  const nowIso = new Date().toISOString();
+  let matchedIndex = -1;
+  for (let i = 0; i < list.length; i++) {
+    if (!list[i].usedAt && (await timingSafeStringEqualAsync(list[i].hash, candidateHash))) {
+      matchedIndex = i;
+      break;
+    }
+  }
+  if (matchedIndex === -1) {
+    return { valid: false, updatedJson: null, remaining: list.filter((c) => !c.usedAt).length };
+  }
+  const updated = list.map((item, idx) => (idx === matchedIndex ? { ...item, usedAt: nowIso } : item));
+  return {
+    valid: true,
+    updatedJson: JSON.stringify(updated),
+    remaining: updated.filter((c) => !c.usedAt).length,
+  };
+}
+
+export async function encryptMfaSecretAsync(
+  secret: string,
+  env: Record<string, unknown>
+): Promise<string> {
+  return encryptSecretAsync(secret, env);
+}
+
+export async function decryptMfaSecretAsync(
+  stored: string | null | undefined,
+  env: Record<string, unknown>
+): Promise<string | null> {
+  if (!stored) return null;
+  const trimmed = stored.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('v1.')) {
+    return decryptSecretAsync(trimmed, env);
+  }
+  if (/^[A-Z2-7=\s]+$/i.test(trimmed)) {
+    return trimmed.toUpperCase().replace(/\s+/g, '');
+  }
+  return null;
 }
 
 export async function generateQrSvgDataUrl(text: string): Promise<string> {
@@ -332,6 +452,11 @@ export function redactSecrets<T extends Record<string, unknown>>(obj: T): Record
     'token',
     'authorization',
     'mfa_secret',
+    'mfa_pending',
+    'recoverycode',
+    'recovery_code',
+    'reset_token',
+    'resettoken',
   ];
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(obj)) {

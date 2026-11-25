@@ -34,7 +34,6 @@ export function AiContextDrawer({
     }
   }, [currentPage, open]);
 
-  // Hide contextual floating button on dedicated AI page to avoid duplicate UI
   if (currentPage === 'ai') return null;
 
   const askQuick = async (textOverride?: string) => {
@@ -50,12 +49,12 @@ export function AiContextDrawer({
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-label="Open TRADE CONNECT AI contextual assistant"
-        className="fixed bottom-20 right-4 md:bottom-6 md:right-6 z-30 inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-[#D4AF37]/50 bg-[#121620] px-3.5 py-2.5 text-xs font-semibold text-[#D4AF37] shadow-xl hover:bg-[#D4AF37] hover:text-[#0B0D12] transition-colors cursor-pointer"
+        className="fixed bottom-20 right-4 md:bottom-6 md:right-6 z-30 inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-accent/50 bg-surface px-3.5 py-2.5 text-xs font-semibold text-accent shadow-xl hover:bg-accent-fill hover:text-[#0B0D12] transition-colors cursor-pointer"
       >
         <Bot className="h-4 w-4 shrink-0" />
         <span>Ask AI</span>
         {messages.length > 0 && (
-          <span className="rounded bg-[#D4AF37]/20 px-1.5 py-0.5 font-mono text-[10px] text-[#F1F3F7]">
+          <span className="rounded bg-accent-soft px-1.5 py-0.5 font-mono text-[10px] text-ink">
             {messages.length}
           </span>
         )}
@@ -67,14 +66,14 @@ export function AiContextDrawer({
             role="dialog"
             aria-modal="true"
             aria-label="TRADE CONNECT AI Contextual Help"
-            className="w-full sm:w-[400px] max-h-[82vh] flex flex-col rounded-t-2xl sm:rounded-xl border border-white/15 bg-[#121620] shadow-2xl overflow-hidden"
+            className="w-full sm:w-[400px] max-h-[82vh] flex flex-col rounded-t-2xl sm:rounded-xl border border-strong bg-surface shadow-2xl overflow-hidden"
           >
-            <div className="flex items-center justify-between border-b border-white/10 bg-[#0B0D12] px-4 py-3">
+            <div className="flex items-center justify-between border-b border-subtle bg-surface-alt px-4 py-3">
               <div>
-                <div className="text-[11px] font-medium text-[#D4AF37]">
+                <div className="text-[11px] font-semibold text-accent">
                   TRADE CONNECT AI · {humanizeRole(user?.role || 'GUEST')}
                 </div>
-                <div className="text-xs font-semibold text-[#F1F3F7]">
+                <div className="text-xs font-semibold text-ink">
                   Contextual Help ({currentPage})
                 </div>
               </div>
@@ -84,7 +83,7 @@ export function AiContextDrawer({
                     type="button"
                     aria-label="Start new AI conversation"
                     onClick={startNewConversation}
-                    className="inline-flex min-h-[34px] items-center gap-1 rounded border border-white/15 px-2 py-1 text-[11px] text-[#D1D7E3] hover:border-[#D4AF37]/50 hover:text-[#D4AF37] cursor-pointer"
+                    className="inline-flex min-h-[34px] items-center gap-1 rounded border border-strong px-2 py-1 text-[11px] text-ink-2 hover:border-accent hover:text-accent cursor-pointer"
                   >
                     <MessageSquarePlus className="h-3 w-3" />
                     New
@@ -96,7 +95,7 @@ export function AiContextDrawer({
                     setOpen(false);
                     onNavigate('ai');
                   }}
-                  className="inline-flex min-h-[34px] items-center gap-1 rounded border border-white/15 px-2.5 py-1 text-[11px] text-[#D1D7E3] hover:border-[#D4AF37]/50 hover:text-[#D4AF37] cursor-pointer"
+                  className="inline-flex min-h-[34px] items-center gap-1 rounded border border-strong px-2.5 py-1 text-[11px] text-ink-2 hover:border-accent hover:text-accent cursor-pointer"
                 >
                   Full View
                   <ArrowUpRight className="h-3 w-3" />
@@ -105,7 +104,7 @@ export function AiContextDrawer({
                   type="button"
                   aria-label="Close contextual AI drawer"
                   onClick={() => setOpen(false)}
-                  className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded text-[#9AA3B5] hover:bg-white/5 hover:text-white cursor-pointer"
+                  className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded text-ink-muted hover:bg-surface-hover hover:text-ink cursor-pointer"
                 >
                   <X className="h-4 w-4" />
                 </button>
@@ -117,7 +116,7 @@ export function AiContextDrawer({
 
               {messages.length === 0 ? (
                 <div className="space-y-3">
-                  <p className="text-xs leading-relaxed text-[#9AA3B5]">
+                  <p className="text-xs leading-relaxed text-ink-muted">
                     Quick read-only guidance for this screen. Pick a prompt or type your question below:
                   </p>
                   <div className="space-y-2">
@@ -127,9 +126,9 @@ export function AiContextDrawer({
                         type="button"
                         disabled={sending}
                         onClick={() => void askQuick(p.prompt)}
-                        className="w-full min-h-[42px] rounded-md border border-white/10 bg-[#0B0D12] px-3 py-2 text-left text-xs text-[#F1F3F7] hover:border-[#D4AF37]/50 cursor-pointer"
+                        className="w-full min-h-[42px] rounded-md border border-subtle bg-surface-alt px-3 py-2 text-left text-xs text-ink hover:border-accent cursor-pointer"
                       >
-                        <span className="text-[10px] text-[#D4AF37] block">{p.category}</span>
+                        <span className="text-[10px] font-semibold text-accent block">{p.category}</span>
                         {p.label}
                       </button>
                     ))}
@@ -141,18 +140,18 @@ export function AiContextDrawer({
                     key={m.id}
                     className={`rounded-lg px-3 py-2.5 text-xs ${
                       m.sender === 'USER'
-                        ? 'ml-8 bg-[#D4AF37] text-[#0B0D12] font-medium'
-                        : 'mr-4 border border-white/10 bg-[#0B0D12] text-[#F1F3F7]'
+                        ? 'ml-8 bg-accent-fill text-[#0B0D12] font-medium'
+                        : 'mr-4 border border-subtle bg-surface-alt text-ink'
                     }`}
                   >
-                    {m.sender === 'USER' ? m.content : <AiMarkdownText content={m.content} />}
+                    {m.sender === 'USER' ? m.content : <AiMarkdownText text={m.content} />}
                   </div>
                 ))
               )}
 
               {sending && (
-                <div className="flex items-center gap-2 text-xs text-[#9AA3B5]">
-                  <Sparkles className="h-3.5 w-3.5 text-[#D4AF37] animate-spin" />
+                <div className="flex items-center gap-2 text-xs text-ink-muted">
+                  <Sparkles className="h-3.5 w-3.5 text-accent animate-spin" />
                   Thinking...
                 </div>
               )}
@@ -163,14 +162,14 @@ export function AiContextDrawer({
                 e.preventDefault();
                 void askQuick();
               }}
-              className="border-t border-white/10 bg-[#0B0D12] p-3 flex items-center gap-2"
+              className="border-t border-subtle bg-surface-alt p-3 flex items-center gap-2"
             >
               <input
                 aria-label="Ask contextual question"
                 placeholder="Ask about this page..."
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
-                className="flex-1 min-h-[40px] rounded-md border border-white/15 bg-[#121620] px-3 py-1.5 text-xs text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
+                className="flex-1 min-h-[40px] rounded-md border border-strong bg-surface px-3 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
               />
               <Button type="submit" size="sm" disabled={sending || !input.trim()}>
                 <Send className="h-3.5 w-3.5" />

@@ -1,6 +1,7 @@
 import { Menu, UserCircle2, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { PrivacyModeToggle } from '../lib/privacy';
+import { ThemeToggle } from '../lib/theme';
 import type { AuthUser, PageRoute } from '../lib/api';
 
 interface NavbarProps {
@@ -59,16 +60,16 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
   };
 
   return (
-    <header className="sticky top-0 z-40 border-b border-white/10 bg-[#0B0D12]/95 backdrop-blur-md">
-      <div className="mx-auto flex h-14 sm:h-16 max-w-7xl items-center justify-between gap-4 px-4 sm:px-6">
+    <header className="sticky top-0 z-40 border-b border-subtle bg-canvas/95 backdrop-blur-md">
+      <div className="mx-auto flex h-14 sm:h-16 max-w-7xl items-center justify-between gap-3 px-4 sm:px-6">
         <button
           type="button"
           onClick={() => handleNav('home')}
-          className="inline-flex items-center gap-2.5 font-display text-base sm:text-lg font-bold tracking-tight text-[#F1F3F7] whitespace-nowrap shrink-0 cursor-pointer"
+          className="inline-flex items-center gap-2.5 font-display text-base sm:text-lg font-bold tracking-tight text-ink whitespace-nowrap shrink-0 cursor-pointer"
         >
           <span
             aria-hidden="true"
-            className="flex h-7 w-7 items-center justify-center rounded-md border border-[#D4AF37]/45 bg-[#D4AF37]/15 font-mono text-xs font-bold text-[#D4AF37]"
+            className="flex h-7 w-7 items-center justify-center rounded-md border border-accent/45 bg-accent-soft font-mono text-xs font-bold text-accent"
           >
             π
           </span>
@@ -76,7 +77,7 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
         </button>
 
         <nav
-          className="hidden lg:flex items-center gap-6 text-sm font-medium text-[#A3ACBE]"
+          className="hidden lg:flex items-center gap-5 text-sm font-medium text-ink-2"
           aria-label="Primary navigation"
         >
           {primaryNav.map((item) => (
@@ -87,8 +88,8 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
               aria-current={currentPage === item.id ? 'page' : undefined}
               className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer py-1 border-b-2 ${
                 currentPage === item.id
-                  ? 'text-[#F1F3F7] border-[#D4AF37]'
-                  : 'border-transparent hover:text-[#F1F3F7]'
+                  ? 'text-ink border-accent font-semibold'
+                  : 'border-transparent hover:text-ink'
               }`}
             >
               {item.label}
@@ -96,7 +97,9 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
           ))}
         </nav>
 
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex items-center gap-2 shrink-0">
+          <ThemeToggle compact />
+
           {user ? (
             <>
               <div className="hidden xl:block">
@@ -106,7 +109,7 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
                 <button
                   type="button"
                   onClick={() => handleNav('transactions')}
-                  className="hidden sm:inline-flex min-h-[38px] items-center justify-center rounded-md border border-white/15 bg-[#121620] px-3 py-1.5 text-xs font-medium text-[#D1D7E3] hover:border-[#D4AF37]/50 hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
+                  className="hidden sm:inline-flex min-h-[38px] items-center justify-center rounded-md border border-strong bg-surface px-3 py-1.5 text-xs font-medium text-ink-2 hover:border-accent hover:text-ink whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   Orders
                 </button>
@@ -115,15 +118,15 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
                 type="button"
                 onClick={() => handleNav('register')}
                 aria-label="Account and security settings"
-                className="hidden sm:inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-md border border-white/15 bg-[#121620] px-3 py-1.5 text-xs font-medium text-[#D1D7E3] hover:border-[#D4AF37]/50 hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
+                className="hidden sm:inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-md border border-strong bg-surface px-3 py-1.5 text-xs font-medium text-ink-2 hover:border-accent hover:text-ink whitespace-nowrap shrink-0 cursor-pointer"
               >
-                <UserCircle2 className="h-3.5 w-3.5 text-[#D4AF37]" />
+                <UserCircle2 className="h-3.5 w-3.5 text-accent" />
                 <span>Account</span>
               </button>
               <button
                 type="button"
                 onClick={() => handleNav(primaryActionPage)}
-                className="inline-flex min-h-[38px] items-center justify-center rounded-md bg-[#D4AF37] px-3.5 sm:px-4 py-1.5 text-xs font-semibold text-[#0B0D12] hover:bg-[#E5C158] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="inline-flex min-h-[38px] items-center justify-center rounded-md bg-accent-fill px-3.5 sm:px-4 py-1.5 text-xs font-semibold text-[#0B0D12] hover:bg-accent-fill-hover transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 {primaryActionLabel}
               </button>
@@ -133,14 +136,14 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
               <button
                 type="button"
                 onClick={() => handleNav('register', 'login')}
-                className="hidden sm:inline-flex min-h-[38px] items-center justify-center rounded-md border border-white/15 bg-[#121620] px-3.5 py-1.5 text-xs font-medium text-[#F1F3F7] hover:border-[#D4AF37]/60 whitespace-nowrap shrink-0 cursor-pointer"
+                className="hidden sm:inline-flex min-h-[38px] items-center justify-center rounded-md border border-strong bg-surface px-3.5 py-1.5 text-xs font-medium text-ink hover:border-accent whitespace-nowrap shrink-0 cursor-pointer"
               >
                 Sign In
               </button>
               <button
                 type="button"
                 onClick={() => handleNav('register')}
-                className="inline-flex min-h-[38px] items-center justify-center rounded-md bg-[#D4AF37] px-3.5 sm:px-4 py-1.5 text-xs font-semibold text-[#0B0D12] hover:bg-[#E5C158] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="inline-flex min-h-[38px] items-center justify-center rounded-md bg-accent-fill px-3.5 sm:px-4 py-1.5 text-xs font-semibold text-[#0B0D12] hover:bg-accent-fill-hover transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 Start Selling
               </button>
@@ -150,7 +153,7 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
           <button
             type="button"
             onClick={() => setDrawerOpen((prev) => !prev)}
-            className="lg:hidden inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded-md border border-white/15 p-2 text-[#F1F3F7] hover:bg-white/5 cursor-pointer"
+            className="lg:hidden inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded-md border border-strong p-2 text-ink hover:bg-surface-hover cursor-pointer"
             aria-label={drawerOpen ? 'Close navigation menu' : 'Open navigation menu'}
             aria-expanded={drawerOpen}
           >
@@ -160,9 +163,14 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
       </div>
 
       {drawerOpen && (
-        <div className="lg:hidden border-t border-white/10 bg-[#10141E] px-4 py-4 max-h-[calc(100vh-3.5rem)] overflow-y-auto space-y-5">
+        <div className="lg:hidden border-t border-subtle bg-surface px-4 py-4 max-h-[calc(100vh-3.5rem)] overflow-y-auto space-y-5 shadow-xl">
+          <div className="flex items-center justify-between gap-2 rounded-lg border border-subtle bg-surface-alt px-3 py-2.5">
+            <span className="text-xs font-medium text-ink-2">Appearance</span>
+            <ThemeToggle />
+          </div>
+
           <div className="space-y-1">
-            <div className="px-2 pb-1 text-[11px] font-medium text-[#7E8799]">Browse &amp; Shop</div>
+            <div className="px-2 pb-1 text-[11px] font-medium text-ink-muted">Browse &amp; Shop</div>
             {[
               { id: 'home' as PageRoute, label: 'Home Overview' },
               { id: 'explore' as PageRoute, label: 'Explore Categories' },
@@ -177,8 +185,8 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
                 onClick={() => handleNav(item.id, item.subTab)}
                 className={`flex min-h-[44px] w-full items-center justify-between rounded-md px-3 text-left text-sm font-medium transition-colors cursor-pointer ${
                   currentPage === item.id && (!item.subTab || item.subTab === 'catalog')
-                    ? 'bg-[#D4AF37]/15 text-[#D4AF37]'
-                    : 'text-[#D1D7E3] hover:bg-white/5 hover:text-white'
+                    ? 'bg-accent-soft text-accent font-semibold'
+                    : 'text-ink-2 hover:bg-surface-hover hover:text-ink'
                 }`}
               >
                 <span>{item.label}</span>
@@ -186,8 +194,8 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
             ))}
           </div>
 
-          <div className="border-t border-white/10 pt-3 space-y-1">
-            <div className="px-2 pb-1 text-[11px] font-medium text-[#7E8799]">Orders, Wallet &amp; Account</div>
+          <div className="border-t border-subtle pt-3 space-y-1">
+            <div className="px-2 pb-1 text-[11px] font-medium text-ink-muted">Orders, Wallet &amp; Account</div>
             {[
               { id: 'transactions' as PageRoute, subTab: 'all', label: 'Orders & Payment Receipts' },
               { id: 'transactions' as PageRoute, subTab: 'favorites', label: 'Saved Pi Wallets' },
@@ -198,15 +206,15 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
                 key={item.label}
                 type="button"
                 onClick={() => handleNav(item.id, item.subTab)}
-                className="flex min-h-[44px] w-full items-center rounded-md px-3 text-left text-sm font-medium text-[#D1D7E3] hover:bg-white/5 hover:text-white cursor-pointer"
+                className="flex min-h-[44px] w-full items-center rounded-md px-3 text-left text-sm font-medium text-ink-2 hover:bg-surface-hover hover:text-ink cursor-pointer"
               >
                 {item.label}
               </button>
             ))}
           </div>
 
-          <div className="border-t border-white/10 pt-3 space-y-1">
-            <div className="px-2 pb-1 text-[11px] font-medium text-[#7E8799]">For Businesses &amp; Developers</div>
+          <div className="border-t border-subtle pt-3 space-y-1">
+            <div className="px-2 pb-1 text-[11px] font-medium text-ink-muted">For Businesses &amp; Developers</div>
             {[
               { id: 'woocommerce' as PageRoute, label: 'WooCommerce Plugin' },
               { id: 'api-docs' as PageRoute, label: 'API & SDK Docs' },
@@ -219,7 +227,7 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
                 key={item.label}
                 type="button"
                 onClick={() => handleNav(item.id)}
-                className="flex min-h-[44px] w-full items-center rounded-md px-3 text-left text-sm font-medium text-[#D1D7E3] hover:bg-white/5 hover:text-white cursor-pointer"
+                className="flex min-h-[44px] w-full items-center rounded-md px-3 text-left text-sm font-medium text-ink-2 hover:bg-surface-hover hover:text-ink cursor-pointer"
               >
                 {item.label}
               </button>
@@ -227,12 +235,12 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
           </div>
 
           {(isMerchant || isAdmin || user) && (
-            <div className="border-t border-white/10 pt-3 space-y-2">
+            <div className="border-t border-subtle pt-3 space-y-2">
               {(isMerchant || isAdmin) && (
                 <button
                   type="button"
                   onClick={() => handleNav('merchant-dashboard')}
-                  className="min-h-[44px] w-full rounded-md bg-[#D4AF37] px-4 py-2.5 text-center text-xs font-semibold text-[#0B0D12]"
+                  className="min-h-[44px] w-full rounded-md bg-accent-fill px-4 py-2.5 text-center text-xs font-semibold text-[#0B0D12]"
                 >
                   Open Merchant Portal
                 </button>
@@ -241,7 +249,7 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
                 <button
                   type="button"
                   onClick={() => handleNav('admin')}
-                  className="min-h-[44px] w-full rounded-md border border-[#D4AF37]/45 bg-[#D4AF37]/10 px-4 py-2.5 text-center text-xs font-semibold text-[#D4AF37]"
+                  className="min-h-[44px] w-full rounded-md border border-accent/45 bg-accent-soft px-4 py-2.5 text-center text-xs font-semibold text-accent"
                 >
                   Open Admin Console
                 </button>

@@ -57,7 +57,7 @@ export function GuidanceBanner({
         <button
           type="button"
           onClick={handleRestore}
-          className="inline-flex items-center gap-1.5 text-xs font-medium text-[#9AA3B5] hover:text-[#D4AF37] cursor-pointer"
+          className="inline-flex items-center gap-1.5 text-xs font-medium text-ink-muted hover:text-accent cursor-pointer"
         >
           <HelpCircle className="h-3.5 w-3.5" />
           <span>Show quick guide</span>
@@ -69,19 +69,19 @@ export function GuidanceBanner({
   return (
     <section
       aria-label={title}
-      className="rounded-lg border border-white/10 bg-[#121620] p-4 sm:p-5 space-y-3"
+      className="rounded-lg border border-subtle bg-surface p-4 sm:p-5 space-y-3"
     >
       <div className="flex items-start justify-between gap-3">
         <div className="space-y-0.5">
-          <div className="text-xs font-semibold text-[#D4AF37]">Quick Guide</div>
-          <h2 className="font-display text-base font-semibold text-[#F1F3F7]">{title}</h2>
-          <p className="text-xs text-[#9AA3B5]">{description}</p>
+          <div className="text-xs font-semibold text-accent">Quick Guide</div>
+          <h2 className="font-display text-base font-semibold text-ink">{title}</h2>
+          <p className="text-xs text-ink-muted">{description}</p>
         </div>
         <button
           type="button"
           onClick={handleDismiss}
           aria-label="Hide quick guide"
-          className="inline-flex min-h-[32px] items-center gap-1 rounded px-2 py-1 text-xs text-[#9AA3B5] hover:bg-white/5 hover:text-[#F1F3F7] cursor-pointer shrink-0"
+          className="inline-flex min-h-[32px] items-center gap-1 rounded px-2 py-1 text-xs text-ink-muted hover:bg-surface-hover hover:text-ink cursor-pointer shrink-0"
         >
           <X className="h-3.5 w-3.5" />
           <span>Hide</span>
@@ -90,16 +90,16 @@ export function GuidanceBanner({
 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         {steps.map((step, index) => (
-          <div key={step.title} className="rounded-md border border-white/10 bg-[#0B0D12] p-3.5 space-y-1.5">
-            <div className="font-mono text-[11px] font-semibold text-[#D4AF37]">
+          <div key={step.title} className="rounded-md border border-subtle bg-surface-alt p-3.5 space-y-1.5">
+            <div className="font-mono text-[11px] font-semibold text-accent">
               0{index + 1}. {step.title}
             </div>
-            <p className="text-xs leading-relaxed text-[#A3ACBE]">{step.detail}</p>
+            <p className="text-xs leading-relaxed text-ink-2">{step.detail}</p>
             {step.page && step.actionLabel && onNavigate && (
               <button
                 type="button"
                 onClick={() => onNavigate(step.page!, step.subTab)}
-                className="pt-0.5 text-xs font-semibold text-[#D4AF37] hover:underline cursor-pointer"
+                className="pt-0.5 text-xs font-semibold text-accent hover:underline cursor-pointer"
               >
                 {step.actionLabel} &rarr;
               </button>

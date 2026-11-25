@@ -12,10 +12,16 @@ import {
 import { normalizePublicEmail, UserRole } from '../../../../packages/shared/src/types.ts';
 import {
   base64ToUint8Array,
+  consumeMfaRecoveryCodeAsync,
+  countRemainingRecoveryCodes,
+  decryptMfaSecretAsync,
   generateId,
   generateOpaqueToken,
+  hmacSha256HexAsync,
   sha256HexAsync,
+  timingSafeStringEqualAsync,
   uint8ArrayToBase64,
+  verifyTotpCodeWithStepAsync,
 } from '../crypto.ts';
 import {
   buildAuditInsertStatement,
@@ -28,14 +34,30 @@ import {
 } from '../security.ts';
 import type { WorkerEnv, WorkerVariables } from '../types.ts';
 
+function safeParseTransports(raw: string | null | undefined): AuthenticatorTransport[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed.filter((t) => typeof t === 'string') as AuthenticatorTransport[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function isHostCompatibleWithRpId(hostname: string, rpId: string): boolean {
+  const h = hostname.toLowerCase();
+  const r = rpId.toLowerCase();
+  return h === r || h.endsWith(`.${r}`);
+}
+
 function resolveWebAuthnContext(
   headers: Headers,
   url: string,
   env: Partial<WorkerEnv>,
-  runtimeCfg: { webauthnOrigin: string | null; webauthnRpId: string | null }
-): { rpName: string; rpID: string; expectedOrigin: string } {
+  runtimeCfg: { isProduction: boolean; allowedOrigins: string[]; webauthnOrigin: string | null; webauthnRpId: string | null }
+): { rpName: string; rpID: string; primaryOrigin: string; expectedOrigins: string[] } {
   const rpName = 'PI TRADE CONNECT';
-  const originHeader = headers.get('origin') || '';
+  const originHeader = (headers.get('origin') || '').trim();
   const forwardedProto = headers.get('x-forwarded-proto')?.split(',')[0]?.trim() || '';
   const forwardedHost = headers.get('x-forwarded-host')?.split(',')[0]?.trim() || '';
   const parsedReqUrl = (() => {
@@ -46,33 +68,86 @@ function resolveWebAuthnContext(
     }
   })();
   const host = forwardedHost || headers.get('host') || parsedReqUrl?.host || 'localhost:3000';
-  const proto = forwardedProto || (parsedReqUrl?.protocol.replace(':', '') || 'https');
+  const proto = forwardedProto || parsedReqUrl?.protocol.replace(':', '') || 'https';
+  const fallbackRequestOrigin = `${proto}://${host}`;
 
-  const hasExplicitConfig = Boolean(
-    (typeof env.WEBAUTHN_ORIGIN === 'string' && env.WEBAUTHN_ORIGIN.trim()) ||
-      (typeof env.APP_URL === 'string' && env.APP_URL.trim())
-  );
-
-  const expectedOrigin =
-    (typeof env.WEBAUTHN_ORIGIN === 'string' && env.WEBAUTHN_ORIGIN.trim()) ||
-    (hasExplicitConfig && runtimeCfg.webauthnOrigin ? runtimeCfg.webauthnOrigin : '') ||
-    originHeader ||
-    `${proto}://${host}`;
-
-  let rpID =
-    (typeof env.WEBAUTHN_RP_ID === 'string' && env.WEBAUTHN_RP_ID.trim()) ||
-    (hasExplicitConfig && runtimeCfg.webauthnRpId ? runtimeCfg.webauthnRpId : '') ||
-    '';
-
-  if (!rpID) {
-    try {
-      rpID = new URL(expectedOrigin).hostname;
-    } catch {
-      rpID = host.split(':')[0] || 'localhost';
-    }
+  const allowedSet = new Set<string>();
+  for (const o of runtimeCfg.allowedOrigins || []) {
+    if (o) allowedSet.add(o);
+  }
+  const envOrigin = typeof env.WEBAUTHN_ORIGIN === 'string' ? env.WEBAUTHN_ORIGIN.trim() : '';
+  const envAppUrl = typeof env.APP_URL === 'string' ? env.APP_URL.trim() : '';
+  if (envOrigin) allowedSet.add(envOrigin);
+  if (envAppUrl) allowedSet.add(envAppUrl);
+  if (runtimeCfg.webauthnOrigin) allowedSet.add(runtimeCfg.webauthnOrigin);
+  if (!runtimeCfg.isProduction) {
+    if (originHeader) allowedSet.add(originHeader);
+    allowedSet.add(fallbackRequestOrigin);
   }
 
-  return { rpName, rpID, expectedOrigin };
+  let primaryOrigin = envOrigin || runtimeCfg.webauthnOrigin || fallbackRequestOrigin;
+  if (originHeader && allowedSet.has(originHeader)) {
+    primaryOrigin = originHeader;
+  } else if (!envOrigin && fallbackRequestOrigin && allowedSet.has(fallbackRequestOrigin)) {
+    primaryOrigin = fallbackRequestOrigin;
+  }
+
+  let primaryHostname = host.split(':')[0] || 'localhost';
+  try {
+    primaryHostname = new URL(primaryOrigin).hostname;
+  } catch {
+    // Keep host fallback
+  }
+
+  const configuredRpId =
+    (typeof env.WEBAUTHN_RP_ID === 'string' && env.WEBAUTHN_RP_ID.trim()) ||
+    runtimeCfg.webauthnRpId ||
+    '';
+
+  const rpID =
+    configuredRpId && isHostCompatibleWithRpId(primaryHostname, configuredRpId)
+      ? configuredRpId
+      : primaryHostname;
+
+  const expectedOrigins = Array.from(new Set([primaryOrigin, ...allowedSet].filter(Boolean)));
+  return { rpName, rpID, primaryOrigin, expectedOrigins };
+}
+
+function getWebAuthnCredentialId(raw: Record<string, unknown>): string {
+  const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+  if (id) return id;
+  const rawId = typeof raw.rawId === 'string' ? raw.rawId.trim() : '';
+  return rawId;
+}
+
+async function createPasskeyMfaPendingTokenAsync(
+  userId: string,
+  credId: string,
+  sessionSecret: string
+): Promise<string> {
+  const nonce = generateOpaqueToken(16);
+  const exp = Math.floor(Date.now() / 1000) + 300;
+  const payload = `${userId}.${credId}.${exp}.${nonce}`;
+  const sig = await hmacSha256HexAsync(sessionSecret, `pmfa:${payload}`);
+  return `${payload}.${sig}`;
+}
+
+async function verifyPasskeyMfaPendingTokenAsync(
+  token: string,
+  sessionSecret: string
+): Promise<{ valid: boolean; userId?: string; credId?: string }> {
+  const parts = token.split('.');
+  if (parts.length !== 5) return { valid: false };
+  const [userId, credId, expRaw, nonce, sig] = parts;
+  const exp = Number(expRaw);
+  if (!userId || !credId || !nonce || !sig || !Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) {
+    return { valid: false };
+  }
+  const expectedSig = await hmacSha256HexAsync(sessionSecret, `pmfa:${userId}.${credId}.${expRaw}.${nonce}`);
+  if (!(await timingSafeStringEqualAsync(sig, expectedSig))) {
+    return { valid: false };
+  }
+  return { valid: true, userId, credId };
 }
 
 export function createWebAuthnRoutes() {
@@ -100,7 +175,7 @@ export function createWebAuthnRoutes() {
         .bind(auth.sessionId)
         .first<{ webauthn_verified_at: string | null }>();
       if (sess?.webauthn_verified_at) {
-        const verifiedMs = new Date(sess.webauthn_verified_at.replace(' ', 'T') + 'Z').getTime();
+        const verifiedMs = new Date(`${sess.webauthn_verified_at.replace(' ', 'T')}Z`).getTime();
         const validUntilMs = verifiedMs + 15 * 60 * 1000;
         if (Number.isFinite(verifiedMs) && validUntilMs > Date.now()) {
           stepUpActive = true;
@@ -152,48 +227,60 @@ export function createWebAuthnRoutes() {
   });
 
   app.post('/register/options', webauthnLimiter, requireAuth, async (c) => {
-    const db = c.env.DB;
-    const auth = c.get('auth')!;
-    const existingRes = await db
-      .prepare('SELECT credential_id, transports_json FROM webauthn_credentials WHERE user_id = ?')
-      .bind(auth.userId)
-      .all<{ credential_id: string; transports_json: string }>();
+    try {
+      const db = c.env.DB;
+      const auth = c.get('auth')!;
+      const existingRes = await db
+        .prepare('SELECT credential_id, transports_json FROM webauthn_credentials WHERE user_id = ?')
+        .bind(auth.userId)
+        .all<{ credential_id: string; transports_json: string }>();
 
-    const { rpName, rpID, expectedOrigin } = resolveWebAuthnContext(
-      c.req.raw.headers,
-      c.req.url,
-      c.env,
-      c.get('runtimeConfig')
-    );
+      const { rpName, rpID, primaryOrigin } = resolveWebAuthnContext(
+        c.req.raw.headers,
+        c.req.url,
+        c.env,
+        c.get('runtimeConfig')
+      );
 
-    const userIdBytes = new TextEncoder().encode(auth.userId);
-    const options = await generateRegistrationOptions({
-      rpName,
-      rpID,
-      userName: auth.email || (auth.piUsername ? `@${auth.piUsername}` : auth.userId),
-      userID: new Uint8Array(userIdBytes.buffer.slice(userIdBytes.byteOffset, userIdBytes.byteOffset + userIdBytes.byteLength)) as Uint8Array<ArrayBuffer>,
-      userDisplayName: auth.fullName,
-      attestationType: 'none',
-      excludeCredentials: (existingRes.results || []).map((cr) => ({
-        id: cr.credential_id,
-        transports: JSON.parse(cr.transports_json || '[]') as AuthenticatorTransport[],
-      })),
-      authenticatorSelection: {
-        residentKey: 'preferred',
-        userVerification: 'required',
-      },
-    });
+      const userIdBytes = new TextEncoder().encode(auth.userId);
+      const options = await generateRegistrationOptions({
+        rpName,
+        rpID,
+        userName: auth.email || (auth.piUsername ? `@${auth.piUsername}` : auth.userId),
+        userID: new Uint8Array(
+          userIdBytes.buffer.slice(userIdBytes.byteOffset, userIdBytes.byteOffset + userIdBytes.byteLength)
+        ) as Uint8Array<ArrayBuffer>,
+        userDisplayName: auth.fullName,
+        attestationType: 'none',
+        excludeCredentials: (existingRes.results || []).map((cr) => ({
+          id: cr.credential_id,
+          transports: safeParseTransports(cr.transports_json),
+        })),
+        authenticatorSelection: {
+          residentKey: 'preferred',
+          userVerification: 'required',
+        },
+      });
 
-    const challengeId = generateId('wac');
-    await db
-      .prepare(
-        `INSERT INTO webauthn_challenges (id, user_id, challenge, flow_type, rp_id, expected_origin, expires_at)
-         VALUES (?, ?, ?, 'REGISTRATION', ?, ?, datetime('now', '+5 minutes'))`
-      )
-      .bind(challengeId, auth.userId, options.challenge, rpID, expectedOrigin)
-      .run();
+      const challengeId = generateId('wac');
+      await db
+        .prepare(
+          `INSERT INTO webauthn_challenges (id, user_id, challenge, flow_type, rp_id, expected_origin, expires_at)
+           VALUES (?, ?, ?, 'REGISTRATION', ?, ?, datetime('now', '+5 minutes'))`
+        )
+        .bind(challengeId, auth.userId, options.challenge, rpID, primaryOrigin)
+        .run();
 
-    return c.json({ challengeId, options });
+      return c.json({ challengeId, options });
+    } catch (err) {
+      return c.json(
+        {
+          error: 'WEBAUTHN_OPTIONS_ERROR',
+          message: err instanceof Error ? err.message : 'Unable to prepare biometric passkey registration options.',
+        },
+        400
+      );
+    }
   });
 
   app.post('/register/verify', webauthnLimiter, requireAuth, async (c) => {
@@ -206,6 +293,17 @@ export function createWebAuthnRoutes() {
     const parsed = schema.safeParse(body);
     if (!parsed.success) {
       return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+    }
+
+    const credIdInput = getWebAuthnCredentialId(parsed.data.response);
+    if (!credIdInput) {
+      return c.json(
+        {
+          error: 'INVALID_WEBAUTHN_RESPONSE',
+          message: 'Passkey registration response was incomplete. Please try enrolling again.',
+        },
+        400
+      );
     }
 
     const db = c.env.DB;
@@ -228,11 +326,14 @@ export function createWebAuthnRoutes() {
 
     await db.prepare('DELETE FROM webauthn_challenges WHERE id = ?').bind(chal.id).run();
 
+    const ctx = resolveWebAuthnContext(c.req.raw.headers, c.req.url, c.env, c.get('runtimeConfig'));
+    const allowedOriginsForCheck = Array.from(new Set([chal.expected_origin, ...ctx.expectedOrigins]));
+
     try {
       const verification = await verifyRegistrationResponse({
         response: parsed.data.response as unknown as RegistrationResponseJSON,
         expectedChallenge: chal.challenge,
-        expectedOrigin: chal.expected_origin,
+        expectedOrigin: allowedOriginsForCheck,
         expectedRPID: chal.rp_id,
         requireUserVerification: true,
       });
@@ -309,158 +410,369 @@ export function createWebAuthnRoutes() {
   });
 
   app.post('/login/options', webauthnLimiter, async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    const parsed = z.object({ email: z.string().email().optional().or(z.literal('')) }).safeParse(body);
-    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
+    try {
+      const body = await c.req.json().catch(() => ({}));
+      const parsed = z.object({ email: z.string().email().optional().or(z.literal('')) }).safeParse(body);
+      if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
 
-    const db = c.env.DB;
-    const { rpID, expectedOrigin } = resolveWebAuthnContext(
-      c.req.raw.headers,
-      c.req.url,
-      c.env,
-      c.get('runtimeConfig')
-    );
+      const db = c.env.DB;
+      const { rpID, primaryOrigin } = resolveWebAuthnContext(
+        c.req.raw.headers,
+        c.req.url,
+        c.env,
+        c.get('runtimeConfig')
+      );
 
-    let userId: string | null = null;
-    let allowCredentials: Array<{ id: string; transports?: AuthenticatorTransport[] }> | undefined;
+      let userId: string | null = null;
+      let allowCredentials: Array<{ id: string; transports?: AuthenticatorTransport[] }> | undefined;
 
-    if (parsed.data.email) {
-      const user = await db
-        .prepare('SELECT id, status FROM users WHERE email = ?')
-        .bind(parsed.data.email.trim().toLowerCase())
-        .first<{ id: string; status: string }>();
+      if (parsed.data.email) {
+        const user = await db
+          .prepare('SELECT id, status FROM users WHERE email = ?')
+          .bind(parsed.data.email.trim().toLowerCase())
+          .first<{ id: string; status: string }>();
 
-      if (!user || user.status !== 'ACTIVE') {
-        return c.json({ error: 'USER_NOT_FOUND', message: 'No active account found for that email.' }, 404);
+        if (!user || user.status !== 'ACTIVE') {
+          return c.json({ error: 'USER_NOT_FOUND', message: 'No active account found for that email.' }, 404);
+        }
+
+        const credsRes = await db
+          .prepare('SELECT credential_id, transports_json FROM webauthn_credentials WHERE user_id = ?')
+          .bind(user.id)
+          .all<{ credential_id: string; transports_json: string }>();
+        const creds = credsRes.results || [];
+
+        if (creds.length === 0) {
+          return c.json(
+            {
+              error: 'NO_WEBAUTHN_CREDENTIALS',
+              message: 'This account has no enrolled biometric passkeys yet. Sign in with password first and enroll a passkey.',
+            },
+            400
+          );
+        }
+
+        userId = user.id;
+        allowCredentials = creds.map((cr) => ({
+          id: cr.credential_id,
+          transports: safeParseTransports(cr.transports_json),
+        }));
       }
 
-      const credsRes = await db
-        .prepare('SELECT credential_id, transports_json FROM webauthn_credentials WHERE user_id = ?')
-        .bind(user.id)
-        .all<{ credential_id: string; transports_json: string }>();
-      const creds = credsRes.results || [];
+      const options = await generateAuthenticationOptions({
+        rpID,
+        allowCredentials,
+        userVerification: 'required',
+      });
 
-      if (creds.length === 0) {
-        return c.json(
-          {
-            error: 'NO_WEBAUTHN_CREDENTIALS',
-            message: 'This account has no enrolled biometric passkeys yet. Sign in with password first and enroll a passkey.',
-          },
-          400
-        );
-      }
+      const challengeId = generateId('wac');
+      await db
+        .prepare(
+          `INSERT INTO webauthn_challenges (id, user_id, challenge, flow_type, rp_id, expected_origin, expires_at)
+           VALUES (?, ?, ?, 'SESSION_AUTH', ?, ?, datetime('now', '+5 minutes'))`
+        )
+        .bind(challengeId, userId, options.challenge, rpID, primaryOrigin)
+        .run();
 
-      userId = user.id;
-      allowCredentials = creds.map((cr) => ({
-        id: cr.credential_id,
-        transports: JSON.parse(cr.transports_json || '[]') as AuthenticatorTransport[],
-      }));
+      return c.json({ challengeId, options });
+    } catch (err) {
+      return c.json(
+        {
+          error: 'WEBAUTHN_OPTIONS_ERROR',
+          message: err instanceof Error ? err.message : 'Unable to start passkey authentication.',
+        },
+        400
+      );
     }
-
-    const options = await generateAuthenticationOptions({
-      rpID,
-      allowCredentials,
-      userVerification: 'required',
-    });
-
-    const challengeId = generateId('wac');
-    await db
-      .prepare(
-        `INSERT INTO webauthn_challenges (id, user_id, challenge, flow_type, rp_id, expected_origin, expires_at)
-         VALUES (?, ?, ?, 'SESSION_AUTH', ?, ?, datetime('now', '+5 minutes'))`
-      )
-      .bind(challengeId, userId, options.challenge, rpID, expectedOrigin)
-      .run();
-
-    return c.json({ challengeId, options });
   });
 
   app.post('/login/verify', webauthnLimiter, async (c) => {
     const body = await c.req.json().catch(() => null);
     const parsed = z
       .object({
-        challengeId: z.string().min(6),
-        response: z.record(z.string(), z.unknown()),
+        challengeId: z.string().min(6).optional(),
+        response: z.record(z.string(), z.unknown()).optional(),
+        mfaChallengeToken: z.string().min(16).optional(),
+        mfaCode: z.string().trim().optional(),
+        recoveryCode: z.string().trim().optional(),
       })
       .safeParse(body);
-    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
+
+    if (!parsed.success) {
+      return c.json({ error: 'VALIDATION_ERROR', message: 'Invalid passkey sign-in payload.' }, 400);
+    }
 
     const db = c.env.DB;
-    const chal = await db
-      .prepare(
-        `SELECT * FROM webauthn_challenges
-         WHERE id = ? AND flow_type = 'SESSION_AUTH' AND datetime(expires_at) > datetime('now')`
-      )
-      .bind(parsed.data.challengeId)
-      .first<{ id: string; user_id: string | null; challenge: string; rp_id: string; expected_origin: string }>();
+    const cfg = c.get('runtimeConfig');
+    const ip = getClientIp(c.req.raw.headers);
 
-    if (!chal) {
-      return c.json({ error: 'CHALLENGE_EXPIRED_OR_INVALID' }, 400);
+    type CredJoinRow = {
+      id: string;
+      user_id: string;
+      credential_id: string;
+      public_key_b64: string;
+      counter: number;
+      transports_json: string;
+      email: string | null;
+      full_name: string;
+      role: UserRole;
+      status: string;
+      locked_until: string | null;
+      email_verified: number;
+      mfa_enabled: number;
+      mfa_secret: string | null;
+      mfa_last_used_step: number | null;
+      mfa_recovery_codes_json: string | null;
+      pi_uid: string | null;
+      pi_username: string | null;
+      pi_wallet_address: string | null;
+      has_password: number;
+      merchant_id: string | null;
+    };
+
+    let credRow: CredJoinRow | null = null;
+    let newCounterToSave: number | null = null;
+
+    if (parsed.data.mfaChallengeToken) {
+      const mfaTicket = await verifyPasskeyMfaPendingTokenAsync(parsed.data.mfaChallengeToken, cfg.sessionSecret);
+      if (!mfaTicket.valid || !mfaTicket.userId || !mfaTicket.credId) {
+        return c.json(
+          { error: 'CHALLENGE_EXPIRED_OR_INVALID', message: 'Passkey verification expired. Please tap your passkey again.' },
+          401
+        );
+      }
+
+      const consumeHash = await sha256HexAsync(parsed.data.mfaChallengeToken);
+      const consumeRes = await db
+        .prepare(
+          `INSERT OR IGNORE INTO idempotency_keys (idempotency_key, scope, response_status, response_body_json)
+           VALUES (?, 'webauthn_mfa_ticket', 200, '{}')`
+        )
+        .bind(`wa_mfa:${consumeHash}`)
+        .run();
+
+      if ((consumeRes.meta?.changes || 0) === 0) {
+        return c.json(
+          { error: 'CHALLENGE_EXPIRED_OR_INVALID', message: 'Passkey verification already used. Please tap your passkey again.' },
+          401
+        );
+      }
+
+      credRow = await db
+        .prepare(
+          `SELECT wc.*, u.email, u.full_name, u.role, u.status, u.locked_until, u.email_verified,
+                  u.mfa_enabled, u.mfa_secret, u.mfa_last_used_step, u.mfa_recovery_codes_json,
+                  u.pi_uid, u.pi_username, u.pi_wallet_address, (u.password_hash IS NOT NULL AND u.password_hash != '') as has_password,
+                  m.id as merchant_id
+           FROM webauthn_credentials wc
+           JOIN users u ON u.id = wc.user_id
+           LEFT JOIN merchants m ON m.user_id = u.id
+           WHERE wc.id = ? AND wc.user_id = ?`
+        )
+        .bind(mfaTicket.credId, mfaTicket.userId)
+        .first<CredJoinRow>();
+
+      if (!credRow || credRow.status !== 'ACTIVE') {
+        return c.json({ error: 'INVALID_WEBAUTHN_CREDENTIAL', message: 'Biometric passkey not recognized.' }, 401);
+      }
+    } else {
+      if (!parsed.data.challengeId || !parsed.data.response) {
+        return c.json({ error: 'VALIDATION_ERROR', message: 'Missing passkey challenge or device assertion.' }, 400);
+      }
+
+      const incomingCredId = getWebAuthnCredentialId(parsed.data.response);
+      if (!incomingCredId) {
+        return c.json(
+          {
+            error: 'INVALID_WEBAUTHN_RESPONSE',
+            message: 'Browser returned an incomplete biometric credential response. Please try again.',
+          },
+          400
+        );
+      }
+
+      const chal = await db
+        .prepare(
+          `SELECT * FROM webauthn_challenges
+           WHERE id = ? AND flow_type = 'SESSION_AUTH' AND datetime(expires_at) > datetime('now')`
+        )
+        .bind(parsed.data.challengeId)
+        .first<{ id: string; user_id: string | null; challenge: string; rp_id: string; expected_origin: string }>();
+
+      if (!chal) {
+        return c.json(
+          { error: 'CHALLENGE_EXPIRED_OR_INVALID', message: 'Biometric sign-in challenge expired. Please try again.' },
+          400
+        );
+      }
+      await db.prepare('DELETE FROM webauthn_challenges WHERE id = ?').bind(chal.id).run();
+
+      credRow = await db
+        .prepare(
+          `SELECT wc.*, u.email, u.full_name, u.role, u.status, u.locked_until, u.email_verified,
+                  u.mfa_enabled, u.mfa_secret, u.mfa_last_used_step, u.mfa_recovery_codes_json,
+                  u.pi_uid, u.pi_username, u.pi_wallet_address, (u.password_hash IS NOT NULL AND u.password_hash != '') as has_password,
+                  m.id as merchant_id
+           FROM webauthn_credentials wc
+           JOIN users u ON u.id = wc.user_id
+           LEFT JOIN merchants m ON m.user_id = u.id
+           WHERE wc.credential_id = ?`
+        )
+        .bind(incomingCredId)
+        .first<CredJoinRow>();
+
+      if (!credRow || credRow.status !== 'ACTIVE' || (chal.user_id && chal.user_id !== credRow.user_id)) {
+        return c.json({ error: 'INVALID_WEBAUTHN_CREDENTIAL', message: 'No matching active passkey found on this account.' }, 401);
+      }
+
+      if (credRow.locked_until && new Date(credRow.locked_until).getTime() > Date.now()) {
+        return c.json(
+          {
+            error: 'ACCOUNT_TEMPORARILY_LOCKED',
+            message: 'Too many failed attempts. Please wait 15 minutes before trying again.',
+          },
+          429
+        );
+      }
+
+      try {
+        const pubBytes = base64ToUint8Array(credRow.public_key_b64);
+        const ctx = resolveWebAuthnContext(c.req.raw.headers, c.req.url, c.env, cfg);
+        const expectedOrigins = Array.from(new Set([chal.expected_origin, ...ctx.expectedOrigins]));
+        const verification = await verifyAuthenticationResponse({
+          response: parsed.data.response as unknown as AuthenticationResponseJSON,
+          expectedChallenge: chal.challenge,
+          expectedOrigin: expectedOrigins,
+          expectedRPID: chal.rp_id,
+          requireUserVerification: true,
+          credential: {
+            id: credRow.credential_id,
+            publicKey: new Uint8Array(
+              pubBytes.buffer.slice(pubBytes.byteOffset, pubBytes.byteOffset + pubBytes.byteLength)
+            ) as Uint8Array<ArrayBuffer>,
+            counter: credRow.counter,
+            transports: safeParseTransports(credRow.transports_json),
+          },
+        });
+
+        if (!verification.verified) {
+          return c.json({ error: 'WEBAUTHN_AUTH_FAILED', message: 'Biometric passkey verification failed.' }, 401);
+        }
+        newCounterToSave = verification.authenticationInfo.newCounter;
+      } catch (err) {
+        return c.json(
+          {
+            error: 'WEBAUTHN_AUTH_ERROR',
+            message: err instanceof Error ? err.message : 'Biometric authentication failed',
+          },
+          401
+        );
+      }
     }
-    await db.prepare('DELETE FROM webauthn_challenges WHERE id = ?').bind(chal.id).run();
 
-    const authResp = parsed.data.response as unknown as AuthenticationResponseJSON;
-    const credRow = await db
-      .prepare(
-        `SELECT wc.*, u.email, u.full_name, u.role, u.status, u.email_verified, u.mfa_enabled,
-                u.pi_uid, u.pi_username, u.pi_wallet_address, (u.password_hash IS NOT NULL AND u.password_hash != '') as has_password,
-                m.id as merchant_id
-         FROM webauthn_credentials wc
-         JOIN users u ON u.id = wc.user_id
-         LEFT JOIN merchants m ON m.user_id = u.id
-         WHERE wc.credential_id = ?`
-      )
-      .bind(authResp.id)
-      .first<{
-        id: string;
-        user_id: string;
-        credential_id: string;
-        public_key_b64: string;
-        counter: number;
-        transports_json: string;
-        email: string | null;
-        full_name: string;
-        role: UserRole;
-        status: string;
-        email_verified: number;
-        mfa_enabled: number;
-        pi_uid: string | null;
-        pi_username: string | null;
-        pi_wallet_address: string | null;
-        has_password: number;
-        merchant_id: string | null;
-      }>();
+    if (credRow.locked_until && new Date(credRow.locked_until).getTime() > Date.now()) {
+      return c.json(
+        {
+          error: 'ACCOUNT_TEMPORARILY_LOCKED',
+          message: 'Too many failed attempts. Please wait 15 minutes before trying again.',
+        },
+        429
+      );
+    }
 
-    if (!credRow || credRow.status !== 'ACTIVE' || (chal.user_id && chal.user_id !== credRow.user_id)) {
-      return c.json({ error: 'INVALID_WEBAUTHN_CREDENTIAL' }, 401);
+    // Second-factor enforcement when 2FA is enabled: passkey does NOT silently bypass 2FA
+    let updatedMfaStep: number | null = null;
+    let updatedRecoveryJson: string | null = null;
+    let remainingCodes = countRemainingRecoveryCodes(credRow.mfa_recovery_codes_json);
+
+    if (credRow.mfa_enabled && credRow.mfa_secret) {
+      const mfaInput = parsed.data.mfaCode?.trim() || '';
+      const recInput = parsed.data.recoveryCode?.trim() || '';
+      let secondFactorOk = false;
+
+      if (mfaInput) {
+        if (/^\d{6}$/.test(mfaInput)) {
+          const plainSecret = await decryptMfaSecretAsync(credRow.mfa_secret, c.env);
+          if (plainSecret) {
+            const check = await verifyTotpCodeWithStepAsync(plainSecret, mfaInput, credRow.mfa_last_used_step);
+            if (check.valid && check.matchedStep !== null) {
+              secondFactorOk = true;
+              updatedMfaStep = check.matchedStep;
+            }
+          }
+        } else {
+          const rec = await consumeMfaRecoveryCodeAsync(credRow.mfa_recovery_codes_json, mfaInput);
+          if (rec.valid) {
+            secondFactorOk = true;
+            updatedRecoveryJson = rec.updatedJson;
+            remainingCodes = rec.remaining;
+          }
+        }
+      } else if (recInput) {
+        const rec = await consumeMfaRecoveryCodeAsync(credRow.mfa_recovery_codes_json, recInput);
+        if (rec.valid) {
+          secondFactorOk = true;
+          updatedRecoveryJson = rec.updatedJson;
+          remainingCodes = rec.remaining;
+        }
+      }
+
+      if (!secondFactorOk) {
+        if (newCounterToSave !== null) {
+          await db
+            .prepare("UPDATE webauthn_credentials SET counter = ?, last_used_at = datetime('now') WHERE id = ?")
+            .bind(newCounterToSave, credRow.id)
+            .run();
+        }
+        const mfaChallengeToken = await createPasskeyMfaPendingTokenAsync(credRow.user_id, credRow.id, cfg.sessionSecret);
+        return c.json(
+          {
+            error: 'MFA_REQUIRED',
+            message: 'Passkey verified. Enter your 6-digit authenticator code or single-use recovery code to finish signing in.',
+            mfaChallengeToken,
+          },
+          401
+        );
+      }
     }
 
     try {
-      const pubBytes = base64ToUint8Array(credRow.public_key_b64);
-      const verification = await verifyAuthenticationResponse({
-        response: authResp,
-        expectedChallenge: chal.challenge,
-        expectedOrigin: chal.expected_origin,
-        expectedRPID: chal.rp_id,
-        requireUserVerification: true,
-        credential: {
-          id: credRow.credential_id,
-          publicKey: new Uint8Array(pubBytes.buffer.slice(pubBytes.byteOffset, pubBytes.byteOffset + pubBytes.byteLength)) as Uint8Array<ArrayBuffer>,
-          counter: credRow.counter,
-          transports: JSON.parse(credRow.transports_json || '[]') as AuthenticatorTransport[],
-        },
-      });
-
-      if (!verification.verified) {
-        return c.json({ error: 'WEBAUTHN_AUTH_FAILED' }, 401);
-      }
-
-      const cfg = c.get('runtimeConfig');
       const sessionToken = generateOpaqueToken(32);
       const sessionId = generateId('ses');
       const csrfToken = await generateSessionCsrfTokenAsync(sessionId, cfg.sessionSecret);
       const tokenHash = await sha256HexAsync(sessionToken);
-      const ip = getClientIp(c.req.raw.headers);
+
+      const statements: D1PreparedStatement[] = [];
+      if (newCounterToSave !== null) {
+        statements.push(
+          db
+            .prepare("UPDATE webauthn_credentials SET counter = ?, last_used_at = datetime('now') WHERE id = ?")
+            .bind(newCounterToSave, credRow.id)
+        );
+      }
+      if (updatedMfaStep !== null) {
+        statements.push(
+          db
+            .prepare("UPDATE users SET mfa_last_used_step = ?, updated_at = datetime('now') WHERE id = ?")
+            .bind(updatedMfaStep, credRow.user_id)
+        );
+      }
+      if (updatedRecoveryJson !== null) {
+        statements.push(
+          db
+            .prepare("UPDATE users SET mfa_recovery_codes_json = ?, updated_at = datetime('now') WHERE id = ?")
+            .bind(updatedRecoveryJson, credRow.user_id)
+        );
+      }
+
+      statements.push(
+        db
+          .prepare(
+            `INSERT INTO sessions (id, user_id, token_hash, csrf_token, ip_address, user_agent, webauthn_verified_at, last_activity_at, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'), datetime('now', '+7 days'))`
+          )
+          .bind(sessionId, credRow.user_id, tokenHash, csrfToken, ip, c.req.header('user-agent') || null)
+      );
 
       const auditStmt = await buildAuditInsertStatement(db, {
         actorUserId: credRow.user_id,
@@ -469,23 +781,12 @@ export function createWebAuthnRoutes() {
         entityType: 'user',
         entityId: credRow.user_id,
         natureOfChange: 'Authenticated user session via WebAuthn biometric hardware passkey',
-        metadata: { credentialId: credRow.id },
+        metadata: { credentialId: credRow.id, recoveryCodeUsed: updatedRecoveryJson !== null },
         ipAddress: ip,
       });
+      statements.push(auditStmt.statement);
 
-      await db.batch([
-        db
-          .prepare("UPDATE webauthn_credentials SET counter = ?, last_used_at = datetime('now') WHERE id = ?")
-          .bind(verification.authenticationInfo.newCounter, credRow.id),
-        db
-          .prepare(
-            `INSERT INTO sessions (id, user_id, token_hash, csrf_token, ip_address, user_agent, webauthn_verified_at, last_activity_at, expires_at)
-             VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'), datetime('now', '+7 days'))`
-          )
-          .bind(sessionId, credRow.user_id, tokenHash, csrfToken, ip, c.req.header('user-agent') || null),
-        auditStmt.statement,
-      ]);
-
+      await db.batch(statements);
       setSessionCookie(c, sessionToken, cfg.isProduction);
 
       return c.json({
@@ -498,6 +799,7 @@ export function createWebAuthnRoutes() {
           emailVerified: Boolean(credRow.email_verified),
           mfaEnabled: Boolean(credRow.mfa_enabled),
           mfaSetupRequired: credRow.role === UserRole.MERCHANT && !credRow.mfa_enabled,
+          recoveryCodesRemaining: remainingCodes,
           hasPassword: Boolean(credRow.has_password),
           piUid: credRow.pi_uid,
           piUsername: credRow.pi_username,
@@ -518,50 +820,60 @@ export function createWebAuthnRoutes() {
   });
 
   app.post('/step-up/options', webauthnLimiter, requireAuth, async (c) => {
-    const db = c.env.DB;
-    const auth = c.get('auth')!;
-    const credsRes = await db
-      .prepare('SELECT credential_id, transports_json FROM webauthn_credentials WHERE user_id = ?')
-      .bind(auth.userId)
-      .all<{ credential_id: string; transports_json: string }>();
+    try {
+      const db = c.env.DB;
+      const auth = c.get('auth')!;
+      const credsRes = await db
+        .prepare('SELECT credential_id, transports_json FROM webauthn_credentials WHERE user_id = ?')
+        .bind(auth.userId)
+        .all<{ credential_id: string; transports_json: string }>();
 
-    const creds = credsRes.results || [];
-    if (creds.length === 0) {
+      const creds = credsRes.results || [];
+      if (creds.length === 0) {
+        return c.json(
+          {
+            error: 'NO_WEBAUTHN_CREDENTIALS',
+            message: 'Enroll a biometric TouchID / FaceID / hardware passkey first in Security settings.',
+          },
+          400
+        );
+      }
+
+      const { rpID, primaryOrigin } = resolveWebAuthnContext(
+        c.req.raw.headers,
+        c.req.url,
+        c.env,
+        c.get('runtimeConfig')
+      );
+
+      const options = await generateAuthenticationOptions({
+        rpID,
+        allowCredentials: creds.map((cr) => ({
+          id: cr.credential_id,
+          transports: safeParseTransports(cr.transports_json),
+        })),
+        userVerification: 'required',
+      });
+
+      const challengeId = generateId('wac');
+      await db
+        .prepare(
+          `INSERT INTO webauthn_challenges (id, user_id, challenge, flow_type, rp_id, expected_origin, expires_at)
+           VALUES (?, ?, ?, 'STEP_UP', ?, ?, datetime('now', '+5 minutes'))`
+        )
+        .bind(challengeId, auth.userId, options.challenge, rpID, primaryOrigin)
+        .run();
+
+      return c.json({ challengeId, options });
+    } catch (err) {
       return c.json(
         {
-          error: 'NO_WEBAUTHN_CREDENTIALS',
-          message: 'Enroll a biometric TouchID / FaceID / hardware passkey first in Security settings.',
+          error: 'WEBAUTHN_OPTIONS_ERROR',
+          message: err instanceof Error ? err.message : 'Unable to start biometric step-up challenge.',
         },
         400
       );
     }
-
-    const { rpID, expectedOrigin } = resolveWebAuthnContext(
-      c.req.raw.headers,
-      c.req.url,
-      c.env,
-      c.get('runtimeConfig')
-    );
-
-    const options = await generateAuthenticationOptions({
-      rpID,
-      allowCredentials: creds.map((cr) => ({
-        id: cr.credential_id,
-        transports: JSON.parse(cr.transports_json || '[]') as AuthenticatorTransport[],
-      })),
-      userVerification: 'required',
-    });
-
-    const challengeId = generateId('wac');
-    await db
-      .prepare(
-        `INSERT INTO webauthn_challenges (id, user_id, challenge, flow_type, rp_id, expected_origin, expires_at)
-         VALUES (?, ?, ?, 'STEP_UP', ?, ?, datetime('now', '+5 minutes'))`
-      )
-      .bind(challengeId, auth.userId, options.challenge, rpID, expectedOrigin)
-      .run();
-
-    return c.json({ challengeId, options });
   });
 
   app.post('/step-up/verify', webauthnLimiter, requireAuth, async (c) => {
@@ -573,6 +885,17 @@ export function createWebAuthnRoutes() {
       })
       .safeParse(body);
     if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
+
+    const incomingCredId = getWebAuthnCredentialId(parsed.data.response);
+    if (!incomingCredId) {
+      return c.json(
+        {
+          error: 'INVALID_WEBAUTHN_RESPONSE',
+          message: 'Biometric response was incomplete. Please try again.',
+        },
+        400
+      );
+    }
 
     const db = c.env.DB;
     const auth = c.get('auth')!;
@@ -593,7 +916,7 @@ export function createWebAuthnRoutes() {
     const authResp = parsed.data.response as unknown as AuthenticationResponseJSON;
     const credRow = await db
       .prepare('SELECT * FROM webauthn_credentials WHERE credential_id = ? AND user_id = ?')
-      .bind(authResp.id, auth.userId)
+      .bind(incomingCredId, auth.userId)
       .first<{
         id: string;
         credential_id: string;
@@ -608,17 +931,21 @@ export function createWebAuthnRoutes() {
 
     try {
       const pubBytes = base64ToUint8Array(credRow.public_key_b64);
+      const ctx = resolveWebAuthnContext(c.req.raw.headers, c.req.url, c.env, c.get('runtimeConfig'));
+      const expectedOrigins = Array.from(new Set([chal.expected_origin, ...ctx.expectedOrigins]));
       const verification = await verifyAuthenticationResponse({
         response: authResp,
         expectedChallenge: chal.challenge,
-        expectedOrigin: chal.expected_origin,
+        expectedOrigin: expectedOrigins,
         expectedRPID: chal.rp_id,
         requireUserVerification: true,
         credential: {
           id: credRow.credential_id,
-          publicKey: new Uint8Array(pubBytes.buffer.slice(pubBytes.byteOffset, pubBytes.byteOffset + pubBytes.byteLength)) as Uint8Array<ArrayBuffer>,
+          publicKey: new Uint8Array(
+            pubBytes.buffer.slice(pubBytes.byteOffset, pubBytes.byteOffset + pubBytes.byteLength)
+          ) as Uint8Array<ArrayBuffer>,
           counter: credRow.counter,
-          transports: JSON.parse(credRow.transports_json || '[]') as AuthenticatorTransport[],
+          transports: safeParseTransports(credRow.transports_json),
         },
       });
 

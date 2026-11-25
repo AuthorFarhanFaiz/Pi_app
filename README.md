@@ -13,13 +13,14 @@
 **TRADE CONNECT PI** connects shoppers, independent businesses, WooCommerce stores, and service providers using authorized Pi Network checkout flows on unified Cloudflare edge infrastructure.
 
 ### Core Modules
-- **Frontend SPA (`src/`)**: Modular React + TypeScript + Tailwind CSS storefront, shopper wallet/orders portal, 9-section Merchant Studio, and tabbed Admin Control Panel with mobile bottom navigation (`MobileBottomNav`), Privacy Mode masking, WebAuthn biometric step-up, and QR scanning.
+- **Frontend SPA (`src/`)**: Modular React + TypeScript + Tailwind CSS storefront with a dual **Light Paper (default) + Dark Obsidian** theme toggle (`ptc_theme`), shopper wallet/orders portal, 9-section Merchant Studio, tabbed Admin Control Panel, mobile bottom navigation (`MobileBottomNav`), Privacy Mode masking, WebAuthn biometric passkey login/step-up with Pi Browser fallback guidance, and QR scanning.
 - **Edge Backend API (`apps/worker/`)**: TypeScript + Hono REST API (`/api/v1/*`) on Cloudflare Workers with Cloudflare D1 (`DB`), optional KV rate-limiting/caching (`KV_STORE`), optional R2 deliverable storage (`STORAGE_BUCKET`), Cron maintenance triggers (`scheduled()`), and Queue webhook retries (`queue()`).
-- **Cloudflare D1 Schema (`database/d1/migrations/`)**: Versioned SQL migrations (`0001..0010_*.sql`) using exact integer stroops + `decimal.js`, nullable Pi OAuth buyer identity, foreign keys, single-Super-Admin uniqueness enforcement, duplicate ledger guards, crash-safe payment settlement tracking, AI conversation history, and immutable `audit_logs` hash-chain triggers.
+- **Express Local Parity API (`apps/api/`)**: Node + Express + better-sqlite3 mirror implementing matching auth, password reset, AES-256-GCM 2FA/recovery, WebAuthn, Pi OAuth, commerce, and settlement invariants.
+- **Database Schema (`database/d1/migrations/` & `database/migrations/`)**: Versioned SQL migrations (`0001..0011_*.sql`) using exact integer stroops + `decimal.js`, nullable Pi OAuth buyer identity, `password_reset_tokens`, encrypted TOTP secrets (`mfa_pending_secret`, `mfa_last_used_step`, `mfa_recovery_codes_json`), `pi_linked_at`, foreign keys, single-Super-Admin uniqueness enforcement, duplicate ledger guards, crash-safe payment settlement tracking, AI conversation history, and immutable `audit_logs` hash-chain triggers.
 - **TRADE CONNECT AI (`packages/ai-core/`, `/api/v1/ai/*`)**: Strictly read-only, role-aware, provider-independent AI commerce intelligence assistant with 10 verified platform knowledge domains, bounded input length guards, outbound secret redaction, user-owned D1 conversation history, and server-side Gemini / OpenAI-compatible gateway.
 - **WooCommerce Gateway Plugin (`integrations/woocommerce/`)**: Independently installable WordPress/WooCommerce payment plugin with HPOS & Checkout Blocks compatibility.
 - **Pi Payment Core (`packages/payment-core/`)**: Official Pi Platform API v2 (`https://api.minepi.com/v2`) 3-phase lifecycle (`PENDING -> APPROVED -> COMPLETED`), atomic inventory & payment settlement guards, commission engine, and strict state machine.
-- **Security & Risk Engine (`apps/worker/src/crypto.ts`, `packages/security/`)**: Web Crypto `PBKDF2-SHA256`, AES-256-GCM credential encryption, HMAC guest checkout tokens (`X-Guest-Checkout-Token`), WebAuthn biometric passkeys, TOTP MFA, Super Admin step-up governance (`author.farhanfaiz@gmail.com`), CSRF protection, RBAC, URL scheme validation, and transaction risk gating.
+- **Security & Risk Engine (`apps/worker/src/crypto.ts`, `packages/security/`)**: Web Crypto `PBKDF2-SHA256` (with legacy Node `scrypt` verification), AES-256-GCM credential & MFA encryption (`v1.`), HMAC guest checkout tokens (`X-Guest-Checkout-Token`), WebAuthn biometric passkeys, TOTP 2FA with step-replay guard & 10 single-use CSPRNG hashed recovery codes, Super Admin step-up governance (`author.farhanfaiz@gmail.com`), CSRF protection, RBAC, URL scheme validation, and transaction risk gating.
 
 ---
 
@@ -36,18 +37,20 @@ Open `http://localhost:3000`.
 
 ### Full Quality & Cloudflare Verification
 ```bash
-bun install --frozen-lockfile
+npm ci --dry-run
 npm run d1:migrate:local
 npm run lint
 npm test
 npm run security:scan
+npm run env:check
 npm run build
-npm run worker:dry-run
+npx wrangler deploy --dry-run
 ```
 
 ---
 
 ## Documentation
+- [Testnet Submission Readiness](docs/TESTNET_SUBMISSION_READINESS.md)
 - [TRADE CONNECT AI Architecture](docs/TRADE_CONNECT_AI_ARCHITECTURE.md)
 - [User Overview Guide](docs/USER_GUIDE.md)
 - [Buyer (Shopper) Guide](docs/BUYER_GUIDE.md)

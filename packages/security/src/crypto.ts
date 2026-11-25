@@ -158,15 +158,126 @@ export function generateTotpCode(secret: string, timeStepOffset = 0): string {
   return String(binary % 1_000_000).padStart(6, '0');
 }
 
-export function verifyTotpCode(secret: string, code: string): boolean {
-  if (!/^\d{6}$/.test(code)) return false;
+export function verifyTotpCodeWithStep(
+  secret: string,
+  code: string,
+  lastUsedStep?: number | null
+): { valid: boolean; matchedStep: number | null; replayed?: boolean } {
+  const cleaned = code.trim();
+  if (!/^\d{6}$/.test(cleaned)) {
+    return { valid: false, matchedStep: null };
+  }
+  const baseStep = Math.floor(Date.now() / 1000 / 30);
   for (const offset of [-1, 0, 1]) {
     const expected = generateTotpCode(secret, offset);
-    if (crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(code))) {
-      return true;
+    if (crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(cleaned))) {
+      const matchedStep = baseStep + offset;
+      if (typeof lastUsedStep === 'number' && Number.isFinite(lastUsedStep) && matchedStep <= lastUsedStep) {
+        return { valid: false, matchedStep, replayed: true };
+      }
+      return { valid: true, matchedStep };
     }
   }
-  return false;
+  return { valid: false, matchedStep: null };
+}
+
+export function verifyTotpCode(secret: string, code: string): boolean {
+  return verifyTotpCodeWithStep(secret, code).valid;
+}
+
+const RECOVERY_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+export interface StoredMfaRecoveryCode {
+  hash: string;
+  usedAt: string | null;
+}
+
+export function normalizeRecoveryCode(raw: string): string {
+  return raw.toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+export function generateMfaRecoveryCodes(count = 10): string[] {
+  const codes: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const bytes = crypto.randomBytes(8);
+    let raw = '';
+    for (let j = 0; j < 8; j++) {
+      raw += RECOVERY_CODE_ALPHABET[bytes[j] & 31];
+    }
+    codes.push(`${raw.slice(0, 4)}-${raw.slice(4)}`);
+  }
+  return codes;
+}
+
+export function hashMfaRecoveryCodes(codes: string[]): StoredMfaRecoveryCode[] {
+  return codes.map((c) => ({
+    hash: sha256Hex(normalizeRecoveryCode(c)),
+    usedAt: null,
+  }));
+}
+
+export function parseStoredRecoveryCodes(jsonStr: string | null | undefined): StoredMfaRecoveryCode[] {
+  if (!jsonStr) return [];
+  try {
+    const parsed = JSON.parse(jsonStr);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is StoredMfaRecoveryCode =>
+        Boolean(item && typeof item === 'object' && typeof item.hash === 'string')
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function countRemainingRecoveryCodes(jsonStr: string | null | undefined): number {
+  return parseStoredRecoveryCodes(jsonStr).filter((c) => !c.usedAt).length;
+}
+
+export function consumeMfaRecoveryCode(
+  jsonStr: string | null | undefined,
+  candidateCode: string
+): { valid: boolean; updatedJson: string | null; remaining: number } {
+  const list = parseStoredRecoveryCodes(jsonStr);
+  const normalized = normalizeRecoveryCode(candidateCode);
+  if (normalized.length !== 8 || list.length === 0) {
+    return { valid: false, updatedJson: null, remaining: list.filter((c) => !c.usedAt).length };
+  }
+  const candidateHash = sha256Hex(normalized);
+  const nowIso = new Date().toISOString();
+  let matchedIndex = -1;
+  for (let i = 0; i < list.length; i++) {
+    if (!list[i].usedAt && timingSafeStringEqual(list[i].hash, candidateHash)) {
+      matchedIndex = i;
+      break;
+    }
+  }
+  if (matchedIndex === -1) {
+    return { valid: false, updatedJson: null, remaining: list.filter((c) => !c.usedAt).length };
+  }
+  const updated = list.map((item, idx) => (idx === matchedIndex ? { ...item, usedAt: nowIso } : item));
+  return {
+    valid: true,
+    updatedJson: JSON.stringify(updated),
+    remaining: updated.filter((c) => !c.usedAt).length,
+  };
+}
+
+export function encryptMfaSecret(secret: string): string {
+  return encryptSecret(secret);
+}
+
+export function decryptMfaSecret(stored: string | null | undefined): string | null {
+  if (!stored) return null;
+  const trimmed = stored.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('v1.')) {
+    return decryptSecret(trimmed);
+  }
+  if (/^[A-Z2-7=\s]+$/i.test(trimmed)) {
+    return trimmed.toUpperCase().replace(/\s+/g, '');
+  }
+  return null;
 }
 
 export function redactSecrets<T extends Record<string, unknown>>(obj: T): Record<string, unknown> {
@@ -181,6 +292,11 @@ export function redactSecrets<T extends Record<string, unknown>>(obj: T): Record
     'token',
     'authorization',
     'mfa_secret',
+    'mfa_pending',
+    'recoverycode',
+    'recovery_code',
+    'reset_token',
+    'resettoken',
   ];
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(obj)) {

@@ -1,24 +1,99 @@
 @import "tailwindcss";
 
-@theme {
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --theme-canvas: #F7F6F2;
+  --theme-surface: #FFFFFF;
+  --theme-surface-alt: #EFECE4;
+  --theme-surface-hover: #E6E2D8;
+  --theme-ink: #11141B;
+  --theme-ink-2: #374151;
+  --theme-ink-muted: #525B6C;
+  --theme-border-subtle: rgba(17, 20, 27, 0.11);
+  --theme-border-strong: rgba(17, 20, 27, 0.22);
+  --theme-accent: #8A5E0B;
+  --theme-accent-fill: #D4AF37;
+  --theme-accent-fill-hover: #C29C27;
+  --theme-accent-soft: rgba(180, 134, 24, 0.12);
+  --theme-good: #047857;
+  --theme-good-soft: rgba(4, 120, 87, 0.10);
+  --theme-good-border: rgba(4, 120, 87, 0.30);
+  --theme-warn: #B45309;
+  --theme-warn-soft: rgba(180, 83, 9, 0.10);
+  --theme-warn-border: rgba(180, 83, 9, 0.30);
+  --theme-bad: #B91C1C;
+  --theme-bad-soft: rgba(185, 28, 28, 0.09);
+  --theme-bad-border: rgba(185, 28, 28, 0.30);
+  --theme-info: #1D4ED8;
+  --theme-info-soft: rgba(29, 78, 216, 0.09);
+  --theme-info-border: rgba(29, 78, 216, 0.28);
+}
+
+.dark {
+  --theme-canvas: #0B0D12;
+  --theme-surface: #121620;
+  --theme-surface-alt: #0B0D12;
+  --theme-surface-hover: #192030;
+  --theme-ink: #F1F3F7;
+  --theme-ink-2: #C8D0DF;
+  --theme-ink-muted: #8E98AB;
+  --theme-border-subtle: rgba(255, 255, 255, 0.10);
+  --theme-border-strong: rgba(255, 255, 255, 0.18);
+  --theme-accent: #D4AF37;
+  --theme-accent-fill: #D4AF37;
+  --theme-accent-fill-hover: #E5C158;
+  --theme-accent-soft: rgba(212, 175, 55, 0.13);
+  --theme-good: #34D399;
+  --theme-good-soft: rgba(16, 185, 129, 0.12);
+  --theme-good-border: rgba(16, 185, 129, 0.32);
+  --theme-warn: #FBBF24;
+  --theme-warn-soft: rgba(245, 158, 11, 0.12);
+  --theme-warn-border: rgba(245, 158, 11, 0.32);
+  --theme-bad: #FCA5A5;
+  --theme-bad-soft: rgba(239, 68, 68, 0.13);
+  --theme-bad-border: rgba(239, 68, 68, 0.35);
+  --theme-info: #93C5FD;
+  --theme-info-soft: rgba(59, 130, 246, 0.12);
+  --theme-info-border: rgba(59, 130, 246, 0.30);
+}
+
+@theme inline {
   --font-display: "Outfit", system-ui, -apple-system, sans-serif;
   --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 
-  --color-canvas: #0B0D12;
-  --color-surface: #121620;
-  --color-surface-elevated: #171C28;
-  --color-gold: #D4AF37;
-  --color-gold-hover: #E5C158;
-  --color-ink-primary: #F1F3F7;
-  --color-ink-secondary: #A3ACBE;
-  --color-ink-muted: #7E8799;
+  --color-canvas: var(--theme-canvas);
+  --color-surface: var(--theme-surface);
+  --color-surface-alt: var(--theme-surface-alt);
+  --color-surface-hover: var(--theme-surface-hover);
+  --color-ink: var(--theme-ink);
+  --color-ink-2: var(--theme-ink-2);
+  --color-ink-muted: var(--theme-ink-muted);
+  --color-subtle: var(--theme-border-subtle);
+  --color-strong: var(--theme-border-strong);
+  --color-accent: var(--theme-accent);
+  --color-accent-fill: var(--theme-accent-fill);
+  --color-accent-fill-hover: var(--theme-accent-fill-hover);
+  --color-accent-soft: var(--theme-accent-soft);
+  --color-good: var(--theme-good);
+  --color-good-soft: var(--theme-good-soft);
+  --color-good-border: var(--theme-good-border);
+  --color-warn: var(--theme-warn);
+  --color-warn-soft: var(--theme-warn-soft);
+  --color-warn-border: var(--theme-warn-border);
+  --color-bad: var(--theme-bad);
+  --color-bad-soft: var(--theme-bad-soft);
+  --color-bad-border: var(--theme-bad-border);
+  --color-info: var(--theme-info);
+  --color-info-soft: var(--theme-info-soft);
+  --color-info-border: var(--theme-info-border);
 }
 
 @layer base {
   html {
-    background-color: #0B0D12;
-    color: #F1F3F7;
+    background-color: var(--theme-canvas);
+    color: var(--theme-ink);
     scroll-behavior: smooth;
     -webkit-tap-highlight-color: transparent;
     text-size-adjust: 100%;
@@ -29,8 +104,8 @@
     font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
     font-size: 16px;
     line-height: 1.7;
-    background-color: #0B0D12;
-    color: #F1F3F7;
+    background-color: var(--theme-canvas);
+    color: var(--theme-ink);
     min-height: 100dvh;
     overflow-x: hidden;
     -webkit-font-smoothing: antialiased;
@@ -40,6 +115,7 @@
     font-optical-sizing: auto;
     letter-spacing: 0.005em;
     word-spacing: 0.055em;
+    transition: background-color 150ms ease, color 150ms ease;
   }
 
   p {
@@ -67,24 +143,21 @@
   input:focus-visible,
   select:focus-visible,
   textarea:focus-visible {
-    outline: 2px solid #D4AF37;
+    outline: 2px solid var(--theme-accent);
     outline-offset: 3px;
   }
 
   ::selection {
-    background: rgb(212 175 55 / 28%);
-    color: #fff;
+    background: var(--theme-accent-soft);
+    color: var(--theme-ink);
   }
 }
 
-/* Shared readability rhythm: keep compact UI labels legible without
-   changing the intentional size hierarchy of headings and data. */
 @layer utilities {
   .text-xs { font-size: 0.8125rem; line-height: 1.55; }
   .text-sm { font-size: 0.9375rem; line-height: 1.7; }
   .leading-relaxed { line-height: 1.8; }
 
-  /* Keep long-form copy comfortable on both narrow and wide screens. */
   :where(p, li, dd, dt, blockquote) {
     overflow-wrap: break-word;
     hyphens: auto;

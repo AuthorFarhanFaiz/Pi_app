@@ -6,6 +6,7 @@ import { stroopsToPi } from '../../../../packages/payment-core/src/decimal-money
 import { normalizePublicEmail, UserRole } from '../../../../packages/shared/src/types.ts';
 import {
   AUTHORIZED_SUPER_ADMIN_EMAIL,
+  decryptMfaSecret,
   verifyPassword,
   verifyTotpCode,
 } from '../../../../packages/security/src/crypto.ts';
@@ -83,7 +84,8 @@ function requireSuperAdminGovernance(
 
   const mfaCode = options.mfaCode?.trim();
   if (mfaCode) {
-    if (!verifyTotpCode(user.mfa_secret, mfaCode)) {
+    const plainSecret = decryptMfaSecret(user.mfa_secret);
+    if (!plainSecret || !verifyTotpCode(plainSecret, mfaCode)) {
       return {
         ok: false,
         status: 401,

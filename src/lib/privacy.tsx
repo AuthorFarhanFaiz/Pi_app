@@ -102,17 +102,17 @@ export function PrivacyModeToggle({ compact = false }: { compact?: boolean }) {
           : 'Enable Privacy Mode to blur sensitive balances and transaction IDs in public.'
       }
       className={`inline-flex items-center justify-center gap-1.5 rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-        compact ? 'px-2.5 py-1.5 text-[11px]' : 'px-3.5 py-2 text-xs'
+        compact ? 'min-h-[38px] px-2.5 py-1.5 text-[11px]' : 'min-h-[40px] px-3.5 py-2 text-xs'
       } font-semibold ${
         privacyMode
-          ? 'border-[#D4AF37]/60 bg-[#D4AF37]/15 text-[#D4AF37] hover:bg-[#D4AF37]/25'
-          : 'border-white/15 bg-[#121620] text-[#D1D7E3] hover:border-[#D4AF37]/50 hover:text-[#F1F3F7]'
+          ? 'border-accent/60 bg-accent-soft text-accent hover:bg-accent-fill/25'
+          : 'border-strong bg-surface text-ink-2 hover:border-accent hover:text-ink'
       }`}
     >
       {privacyMode ? (
-        <EyeOff className="h-3.5 w-3.5 shrink-0 text-[#D4AF37]" />
+        <EyeOff className="h-3.5 w-3.5 shrink-0 text-accent" />
       ) : (
-        <Eye className="h-3.5 w-3.5 shrink-0 text-[#9AA3B5]" />
+        <Eye className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
       )}
       <span>{privacyMode ? 'Privacy Mode: On' : compact ? 'Privacy' : 'Privacy Mode'}</span>
     </button>

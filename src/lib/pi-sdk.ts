@@ -93,3 +93,101 @@ export function ensurePiSdkInitialized(config: PublicPiConfig): PiSdkInstance {
   }
   return pi;
 }
+
+export interface WebAuthnCapabilities {
+  secureContext: boolean;
+  apiAvailable: boolean;
+  platformAuthenticatorAvailable: boolean;
+  isPiBrowser: boolean;
+  supported: boolean;
+  reasonCode:
+    | 'OK'
+    | 'INSECURE_CONTEXT'
+    | 'API_UNAVAILABLE'
+    | 'NO_PLATFORM_AUTHENTICATOR';
+  userGuidance: string;
+}
+
+export async function detectWebAuthnCapabilities(): Promise<WebAuthnCapabilities> {
+  if (typeof window === 'undefined') {
+    return {
+      secureContext: false,
+      apiAvailable: false,
+      platformAuthenticatorAvailable: false,
+      isPiBrowser: false,
+      supported: false,
+      reasonCode: 'API_UNAVAILABLE',
+      userGuidance: 'Biometric passkeys are checked in an interactive browser session.',
+    };
+  }
+
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+  const isPiBrowser = /PiBrowser/i.test(ua) || Boolean(getWindowPi());
+  const secureContext = Boolean(window.isSecureContext);
+  const apiAvailable =
+    typeof window.PublicKeyCredential !== 'undefined' &&
+    typeof navigator?.credentials?.create === 'function' &&
+    typeof navigator?.credentials?.get === 'function';
+
+  if (!secureContext) {
+    return {
+      secureContext: false,
+      apiAvailable,
+      platformAuthenticatorAvailable: false,
+      isPiBrowser,
+      supported: false,
+      reasonCode: 'INSECURE_CONTEXT',
+      userGuidance:
+        'Passkeys require an HTTPS connection. Open TRADE CONNECT PI over HTTPS or sign in with your email, password, and 2FA.',
+    };
+  }
+
+  if (!apiAvailable) {
+    return {
+      secureContext: true,
+      apiAvailable: false,
+      platformAuthenticatorAvailable: false,
+      isPiBrowser,
+      supported: false,
+      reasonCode: 'API_UNAVAILABLE',
+      userGuidance: isPiBrowser
+        ? 'This Pi Browser WebView does not expose WebAuthn Passkeys. Use Email + Password, Two-Factor Auth, or Pi Sign-In here, or manage passkeys in Chrome/Safari.'
+        : 'This browser does not support WebAuthn Passkeys. Use Chrome, Safari, Firefox, or Edge, or sign in with your email and password.',
+    };
+  }
+
+  let platformAuthenticatorAvailable = false;
+  try {
+    if (typeof window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable === 'function') {
+      platformAuthenticatorAvailable =
+        await window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
+    }
+  } catch {
+    platformAuthenticatorAvailable = false;
+  }
+
+  if (!platformAuthenticatorAvailable) {
+    return {
+      secureContext: true,
+      apiAvailable: true,
+      platformAuthenticatorAvailable: false,
+      isPiBrowser,
+      supported: true, // External security keys may still work, even without a built-in biometric sensor
+      reasonCode: 'NO_PLATFORM_AUTHENTICATOR',
+      userGuidance: isPiBrowser
+        ? 'This Pi Browser environment did not report a built-in biometric authenticator. Built-in fingerprint/Face ID prompts work best in Android Chrome or iOS Safari; you can still use Email + Password or 2FA here.'
+        : 'No built-in device biometric authenticator was detected. You can still try a roaming security key or sign in with Email + Password.',
+    };
+  }
+
+  return {
+    secureContext: true,
+    apiAvailable: true,
+    platformAuthenticatorAvailable: true,
+    isPiBrowser,
+    supported: true,
+    reasonCode: 'OK',
+    userGuidance: 'Device biometric passkeys are supported in this browser.',
+  };
+}
+

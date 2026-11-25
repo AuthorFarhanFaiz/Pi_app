@@ -682,7 +682,7 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       .filter((f) => f.endsWith('.sql'))
       .sort((a, b) => parseInt(a, 10) - parseInt(b, 10));
 
-    for (const f of migrationFiles.filter((name) => !name.startsWith('0010_'))) {
+    for (const f of migrationFiles.filter((name) => parseInt(name, 10) < 10)) {
       preUpgradeSqlite.exec(fs.readFileSync(path.join(migrationsDir, f), 'utf8'));
     }
 
@@ -713,6 +713,8 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
 
     const m0010 = fs.readFileSync(path.join(migrationsDir, '0010_pi_oauth_and_recovery.sql'), 'utf8');
     preUpgradeSqlite.exec(`BEGIN;\n${m0010}\nCOMMIT;`);
+    const m0011 = fs.readFileSync(path.join(migrationsDir, '0011_auth_2fa_recovery.sql'), 'utf8');
+    preUpgradeSqlite.exec(`BEGIN;\n${m0011}\nCOMMIT;`);
 
     const legacyUser = preUpgradeSqlite
       .prepare('SELECT email, password_hash, pi_wallet_address FROM users WHERE id = ?')
@@ -721,10 +723,20 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
     expect(legacyUser.password_hash).toBe('hash_val');
     expect(legacyUser.pi_wallet_address).toBeNull();
 
-    // Ensure child records (merchants/orders/payments) were NOT dropped or cascaded by 0010
+    // Ensure child records (merchants/orders/payments) were NOT dropped or cascaded by 0010 or 0011
     expect((preUpgradeSqlite.prepare('SELECT COUNT(*) as c FROM merchants').get() as { c: number }).c).toBe(1);
     expect((preUpgradeSqlite.prepare('SELECT COUNT(*) as c FROM orders').get() as { c: number }).c).toBe(1);
     expect((preUpgradeSqlite.prepare('SELECT COUNT(*) as c FROM payments').get() as { c: number }).c).toBe(1);
+    expect(
+      (preUpgradeSqlite.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='password_reset_tokens'").get() as { name?: string } | undefined)?.name
+    ).toBe('password_reset_tokens');
+    const userCols = preUpgradeSqlite
+      .prepare('PRAGMA table_info(users)')
+      .all()
+      .map((r) => (r as { name: string }).name);
+    expect(userCols).toEqual(
+      expect.arrayContaining(['mfa_pending_secret', 'mfa_last_used_step', 'mfa_recovery_codes_json', 'pi_linked_at'])
+    );
 
     const legacyPayment = preUpgradeSqlite
       .prepare('SELECT local_settlement_status, recovery_attempts, pi_completed_at, last_recovery_error FROM payments WHERE id = ?')
@@ -1046,7 +1058,7 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
         body: JSON.stringify({
           accessToken: piToken,
           state: reState,
-          mfaCode: await generateTotpCodeAsync(piUserMfa),
+          mfaCode: await generateTotpCodeAsync(piUserMfa, 1),
         }),
       });
       expect(reCb.status).toBe(200);

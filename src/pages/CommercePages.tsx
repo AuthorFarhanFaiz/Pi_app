@@ -17,7 +17,6 @@ import {
   QrCode,
   Search,
   Send,
-  ShieldAlert,
   ShoppingBag,
   Star,
   StickyNote,
@@ -28,9 +27,16 @@ import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { startAuthentication } from '@simplewebauthn/browser';
 import { ApiError, apiRequest, asArray, type AuthUser, type PageRoute } from '../lib/api';
-import { formatUserError } from '../lib/errors';
+import { formatUserError, formatWebAuthnBrowserError } from '../lib/errors';
 import { formatDateTime, formatInteger, formatPi, humanizeNetworkMode, humanizeStatus } from '../lib/format';
-import { ensurePiSdkInitialized, fetchPublicPiConfig, getWindowPi, type PublicPiConfig } from '../lib/pi-sdk';
+import {
+  detectWebAuthnCapabilities,
+  ensurePiSdkInitialized,
+  fetchPublicPiConfig,
+  getWindowPi,
+  type PublicPiConfig,
+  type WebAuthnCapabilities,
+} from '../lib/pi-sdk';
 import { PrivacyMask, PrivacyModeToggle } from '../lib/privacy';
 import { ErrorBoundary } from '../components/ErrorBoundary';
 import { GuidanceBanner } from '../components/GuidanceBanner';
@@ -464,17 +470,17 @@ export function ListingsAndMatchingPage({
 
       {activeTab === 'catalog' ? (
         <div className="space-y-6">
-          <div className="flex flex-col gap-3 rounded-lg border border-white/10 bg-[#121620] p-4">
+          <div className="flex flex-col gap-3 rounded-lg border border-subtle bg-surface p-4 shadow-xs">
             <div className="flex flex-col gap-3 lg:flex-row lg:items-center">
               <form onSubmit={handleSearchSubmit} className="flex flex-1 gap-2">
                 <div className="relative flex-1">
-                  <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#7E8799]" />
+                  <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-muted" />
                   <input
                     type="search"
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
                     placeholder="Search products, services, or keywords..."
-                    className="w-full min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] pl-9 pr-3 py-2 text-sm text-[#F1F3F7] placeholder:text-[#667085] focus:border-[#D4AF37] focus:outline-none"
+                    className="w-full min-h-[44px] rounded-md border border-strong bg-surface-alt pl-9 pr-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
                   />
                 </div>
                 <Button type="submit" variant="secondary">
@@ -487,7 +493,7 @@ export function ListingsAndMatchingPage({
                   value={selectedCat}
                   onChange={(e) => setSelectedCat(e.target.value)}
                   aria-label="Filter by category"
-                  className="min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
+                  className="min-h-[44px] rounded-md border border-strong bg-surface-alt px-3 py-2 text-xs text-ink focus:border-accent focus:outline-none"
                 >
                   <option value="">All Categories</option>
                   {categories.map((c) => (
@@ -501,7 +507,7 @@ export function ListingsAndMatchingPage({
                   value={typeFilter}
                   onChange={(e) => setTypeFilter(e.target.value as 'ALL' | 'PRODUCT' | 'SERVICE')}
                   aria-label="Filter by listing type"
-                  className="min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
+                  className="min-h-[44px] rounded-md border border-strong bg-surface-alt px-3 py-2 text-xs text-ink focus:border-accent focus:outline-none"
                 >
                   <option value="ALL">All Types</option>
                   <option value="PRODUCT">Products Only</option>
@@ -512,7 +518,7 @@ export function ListingsAndMatchingPage({
                   value={sortBy}
                   onChange={(e) => setSortBy(e.target.value as 'DEFAULT' | 'PRICE_ASC' | 'PRICE_DESC')}
                   aria-label="Sort listings"
-                  className="col-span-2 sm:col-span-1 min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
+                  className="col-span-2 sm:col-span-1 min-h-[44px] rounded-md border border-strong bg-surface-alt px-3 py-2 text-xs text-ink focus:border-accent focus:outline-none"
                 >
                   <option value="DEFAULT">Newest First</option>
                   <option value="PRICE_ASC">Price: Low to High</option>
@@ -521,17 +527,17 @@ export function ListingsAndMatchingPage({
               </div>
             </div>
 
-            <div className="flex flex-col gap-2 border-t border-white/10 pt-3 sm:flex-row sm:items-center sm:justify-between">
-              <div className="text-xs text-[#9AA3B5]">
+            <div className="flex flex-col gap-2 border-t border-subtle pt-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="text-xs text-ink-muted">
                 Showing{' '}
-                <span className="font-mono font-semibold text-[#F1F3F7] tabular-nums">
+                <span className="font-mono font-semibold text-ink tabular-nums">
                   {formatInteger(displayedListings.length)}
                 </span>{' '}
                 verified item{displayedListings.length === 1 ? '' : 's'}
                 {selectedCat ? ` in ${categories.find((c) => c.id === selectedCat)?.name || 'selected category'}` : ''}.
               </div>
               <div className="flex items-center gap-2">
-                <label htmlFor="buyer-receipt-email" className="text-xs text-[#9AA3B5] shrink-0">
+                <label htmlFor="buyer-receipt-email" className="text-xs text-ink-muted shrink-0">
                   Receipt Email:
                 </label>
                 <input
@@ -540,7 +546,7 @@ export function ListingsAndMatchingPage({
                   value={buyerEmail}
                   onChange={(e) => setBuyerEmail(e.target.value)}
                   placeholder="you@example.com"
-                  className="min-h-[38px] w-full sm:w-60 rounded-md border border-white/15 bg-[#0B0D12] px-3 py-1.5 text-xs text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
+                  className="min-h-[38px] w-full sm:w-60 rounded-md border border-strong bg-surface-alt px-3 py-1.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
                 />
               </div>
             </div>
@@ -568,7 +574,7 @@ export function ListingsAndMatchingPage({
                   setQuery('');
                   setTypeFilter('ALL');
                 } else {
-                  onNavigate('register');
+                  onNavigate('register', 'register');
                 }
               }}
               secondaryLabel="Connect WooCommerce"
@@ -588,10 +594,10 @@ export function ListingsAndMatchingPage({
                 return (
                   <article
                     key={item.id}
-                    className="flex flex-col justify-between overflow-hidden rounded-lg border border-white/10 bg-[#121620] transition-colors hover:border-white/20"
+                    className="flex flex-col justify-between overflow-hidden rounded-lg border border-subtle bg-surface transition-colors hover:border-strong shadow-xs"
                   >
                     <div>
-                      <div className="aspect-[4/3] w-full overflow-hidden bg-[#0B0D12]">
+                      <div className="aspect-[4/3] w-full overflow-hidden bg-surface-alt">
                         <img
                           src={sanitizeImageUrl(item.image_url, fallbackImg)}
                           alt={item.title}
@@ -606,22 +612,22 @@ export function ListingsAndMatchingPage({
                         />
                       </div>
                       <div className="p-5 space-y-2.5">
-                        <div className="text-xs text-[#9AA3B5]">
+                        <div className="text-xs text-ink-muted">
                           {item.listingType === 'SERVICE' ? 'Service' : 'Product'} · {item.category_name} · {item.country}
                         </div>
-                        <h3 className="font-display text-lg font-semibold text-[#F1F3F7] leading-snug">
+                        <h3 className="font-display text-lg font-semibold text-ink leading-snug">
                           {item.title}
                         </h3>
-                        <p className="text-xs leading-relaxed text-[#A3ACBE] line-clamp-3">{item.description}</p>
-                        <div className="pt-1 flex flex-wrap items-center justify-between gap-2 text-xs text-[#9AA3B5]">
+                        <p className="text-xs leading-relaxed text-ink-2 line-clamp-3">{item.description}</p>
+                        <div className="pt-1 flex flex-wrap items-center justify-between gap-2 text-xs text-ink-muted">
                           <span>
-                            Seller: <span className="text-[#F1F3F7] font-medium">{item.business_name}</span> ·{' '}
+                            Seller: <span className="text-ink font-medium">{item.business_name}</span> ·{' '}
                             <StatusText tone={item.verification_status === 'VERIFIED' ? 'good' : 'neutral'}>
                               {humanizeStatus(item.verification_status)}
                             </StatusText>
                           </span>
                           {ratingDisplay && (
-                            <span className="inline-flex items-center gap-1 font-mono text-[#D4AF37]">
+                            <span className="inline-flex items-center gap-1 font-mono font-semibold text-accent">
                               <Star className="h-3 w-3 fill-current" />
                               {ratingDisplay}
                             </span>
@@ -630,12 +636,12 @@ export function ListingsAndMatchingPage({
                       </div>
                     </div>
 
-                    <div className="flex items-center justify-between gap-3 border-t border-white/10 px-5 py-4">
+                    <div className="flex items-center justify-between gap-3 border-t border-subtle px-5 py-4">
                       <div>
-                        <div className="font-mono text-lg font-semibold text-[#D4AF37] tabular-nums">
+                        <div className="font-mono text-lg font-semibold text-accent tabular-nums">
                           {formatPi(item.pricePi)}
                         </div>
-                        <div className="text-xs text-[#7E8799] tabular-nums">
+                        <div className="text-xs text-ink-muted tabular-nums">
                           {item.listingType === 'PRODUCT'
                             ? `${formatInteger(item.quantity_available ?? 0)} available`
                             : `${item.billing_unit || 'Fixed'} · ${item.delivery_days ?? 7}d delivery`}
@@ -678,9 +684,9 @@ export function ListingsAndMatchingPage({
       ) : (
         <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
           <div className="lg:col-span-5">
-            <form onSubmit={handleCreatePurchaseRequest} className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-4">
-              <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">Request a Custom Quote</h2>
-              <p className="text-xs leading-relaxed text-[#A3ACBE]">
+            <form onSubmit={handleCreatePurchaseRequest} className="rounded-lg border border-subtle bg-surface p-6 space-y-4 shadow-xs">
+              <h2 className="font-display text-lg font-semibold text-ink">Request a Custom Quote</h2>
+              <p className="text-xs leading-relaxed text-ink-2">
                 Describe what you need, your maximum budget in Pi, and delivery region. Eligible sellers are matched automatically and can submit competing quotes.
               </p>
               {!user && (
@@ -689,12 +695,12 @@ export function ListingsAndMatchingPage({
                   message="Sign in or create a free account to publish purchase requests."
                 />
               )}
-              <label className="block space-y-1.5 text-xs text-[#A3ACBE]">
+              <label className="block space-y-1.5 text-xs font-medium text-ink-2">
                 <span>Category</span>
                 <select
                   value={reqCat}
                   onChange={(e) => setReqCat(e.target.value)}
-                  className="w-full min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-sm text-[#F1F3F7]"
+                  className="w-full min-h-[44px] rounded-md border border-strong bg-surface-alt px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none"
                 >
                   {categories.map((c) => (
                     <option key={c.id} value={c.id}>
@@ -703,7 +709,7 @@ export function ListingsAndMatchingPage({
                   ))}
                 </select>
               </label>
-              <label className="block space-y-1.5 text-xs text-[#A3ACBE]">
+              <label className="block space-y-1.5 text-xs font-medium text-ink-2">
                 <span>What are you looking for?</span>
                 <input
                   required
@@ -711,10 +717,10 @@ export function ListingsAndMatchingPage({
                   value={reqTitle}
                   onChange={(e) => setReqTitle(e.target.value)}
                   placeholder="e.g. Custom Storefront Design or 25 Hardware Wallets"
-                  className="w-full min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-sm text-[#F1F3F7]"
+                  className="w-full min-h-[44px] rounded-md border border-strong bg-surface-alt px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
                 />
               </label>
-              <label className="block space-y-1.5 text-xs text-[#A3ACBE]">
+              <label className="block space-y-1.5 text-xs font-medium text-ink-2">
                 <span>Specifications &amp; Requirements</span>
                 <textarea
                   required
@@ -723,11 +729,11 @@ export function ListingsAndMatchingPage({
                   value={reqSpecs}
                   onChange={(e) => setReqSpecs(e.target.value)}
                   placeholder="Include delivery deadline, technical specifications, or quality requirements..."
-                  className="w-full rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-sm text-[#F1F3F7]"
+                  className="w-full rounded-md border border-strong bg-surface-alt px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
                 />
               </label>
               <div className="grid grid-cols-3 gap-3">
-                <label className="space-y-1.5 text-xs text-[#A3ACBE]">
+                <label className="space-y-1.5 text-xs font-medium text-ink-2">
                   <span>Max Budget (Pi)</span>
                   <input
                     required
@@ -736,10 +742,10 @@ export function ListingsAndMatchingPage({
                     min="0.01"
                     value={reqMaxPi}
                     onChange={(e) => setReqMaxPi(e.target.value)}
-                    className="w-full min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 font-mono text-sm text-[#F1F3F7]"
+                    className="w-full min-h-[44px] rounded-md border border-strong bg-surface-alt px-3 py-2 font-mono text-sm text-ink focus:border-accent focus:outline-none"
                   />
                 </label>
-                <label className="space-y-1.5 text-xs text-[#A3ACBE]">
+                <label className="space-y-1.5 text-xs font-medium text-ink-2">
                   <span>Qty</span>
                   <input
                     required
@@ -747,16 +753,16 @@ export function ListingsAndMatchingPage({
                     min="1"
                     value={reqQty}
                     onChange={(e) => setReqQty(Number(e.target.value))}
-                    className="w-full min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 font-mono text-sm text-[#F1F3F7]"
+                    className="w-full min-h-[44px] rounded-md border border-strong bg-surface-alt px-3 py-2 font-mono text-sm text-ink focus:border-accent focus:outline-none"
                   />
                 </label>
-                <label className="space-y-1.5 text-xs text-[#A3ACBE]">
+                <label className="space-y-1.5 text-xs font-medium text-ink-2">
                   <span>Region</span>
                   <input
                     required
                     value={reqRegion}
                     onChange={(e) => setReqRegion(e.target.value)}
-                    className="w-full min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-sm text-[#F1F3F7]"
+                    className="w-full min-h-[44px] rounded-md border border-strong bg-surface-alt px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none"
                   />
                 </label>
               </div>
@@ -775,48 +781,48 @@ export function ListingsAndMatchingPage({
               />
             ) : (
               requests.map((r) => (
-                <div key={r.id} className="rounded-lg border border-white/10 bg-[#121620] p-5 space-y-3">
+                <div key={r.id} className="rounded-lg border border-subtle bg-surface p-5 space-y-3 shadow-xs">
                   <div className="flex flex-wrap items-start justify-between gap-4">
                     <div>
-                      <div className="text-xs text-[#9AA3B5]">
+                      <div className="text-xs text-ink-muted">
                         {r.category_name} · Region: {r.delivery_region} · {humanizeStatus(r.status)}
                       </div>
-                      <h3 className="font-display text-base font-semibold text-[#F1F3F7]">{r.title}</h3>
+                      <h3 className="font-display text-base font-semibold text-ink">{r.title}</h3>
                     </div>
-                    <div className="font-mono text-sm font-semibold text-[#D4AF37] tabular-nums shrink-0">
+                    <div className="font-mono text-sm font-semibold text-accent tabular-nums shrink-0">
                       Up to {formatPi(r.maxPricePi)} × {formatInteger(r.quantity)}
                     </div>
                   </div>
-                  <p className="text-xs leading-relaxed text-[#A3ACBE]">{r.specifications}</p>
+                  <p className="text-xs leading-relaxed text-ink-2">{r.specifications}</p>
 
                   {r.matches.length > 0 && (
-                    <div className="border-t border-white/10 pt-3 space-y-1.5">
-                      <div className="text-xs font-medium text-[#F1F3F7]">Matched Seller Listings</div>
+                    <div className="border-t border-subtle pt-3 space-y-1.5">
+                      <div className="text-xs font-medium text-ink">Matched Seller Listings</div>
                       {r.matches.map((m) => (
-                        <div key={m.id} className="flex items-center justify-between text-xs text-[#A3ACBE]">
+                        <div key={m.id} className="flex items-center justify-between text-xs text-ink-2">
                           <span>
                             {m.business_name} ({humanizeStatus(m.verification_status)}) ·{' '}
                             {m.listing_type === 'SERVICE' ? 'Service' : 'Product'}
                           </span>
-                          <span className="font-mono text-[#D4AF37] tabular-nums">Match {m.match_score}%</span>
+                          <span className="font-mono font-semibold text-accent tabular-nums">Match {m.match_score}%</span>
                         </div>
                       ))}
                     </div>
                   )}
 
                   {r.offers.length > 0 && (
-                    <div className="border-t border-white/10 pt-3 space-y-2">
-                      <div className="text-xs font-medium text-[#F1F3F7]">Seller Quotes Received ({r.offers.length})</div>
+                    <div className="border-t border-subtle pt-3 space-y-2">
+                      <div className="text-xs font-medium text-ink">Seller Quotes Received ({r.offers.length})</div>
                       {r.offers.map((o) => (
                         <div
                           key={o.id}
-                          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-white/10 bg-[#0B0D12] p-2.5 text-xs"
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-subtle bg-surface-alt p-2.5 text-xs"
                         >
                           <div className="space-y-0.5">
-                            <div className="font-medium text-[#F1F3F7]">{o.business_name}</div>
-                            <div className="text-[#9AA3B5]">{o.delivery_terms}</div>
+                            <div className="font-medium text-ink">{o.business_name}</div>
+                            <div className="text-ink-muted">{o.delivery_terms}</div>
                           </div>
-                          <div className="font-mono font-semibold text-[#D4AF37] tabular-nums">
+                          <div className="font-mono font-semibold text-accent tabular-nums">
                             {formatPi(o.offeredPricePi)}
                           </div>
                         </div>
@@ -825,8 +831,8 @@ export function ListingsAndMatchingPage({
                   )}
 
                   {user?.role === 'MERCHANT' && (
-                    <div className="border-t border-white/10 pt-3 flex items-center justify-between gap-2">
-                      <span className="text-[11px] text-[#7E8799]">
+                    <div className="border-t border-subtle pt-3 flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-ink-muted">
                         {merchantOwnListings.length > 0
                           ? 'Submit an official quote linked to one of your active listings.'
                           : 'Publish an active product or service in Merchant Portal to send quotes.'}
@@ -869,7 +875,7 @@ export function ListingsAndMatchingPage({
       >
         {inspectItem && (
           <div className="space-y-4">
-            <div className="aspect-[16/9] w-full overflow-hidden rounded-md bg-[#0B0D12]">
+            <div className="aspect-[16/9] w-full overflow-hidden rounded-md bg-surface-alt">
               <img
                 src={sanitizeImageUrl(
                   inspectItem.image_url,
@@ -883,15 +889,15 @@ export function ListingsAndMatchingPage({
               />
             </div>
 
-            <p className="text-xs leading-relaxed text-[#D1D7E3]">{inspectItem.description}</p>
+            <p className="text-xs leading-relaxed text-ink-2">{inspectItem.description}</p>
 
-            <div className="grid grid-cols-2 gap-3 rounded-md border border-white/10 bg-[#0B0D12] p-3.5 text-xs">
+            <div className="grid grid-cols-2 gap-3 rounded-md border border-subtle bg-surface-alt p-3.5 text-xs">
               <div>
-                <div className="text-[#7E8799]">Seller</div>
-                <div className="mt-0.5 font-medium text-[#F1F3F7]">{inspectItem.business_name}</div>
+                <div className="text-ink-muted">Seller</div>
+                <div className="mt-0.5 font-medium text-ink">{inspectItem.business_name}</div>
               </div>
               <div>
-                <div className="text-[#7E8799]">Business Status</div>
+                <div className="text-ink-muted">Business Status</div>
                 <div className="mt-0.5">
                   <StatusText tone={inspectItem.verification_status === 'VERIFIED' ? 'good' : 'gold'}>
                     {humanizeStatus(inspectItem.verification_status)}
@@ -899,12 +905,12 @@ export function ListingsAndMatchingPage({
                 </div>
               </div>
               <div>
-                <div className="text-[#7E8799]">Delivery Regions</div>
-                <div className="mt-0.5 font-mono text-[#D1D7E3]">{parseRegions(inspectItem.delivery_regions_json)}</div>
+                <div className="text-ink-muted">Delivery Regions</div>
+                <div className="mt-0.5 font-mono text-ink-2">{parseRegions(inspectItem.delivery_regions_json)}</div>
               </div>
               <div>
-                <div className="text-[#7E8799]">Availability</div>
-                <div className="mt-0.5 font-mono text-[#D1D7E3]">
+                <div className="text-ink-muted">Availability</div>
+                <div className="mt-0.5 font-mono text-ink-2">
                   {inspectItem.listingType === 'PRODUCT'
                     ? `${formatInteger(inspectItem.quantity_available ?? 0)} in stock`
                     : `${inspectItem.billing_unit || 'Fixed'} · ${inspectItem.delivery_days ?? 7} days`}
@@ -913,17 +919,17 @@ export function ListingsAndMatchingPage({
             </div>
 
             {inspectItem.listingType === 'PRODUCT' && (inspectItem.quantity_available ?? 0) > 1 && (
-              <div className="flex items-center justify-between rounded-md border border-white/10 bg-[#0B0D12] px-3.5 py-2.5 text-xs">
-                <span className="text-[#A3ACBE]">Quantity</span>
+              <div className="flex items-center justify-between rounded-md border border-subtle bg-surface-alt px-3.5 py-2.5 text-xs">
+                <span className="text-ink-2">Quantity</span>
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
                     onClick={() => setOrderQty((q) => Math.max(1, q - 1))}
-                    className="h-8 w-8 rounded border border-white/15 bg-[#121620] text-[#F1F3F7] hover:border-[#D4AF37] cursor-pointer"
+                    className="h-8 w-8 rounded border border-strong bg-surface text-ink hover:border-accent cursor-pointer"
                   >
                     -
                   </button>
-                  <span className="w-8 text-center font-mono font-semibold text-[#F1F3F7] tabular-nums">
+                  <span className="w-8 text-center font-mono font-semibold text-ink tabular-nums">
                     {orderQty}
                   </span>
                   <button
@@ -931,7 +937,7 @@ export function ListingsAndMatchingPage({
                     onClick={() =>
                       setOrderQty((q) => Math.min(inspectItem.quantity_available || 1, q + 1))
                     }
-                    className="h-8 w-8 rounded border border-white/15 bg-[#121620] text-[#F1F3F7] hover:border-[#D4AF37] cursor-pointer"
+                    className="h-8 w-8 rounded border border-strong bg-surface text-ink hover:border-accent cursor-pointer"
                   >
                     +
                   </button>
@@ -939,7 +945,7 @@ export function ListingsAndMatchingPage({
               </div>
             )}
 
-            <label className="block space-y-1.5 text-xs text-[#A3ACBE]">
+            <label className="block space-y-1.5 text-xs font-medium text-ink-2">
               <span>Buyer Receipt Email {user ? '(optional if signed in with Pi)' : ''}</span>
               <input
                 type="email"
@@ -947,14 +953,14 @@ export function ListingsAndMatchingPage({
                 value={buyerEmail}
                 onChange={(e) => setBuyerEmail(e.target.value)}
                 placeholder={user && !user.email ? 'Optional for Pi OAuth orders' : 'you@example.com'}
-                className="w-full min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-sm text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
+                className="w-full min-h-[44px] rounded-md border border-strong bg-surface-alt px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
               />
             </label>
 
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-subtle pt-4">
               <div>
-                <div className="text-[11px] text-[#9AA3B5]">Estimated Total</div>
-                <div className="font-mono text-xl font-bold text-[#D4AF37] tabular-nums">
+                <div className="text-[11px] text-ink-muted">Estimated Total</div>
+                <div className="font-mono text-xl font-bold text-accent tabular-nums">
                   {formatPi(Number(inspectItem.pricePi) * (inspectItem.listingType === 'PRODUCT' ? orderQty : 1))}
                 </div>
               </div>
@@ -988,13 +994,13 @@ export function ListingsAndMatchingPage({
       >
         {offerModalReq && (
           <form onSubmit={handleSubmitSellerOffer} className="space-y-4">
-            <label className="block space-y-1.5 text-xs text-[#A3ACBE]">
+            <label className="block space-y-1.5 text-xs font-medium text-ink-2">
               <span>Your Active Listing</span>
               <select
                 required
                 value={offerListingId}
                 onChange={(e) => setOfferListingId(e.target.value)}
-                className="w-full min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-sm text-[#F1F3F7]"
+                className="w-full min-h-[44px] rounded-md border border-strong bg-surface-alt px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none"
               >
                 {merchantOwnListings.map((l) => (
                   <option key={l.id} value={l.id}>
@@ -1004,7 +1010,7 @@ export function ListingsAndMatchingPage({
               </select>
             </label>
 
-            <label className="block space-y-1.5 text-xs text-[#A3ACBE]">
+            <label className="block space-y-1.5 text-xs font-medium text-ink-2">
               <span>Offered Total Price (Pi)</span>
               <input
                 required
@@ -1013,11 +1019,11 @@ export function ListingsAndMatchingPage({
                 min="0.01"
                 value={offerPricePi}
                 onChange={(e) => setOfferPricePi(e.target.value)}
-                className="w-full min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 font-mono text-sm text-[#F1F3F7]"
+                className="w-full min-h-[44px] rounded-md border border-strong bg-surface-alt px-3 py-2 font-mono text-sm text-ink focus:border-accent focus:outline-none"
               />
             </label>
 
-            <label className="block space-y-1.5 text-xs text-[#A3ACBE]">
+            <label className="block space-y-1.5 text-xs font-medium text-ink-2">
               <span>Delivery Terms &amp; Timeline</span>
               <textarea
                 required
@@ -1026,11 +1032,11 @@ export function ListingsAndMatchingPage({
                 rows={3}
                 value={offerTerms}
                 onChange={(e) => setOfferTerms(e.target.value)}
-                className="w-full rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-sm text-[#F1F3F7]"
+                className="w-full rounded-md border border-strong bg-surface-alt px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none"
               />
             </label>
 
-            <div className="flex justify-end gap-2 border-t border-white/10 pt-3">
+            <div className="flex justify-end gap-2 border-t border-subtle pt-3">
               <Button type="button" variant="secondary" onClick={() => setOfferModalReq(null)}>
                 Cancel
               </Button>
@@ -1061,11 +1067,13 @@ export function CheckoutPage({
   const [stepUpActive, setStepUpActive] = useState(false);
   const [stepUpBusy, setStepUpBusy] = useState(false);
   const [hasWebAuthnCreds, setHasWebAuthnCreds] = useState(false);
+  const [webAuthnCaps, setWebAuthnCaps] = useState<WebAuthnCapabilities | null>(null);
   const [publicConfig, setPublicConfig] = useState<PublicPiConfig | null>(null);
   const [hasPiBrowser, setHasPiBrowser] = useState(false);
 
   useEffect(() => {
     void fetchPublicPiConfig().then(setPublicConfig);
+    void detectWebAuthnCapabilities().then(setWebAuthnCaps);
     setHasPiBrowser(Boolean(getWindowPi()));
   }, []);
 
@@ -1255,6 +1263,10 @@ export function CheckoutPage({
 
   const handleBiometricStepUp = async () => {
     setError('');
+    if (webAuthnCaps && !webAuthnCaps.supported) {
+      setError(webAuthnCaps.userGuidance);
+      return;
+    }
     setStepUpBusy(true);
     try {
       const optRes = await apiRequest<{ challengeId: string; options: Parameters<typeof startAuthentication>[0]['optionsJSON'] }>(
@@ -1270,7 +1282,7 @@ export function CheckoutPage({
       setNeedsStepUp(false);
       pushLog('Biometric hardware check passed (15-minute high-value approval window active).');
     } catch (e) {
-      setError(formatUserError(e, 'Biometric confirmation failed.'));
+      setError(formatWebAuthnBrowserError(e));
     } finally {
       setStepUpBusy(false);
     }
@@ -1291,59 +1303,59 @@ export function CheckoutPage({
       />
 
       {/* 3-Step Visual Progress */}
-      <ol className="grid grid-cols-3 gap-2 rounded-lg border border-white/10 bg-[#121620] p-3 text-xs">
-        <li className="flex items-center gap-2 font-medium text-emerald-300">
+      <ol className="grid grid-cols-3 gap-2 rounded-lg border border-subtle bg-surface p-3 text-xs shadow-xs">
+        <li className="flex items-center gap-2 font-medium text-good">
           <CheckCircle2 className="h-4 w-4 shrink-0" />
           <span>1. Order Locked</span>
         </li>
-        <li className="flex items-center gap-2 font-semibold text-[#D4AF37]">
+        <li className="flex items-center gap-2 font-semibold text-accent">
           <span className="font-mono">02.</span>
           <span>2. Authorize Pi</span>
         </li>
-        <li className="flex items-center gap-2 text-[#7E8799]">
+        <li className="flex items-center gap-2 text-ink-muted">
           <span className="font-mono">03.</span>
           <span>3. Verified Receipt</span>
         </li>
       </ol>
 
       <div className="grid grid-cols-1 gap-6 md:grid-cols-12">
-        <div className="md:col-span-7 rounded-lg border border-white/10 bg-[#121620] p-6 space-y-5">
+        <div className="md:col-span-7 rounded-lg border border-subtle bg-surface p-6 space-y-5 shadow-xs">
           <div className="space-y-1">
-            <div className="text-xs text-[#9AA3B5]">Item / Service Ordered</div>
-            <div className="text-base font-semibold text-[#F1F3F7]">
+            <div className="text-xs text-ink-muted">Item / Service Ordered</div>
+            <div className="text-base font-semibold text-ink">
               {order.itemTitle} (×{formatInteger(order.quantity)})
             </div>
           </div>
 
-          <div className="border-t border-white/10 pt-4 space-y-2.5 text-sm">
-            <div className="flex justify-between text-[#A3ACBE]">
+          <div className="border-t border-subtle pt-4 space-y-2.5 text-sm">
+            <div className="flex justify-between text-ink-2">
               <span>Subtotal</span>
               <span className="font-mono tabular-nums">
                 <PrivacyMask>{formatPi(order.subtotalPi)}</PrivacyMask>
               </span>
             </div>
-            <div className="flex justify-between text-[#A3ACBE]">
+            <div className="flex justify-between text-ink-2">
               <span>Merchant Discount</span>
               <span className="font-mono tabular-nums">
                 -<PrivacyMask>{formatPi(order.discountPi)}</PrivacyMask>
               </span>
             </div>
-            <div className="flex justify-between text-[#A3ACBE]">
+            <div className="flex justify-between text-ink-2">
               <span>Platform Service Fee ({(order.effectiveRateBps / 100).toFixed(2)}%)</span>
               <span className="font-mono tabular-nums">
                 <PrivacyMask>{formatPi(order.serviceFeePi)}</PrivacyMask>
               </span>
             </div>
-            <div className="flex justify-between border-t border-white/10 pt-3 text-base font-semibold text-[#F1F3F7]">
+            <div className="flex justify-between border-t border-subtle pt-3 text-base font-semibold text-ink">
               <span>Total Pi Payable</span>
-              <span className="font-mono text-[#D4AF37] tabular-nums">
+              <span className="font-mono text-accent tabular-nums">
                 <PrivacyMask>{formatPi(order.totalPi)}</PrivacyMask>
               </span>
             </div>
           </div>
 
-          <div className="rounded-md border border-white/10 bg-[#0B0D12] p-4 text-xs text-[#9AA3B5] space-y-1.5">
-            <div className="font-semibold text-[#F1F3F7]">Seller Details</div>
+          <div className="rounded-md border border-subtle bg-surface-alt p-4 text-xs text-ink-2 space-y-1.5">
+            <div className="font-semibold text-ink">Seller Details</div>
             <div>Business: {order.merchant.business_name}</div>
             <div>
               Verification:{' '}
@@ -1356,31 +1368,40 @@ export function CheckoutPage({
           </div>
         </div>
 
-        <div className="md:col-span-5 rounded-lg border border-white/10 bg-[#121620] p-6 space-y-4">
-          <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">Pay with Pi</h2>
-          <p className="text-xs leading-relaxed text-[#A3ACBE]">
+        <div className="md:col-span-5 rounded-lg border border-subtle bg-surface p-6 space-y-4 shadow-xs">
+          <h2 className="font-display text-lg font-semibold text-ink">Pay with Pi</h2>
+          <p className="text-xs leading-relaxed text-ink-2">
             Amounts are locked server-side before wallet approval. Your order is marked paid only after server-verified blockchain completion.
           </p>
 
           {(needsStepUp || (Number(order.totalPi) >= 100 && hasWebAuthnCreds && !stepUpActive)) && (
-            <div className="rounded-md border border-[#D4AF37]/40 bg-[#D4AF37]/10 p-3.5 space-y-2.5 text-xs">
-              <div className="flex items-start gap-2 text-[#F1F3F7]">
-                <Fingerprint className="h-4 w-4 text-[#D4AF37] shrink-0 mt-0.5" />
+            <div className="rounded-md border border-accent bg-accent-soft p-3.5 space-y-2.5 text-xs">
+              <div className="flex items-start gap-2 text-ink">
+                <Fingerprint className="h-4 w-4 text-accent shrink-0 mt-0.5" />
                 <div>
                   <div className="font-semibold">Biometric Security Check Required</div>
-                  <div className="text-[#A3ACBE] mt-0.5">
+                  <div className="text-ink-2 mt-0.5">
                     Orders of 100 Pi or more require TouchID, FaceID, or Passkey confirmation on your session.
                   </div>
+                  {webAuthnCaps && !webAuthnCaps.supported && (
+                    <div className="mt-1.5 text-warn font-medium">{webAuthnCaps.userGuidance}</div>
+                  )}
                 </div>
               </div>
               <Button
                 type="button"
-                disabled={stepUpBusy}
+                disabled={stepUpBusy || Boolean(webAuthnCaps && !webAuthnCaps.supported)}
                 onClick={handleBiometricStepUp}
                 className="w-full"
               >
                 <Fingerprint className="h-3.5 w-3.5" />
-                <span>{stepUpBusy ? 'Waiting for Device...' : 'Confirm with Passkey'}</span>
+                <span>
+                  {stepUpBusy
+                    ? 'Waiting for Device...'
+                    : webAuthnCaps && !webAuthnCaps.supported
+                      ? 'Passkey Unavailable Here'
+                      : 'Confirm with Passkey'}
+                </span>
               </Button>
             </div>
           )}
@@ -1391,22 +1412,22 @@ export function CheckoutPage({
 
           {error && <AlertBanner variant="error" message={error} onDismiss={() => setError('')} />}
 
-          <div className="rounded-md border border-white/10 bg-[#0B0D12] p-3 text-[11px] space-y-1.5 text-[#9AA3B5]">
+          <div className="rounded-md border border-subtle bg-surface-alt p-3 text-[11px] space-y-1.5 text-ink-muted">
             <div className="flex items-center justify-between gap-2">
               <span>Network Mode</span>
-              <span className="font-mono font-semibold text-[#D4AF37] text-right">
+              <span className="font-mono font-semibold text-accent text-right">
                 {humanizeNetworkMode(publicConfig?.piNetworkMode)}
               </span>
             </div>
             <div className="flex items-center justify-between gap-2">
               <span>Pi App ID</span>
-              <span className="font-mono text-[#F1F3F7] truncate">
+              <span className="font-mono text-ink truncate">
                 {publicConfig?.piAppId || 'Sandbox Mode'}
               </span>
             </div>
             <div className="flex items-center justify-between gap-2">
               <span>Pi Browser</span>
-              <span className={`font-mono ${hasPiBrowser ? 'text-emerald-300' : 'text-amber-300'}`}>
+              <span className={`font-mono font-semibold ${hasPiBrowser ? 'text-good' : 'text-warn'}`}>
                 {hasPiBrowser ? 'Connected' : 'Standard Browser'}
               </span>
             </div>
@@ -1437,7 +1458,7 @@ export function CheckoutPage({
           </div>
 
           {statusLog.length > 0 && (
-            <div className="rounded-md bg-[#080A0E] p-3 font-mono text-[11px] text-[#A3ACBE] space-y-1">
+            <div className="rounded-md border border-subtle bg-surface-alt p-3 font-mono text-[11px] text-ink-2 space-y-1">
               {statusLog.map((line) => (
                 <div key={line}>{line}</div>
               ))}
@@ -1472,53 +1493,53 @@ export function ConfirmationPage({
 
   return (
     <div className="mx-auto max-w-2xl px-4 sm:px-6 py-12 sm:py-16">
-      <div className="rounded-lg border border-white/10 bg-[#121620] p-6 sm:p-8 space-y-6">
+      <div className="rounded-lg border border-subtle bg-surface p-6 sm:p-8 space-y-6 shadow-xs">
         <div className="flex items-center gap-3">
-          <CheckCircle2 className="h-8 w-8 text-emerald-400 shrink-0" />
+          <CheckCircle2 className="h-8 w-8 text-good shrink-0" />
           <div>
-            <div className="text-xs text-emerald-400 font-medium">Payment Confirmed</div>
-            <h1 className="font-display text-2xl font-bold text-[#F1F3F7]">
+            <div className="text-xs text-good font-semibold">Payment Confirmed</div>
+            <h1 className="font-display text-2xl font-bold text-ink">
               Receipt · {receipt.orderReference}
             </h1>
           </div>
         </div>
 
-        <p className="text-xs leading-relaxed text-[#A3ACBE]">
+        <p className="text-xs leading-relaxed text-ink-2">
           Your payment has been recorded and verified by the backend ledger. You can export statements or track order status anytime in My Orders.
         </p>
 
-        <div className="divide-y divide-white/10 text-xs">
+        <div className="divide-y divide-subtle text-xs">
           <div className="flex justify-between py-2.5 gap-4">
-            <span className="text-[#9AA3B5]">Network</span>
-            <span className="font-mono text-[#F1F3F7]">{humanizeNetworkMode(receipt.network)}</span>
+            <span className="text-ink-muted">Network</span>
+            <span className="font-mono text-ink">{humanizeNetworkMode(receipt.network)}</span>
           </div>
           <div className="flex justify-between py-2.5 gap-4">
-            <span className="text-[#9AA3B5]">Pi Payment ID</span>
-            <span className="font-mono text-[#F1F3F7] truncate max-w-[260px]">
+            <span className="text-ink-muted">Pi Payment ID</span>
+            <span className="font-mono text-ink truncate max-w-[260px]">
               <PrivacyMask>{receipt.piPaymentId}</PrivacyMask>
             </span>
           </div>
           <div className="flex justify-between py-2.5 gap-4">
-            <span className="text-[#9AA3B5]">Blockchain TXID</span>
-            <span className="font-mono text-[#F1F3F7] truncate max-w-[260px]">
+            <span className="text-ink-muted">Blockchain TXID</span>
+            <span className="font-mono text-ink truncate max-w-[260px]">
               <PrivacyMask>{receipt.txid}</PrivacyMask>
             </span>
           </div>
           <div className="flex justify-between py-2.5 gap-4">
-            <span className="text-[#9AA3B5]">Total Paid</span>
-            <span className="font-mono font-semibold text-[#D4AF37] tabular-nums">
+            <span className="text-ink-muted">Total Paid</span>
+            <span className="font-mono font-semibold text-accent tabular-nums">
               <PrivacyMask>{formatPi(receipt.grossPi)}</PrivacyMask>
             </span>
           </div>
           <div className="flex justify-between py-2.5 gap-4">
-            <span className="text-[#9AA3B5]">Platform Service Fee</span>
-            <span className="font-mono text-[#F1F3F7] tabular-nums">
+            <span className="text-ink-muted">Platform Service Fee</span>
+            <span className="font-mono text-ink tabular-nums">
               <PrivacyMask>{formatPi(receipt.feePi)}</PrivacyMask>
             </span>
           </div>
           <div className="flex justify-between py-2.5 gap-4">
-            <span className="text-[#9AA3B5]">Seller Net Allocation</span>
-            <span className="font-mono text-[#F1F3F7] tabular-nums">
+            <span className="text-ink-muted">Seller Net Allocation</span>
+            <span className="font-mono text-ink tabular-nums">
               <PrivacyMask>{formatPi(receipt.netSellerPi)}</PrivacyMask>
             </span>
           </div>
@@ -2169,12 +2190,12 @@ export function TransactionHistoryPage({
 
   const renderSortIcon = (field: 'DATE' | 'AMOUNT' | 'STATUS') => {
     if (sortField !== field) {
-      return <ArrowUpDown className="h-3 w-3 text-[#7E8799]" />;
+      return <ArrowUpDown className="h-3 w-3 text-ink-muted" />;
     }
     return sortDirection === 'asc' ? (
-      <ArrowUp className="h-3 w-3 text-[#D4AF37]" />
+      <ArrowUp className="h-3 w-3 text-accent" />
     ) : (
-      <ArrowDown className="h-3 w-3 text-[#D4AF37]" />
+      <ArrowDown className="h-3 w-3 text-accent" />
     );
   };
 
@@ -2184,7 +2205,7 @@ export function TransactionHistoryPage({
   };
 
   const renderTableHead = () => (
-    <thead className="border-b border-white/10 text-[#9AA3B5]">
+    <thead className="border-b border-subtle text-ink-muted">
       <tr>
         <th className="px-4 py-3">Transaction &amp; Order</th>
         <th className="px-4 py-3">Seller / Address</th>
@@ -2193,8 +2214,8 @@ export function TransactionHistoryPage({
           <button
             type="button"
             onClick={() => handleToggleSort('AMOUNT')}
-            className={`inline-flex items-center justify-end gap-1.5 font-medium hover:text-[#F1F3F7] cursor-pointer whitespace-nowrap ${
-              sortField === 'AMOUNT' ? 'text-[#D4AF37]' : ''
+            className={`inline-flex items-center justify-end gap-1.5 font-medium hover:text-ink cursor-pointer whitespace-nowrap ${
+              sortField === 'AMOUNT' ? 'text-accent' : ''
             }`}
           >
             <span>Amount</span>
@@ -2205,8 +2226,8 @@ export function TransactionHistoryPage({
           <button
             type="button"
             onClick={() => handleToggleSort('STATUS')}
-            className={`inline-flex items-center gap-1.5 font-medium hover:text-[#F1F3F7] cursor-pointer whitespace-nowrap ${
-              sortField === 'STATUS' ? 'text-[#D4AF37]' : ''
+            className={`inline-flex items-center gap-1.5 font-medium hover:text-ink cursor-pointer whitespace-nowrap ${
+              sortField === 'STATUS' ? 'text-accent' : ''
             }`}
           >
             <span>Status</span>
@@ -2217,8 +2238,8 @@ export function TransactionHistoryPage({
           <button
             type="button"
             onClick={() => handleToggleSort('DATE')}
-            className={`inline-flex items-center gap-1.5 font-medium hover:text-[#F1F3F7] cursor-pointer whitespace-nowrap ${
-              sortField === 'DATE' ? 'text-[#D4AF37]' : ''
+            className={`inline-flex items-center gap-1.5 font-medium hover:text-ink cursor-pointer whitespace-nowrap ${
+              sortField === 'DATE' ? 'text-accent' : ''
             }`}
           >
             <span>Date</span>
@@ -2246,16 +2267,16 @@ export function TransactionHistoryPage({
     const canReview = p.status === 'COMPLETED' && (p.order_status === 'PAID' || p.order_status === 'FULFILLED') && !reviewedOrderIds[orderIdStr];
 
     return (
-      <article key={String(p.id)} className="rounded-lg border border-white/10 bg-[#121620] p-4 space-y-3">
+      <article key={String(p.id)} className="rounded-lg border border-subtle bg-surface p-4 space-y-3 shadow-xs">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0 space-y-0.5">
-            <div className="font-medium text-sm text-[#F1F3F7] truncate">{String(p.business_name)}</div>
-            <div className="font-mono text-[11px] text-[#7E8799] truncate">
+            <div className="font-medium text-sm text-ink truncate">{String(p.business_name)}</div>
+            <div className="font-mono text-[11px] text-ink-muted truncate">
               <PrivacyMask>{String(p.order_reference)}</PrivacyMask>
             </div>
           </div>
           <div className="text-right shrink-0 space-y-0.5">
-            <div className="font-mono text-sm font-semibold text-[#D4AF37] tabular-nums">
+            <div className="font-mono text-sm font-semibold text-accent tabular-nums">
               <PrivacyMask>{formatPi(String(p.amountPi || '0'))}</PrivacyMask>
             </div>
             <div>
@@ -2266,7 +2287,7 @@ export function TransactionHistoryPage({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#9AA3B5] border-t border-white/10 pt-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-ink-muted border-t border-subtle pt-2.5">
           <span className="font-mono truncate max-w-[180px]">
             <PrivacyMask>{txDisplay}</PrivacyMask>
           </span>
@@ -2274,13 +2295,13 @@ export function TransactionHistoryPage({
         </div>
 
         {(privateLabel || privateNote) && (
-          <div className="rounded bg-[#0B0D12] p-2 text-[11px] text-[#A3ACBE]">
-            {privateLabel && <span className="font-semibold text-[#D4AF37] mr-2">[{privateLabel}]</span>}
+          <div className="rounded bg-surface-alt p-2 text-[11px] text-ink-2">
+            {privateLabel && <span className="font-semibold text-accent mr-2">[{privateLabel}]</span>}
             {privateNote}
           </div>
         )}
 
-        <div className="flex flex-wrap items-center gap-2 border-t border-white/10 pt-2.5">
+        <div className="flex flex-wrap items-center gap-2 border-t border-subtle pt-2.5">
           {recipientAddr && (
             <button
               type="button"
@@ -2288,8 +2309,8 @@ export function TransactionHistoryPage({
               onClick={() => handleToggleFavoriteWallet(p)}
               className={`inline-flex min-h-[36px] items-center gap-1 rounded border px-2.5 py-1 text-xs cursor-pointer ${
                 isFav
-                  ? 'border-[#D4AF37]/50 bg-[#D4AF37]/10 text-[#D4AF37]'
-                  : 'border-white/15 text-[#A3ACBE]'
+                  ? 'border-accent bg-accent-soft text-accent font-semibold'
+                  : 'border-strong bg-surface-alt text-ink-2 hover:text-ink'
               }`}
             >
               <Star className={`h-3 w-3 ${isFav ? 'fill-current' : ''}`} />
@@ -2299,7 +2320,7 @@ export function TransactionHistoryPage({
           <button
             type="button"
             onClick={() => openNoteEditor(p)}
-            className="inline-flex min-h-[36px] items-center gap-1 rounded border border-white/15 px-2.5 py-1 text-xs text-[#A3ACBE] cursor-pointer"
+            className="inline-flex min-h-[36px] items-center gap-1 rounded border border-strong bg-surface-alt px-2.5 py-1 text-xs text-ink-2 hover:text-ink cursor-pointer"
           >
             <StickyNote className="h-3 w-3" />
             <span>{privateLabel || privateNote ? 'Edit Note' : 'Add Note'}</span>
@@ -2312,7 +2333,7 @@ export function TransactionHistoryPage({
                 setReviewRating(5);
                 setReviewComment('');
               }}
-              className="inline-flex min-h-[36px] items-center gap-1 rounded border border-[#D4AF37]/40 bg-[#D4AF37]/10 px-2.5 py-1 text-xs text-[#D4AF37] cursor-pointer"
+              className="inline-flex min-h-[36px] items-center gap-1 rounded border border-accent bg-accent-soft px-2.5 py-1 text-xs text-accent font-medium cursor-pointer"
             >
               <MessageSquarePlus className="h-3 w-3" />
               <span>Rate Order</span>
@@ -2323,14 +2344,14 @@ export function TransactionHistoryPage({
               <button
                 type="button"
                 onClick={() => handleRequestRefund(orderIdStr)}
-                className="inline-flex min-h-[36px] items-center rounded border border-white/15 px-2.5 py-1 text-xs text-[#D4AF37] cursor-pointer"
+                className="inline-flex min-h-[36px] items-center rounded border border-strong bg-surface-alt px-2.5 py-1 text-xs text-accent font-medium cursor-pointer"
               >
                 Refund
               </button>
               <button
                 type="button"
                 onClick={() => openDisputeModal(p)}
-                className="inline-flex min-h-[36px] items-center rounded border border-red-500/30 px-2.5 py-1 text-xs text-red-300 cursor-pointer"
+                className="inline-flex min-h-[36px] items-center rounded border border-bad-border bg-bad-soft px-2.5 py-1 text-xs text-bad font-medium cursor-pointer"
               >
                 Dispute
               </button>
@@ -2340,7 +2361,7 @@ export function TransactionHistoryPage({
             <button
               type="button"
               onClick={() => setViewingDisputePayment(p)}
-              className="inline-flex min-h-[36px] items-center rounded border border-red-500/30 px-2.5 py-1 text-xs text-red-300 cursor-pointer"
+              className="inline-flex min-h-[36px] items-center rounded border border-bad-border bg-bad-soft px-2.5 py-1 text-xs text-bad font-medium cursor-pointer"
             >
               View Dispute
             </button>
@@ -2365,20 +2386,20 @@ export function TransactionHistoryPage({
     const canReview = p.status === 'COMPLETED' && (p.order_status === 'PAID' || p.order_status === 'FULFILLED') && !reviewedOrderIds[orderIdStr];
 
     return (
-      <tr key={String(p.id)} className="hover:bg-white/[0.02]">
+      <tr key={String(p.id)} className="hover:bg-surface-hover/50">
         <td className="px-4 py-3">
-          <div className="font-mono text-[#F1F3F7] max-w-[180px] truncate" title={txDisplay}>
+          <div className="font-mono text-ink max-w-[180px] truncate" title={txDisplay}>
             <PrivacyMask>{txDisplay}</PrivacyMask>
           </div>
-          <div className="font-mono text-[11px] text-[#7E8799] whitespace-nowrap">
+          <div className="font-mono text-[11px] text-ink-muted whitespace-nowrap">
             <PrivacyMask>{String(p.order_reference)}</PrivacyMask>
           </div>
         </td>
         <td className="px-4 py-3">
-          <div className="text-[#D1D7E3] font-medium">{String(p.business_name)}</div>
+          <div className="text-ink font-medium">{String(p.business_name)}</div>
           {recipientAddr && (
             <div className="mt-0.5 flex items-center gap-2">
-              <span className="font-mono text-[11px] text-[#7E8799] max-w-[175px] truncate" title={recipientAddr}>
+              <span className="font-mono text-[11px] text-ink-muted max-w-[175px] truncate" title={recipientAddr}>
                 <PrivacyMask>{recipientAddr}</PrivacyMask>
               </span>
               <button
@@ -2389,8 +2410,8 @@ export function TransactionHistoryPage({
                 aria-label={isFav ? `Remove ${recipientAddr} from Favorites` : `Save ${recipientAddr} to Favorites`}
                 className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors disabled:opacity-40 ${
                   isFav
-                    ? 'border-[#D4AF37]/50 bg-[#D4AF37]/15 text-[#D4AF37]'
-                    : 'border-white/15 bg-[#0B0D12] text-[#9AA3B5] hover:border-[#D4AF37]/40 hover:text-[#D4AF37]'
+                    ? 'border-accent bg-accent-soft text-accent'
+                    : 'border-strong bg-surface-alt text-ink-muted hover:border-accent hover:text-accent'
                 }`}
               >
                 <Star className={`h-2.5 w-2.5 shrink-0 ${isFav ? 'fill-current' : ''}`} />
@@ -2399,8 +2420,8 @@ export function TransactionHistoryPage({
             </div>
           )}
         </td>
-        <td className="px-4 py-3 font-mono text-[#9AA3B5] whitespace-nowrap">{String(p.network_environment)}</td>
-        <td className="px-4 py-3 text-right font-mono text-[#D4AF37] tabular-nums whitespace-nowrap">
+        <td className="px-4 py-3 font-mono text-ink-muted whitespace-nowrap">{String(p.network_environment)}</td>
+        <td className="px-4 py-3 text-right font-mono font-semibold text-accent tabular-nums whitespace-nowrap">
           <PrivacyMask>{formatPi(String(p.amountPi || '0'))}</PrivacyMask>
         </td>
         <td className="px-4 py-3 whitespace-nowrap">
@@ -2408,23 +2429,23 @@ export function TransactionHistoryPage({
             {humanizeStatus(p.status)}
           </StatusText>
         </td>
-        <td className="px-4 py-3 text-[#9AA3B5] tabular-nums whitespace-nowrap">
+        <td className="px-4 py-3 text-ink-muted tabular-nums whitespace-nowrap">
           {formatDateTime(p.created_at)}
         </td>
         <td className="px-4 py-3 max-w-[200px]">
           <div className="flex flex-col gap-1">
             {privateLabel && (
-              <span className="inline-flex w-fit items-center gap-1 rounded border border-[#D4AF37]/30 bg-[#D4AF37]/10 px-1.5 py-0.5 text-[10px] font-medium text-[#D4AF37] whitespace-nowrap">
+              <span className="inline-flex w-fit items-center gap-1 rounded border border-accent/40 bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent whitespace-nowrap">
                 <Tag className="h-2.5 w-2.5 shrink-0" />
                 <span>{privateLabel}</span>
               </span>
             )}
             {privateNote ? (
-              <span className="text-[11px] text-[#A3ACBE] truncate" title={privateNote}>
+              <span className="text-[11px] text-ink-2 truncate" title={privateNote}>
                 {privateNote}
               </span>
             ) : (
-              !privateLabel && <span className="text-[11px] text-[#5C6475]">—</span>
+              !privateLabel && <span className="text-[11px] text-ink-muted">—</span>
             )}
           </div>
         </td>
@@ -2432,7 +2453,7 @@ export function TransactionHistoryPage({
           <button
             type="button"
             onClick={() => openNoteEditor(p)}
-            className="inline-flex items-center gap-1 text-xs text-[#A3ACBE] hover:text-[#D4AF37] cursor-pointer"
+            className="inline-flex items-center gap-1 text-xs text-ink-2 hover:text-accent cursor-pointer"
           >
             <StickyNote className="h-3 w-3 shrink-0" />
             <span>{privateLabel || privateNote ? 'Edit Note' : 'Note'}</span>
@@ -2445,20 +2466,20 @@ export function TransactionHistoryPage({
                 setReviewRating(5);
                 setReviewComment('');
               }}
-              className="text-xs text-[#D4AF37] hover:underline cursor-pointer"
+              className="text-xs font-medium text-accent hover:underline cursor-pointer"
             >
               Rate
             </button>
           )}
           {p.status === 'COMPLETED' && (
             <>
-              <button type="button" onClick={() => handleRequestRefund(orderIdStr)} className="text-xs text-[#A3ACBE] hover:text-[#D4AF37] hover:underline cursor-pointer">
+              <button type="button" onClick={() => handleRequestRefund(orderIdStr)} className="text-xs text-ink-2 hover:text-accent hover:underline cursor-pointer">
                 Refund
               </button>
               <button
                 type="button"
                 onClick={() => openDisputeModal(p)}
-                className="text-xs text-red-400 hover:underline cursor-pointer"
+                className="text-xs font-medium text-bad hover:underline cursor-pointer"
               >
                 Dispute
               </button>
@@ -2468,7 +2489,7 @@ export function TransactionHistoryPage({
             <button
               type="button"
               onClick={() => setViewingDisputePayment(p)}
-              className="text-xs text-red-300 hover:underline cursor-pointer"
+              className="text-xs font-medium text-bad hover:underline cursor-pointer"
             >
               View Dispute
             </button>
@@ -2545,18 +2566,18 @@ export function TransactionHistoryPage({
         />
       </ErrorBoundary>
 
-      <div className="flex flex-col gap-3 rounded-lg border border-white/10 bg-[#121620] p-4">
+      <div className="flex flex-col gap-3 rounded-lg border border-subtle bg-surface p-4 shadow-xs">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
           <div className="flex flex-1 items-center gap-2">
             <div className="relative flex-1">
-              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#7E8799]" />
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-muted" />
               <input
                 type="search"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Search by seller, order reference, transaction ID, or note..."
                 aria-label="Search by recipient address or transaction ID"
-                className="w-full min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] py-2 pl-9 pr-3 text-xs text-[#F1F3F7] placeholder:text-[#7E8799] focus:border-[#D4AF37] focus:outline-none"
+                className="w-full min-h-[42px] rounded-md border border-strong bg-surface-alt py-2 pl-9 pr-3 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
               />
             </div>
             <Button
@@ -2575,7 +2596,7 @@ export function TransactionHistoryPage({
               value={statusFilter}
               onChange={(e) => setStatusFilter(e.target.value)}
               aria-label="Filter by payment status"
-              className="min-h-[40px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
+              className="min-h-[40px] rounded-md border border-strong bg-surface-alt px-3 py-2 text-xs text-ink focus:border-accent focus:outline-none"
             >
               <option value="ALL">All Statuses</option>
               {availableStatuses.map((status) => (
@@ -2588,7 +2609,7 @@ export function TransactionHistoryPage({
               value={networkFilter}
               onChange={(e) => setNetworkFilter(e.target.value)}
               aria-label="Filter by network"
-              className="min-h-[40px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
+              className="min-h-[40px] rounded-md border border-strong bg-surface-alt px-3 py-2 text-xs text-ink focus:border-accent focus:outline-none"
             >
               <option value="ALL">All Networks</option>
               {availableNetworks.map((net) => (
@@ -2603,8 +2624,8 @@ export function TransactionHistoryPage({
               aria-pressed={favoritesOnly}
               className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-md border px-3 py-2 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                 favoritesOnly
-                  ? 'border-[#D4AF37]/60 bg-[#D4AF37]/15 text-[#D4AF37]'
-                  : 'border-white/15 bg-[#0B0D12] text-[#A3ACBE] hover:border-white/30 hover:text-[#F1F3F7]'
+                  ? 'border-accent bg-accent-soft text-accent font-semibold'
+                  : 'border-strong bg-surface-alt text-ink-2 hover:border-accent hover:text-ink'
               }`}
             >
               <Star className={`h-3 w-3 shrink-0 ${favoritesOnly ? 'fill-current' : ''}`} />
@@ -2620,26 +2641,26 @@ export function TransactionHistoryPage({
                   setTimeRange('ALL');
                   setFavoritesOnly(false);
                 }}
-                className="min-h-[40px] rounded-md border border-white/15 px-3 py-2 text-xs text-[#A3ACBE] hover:border-white/30 hover:text-[#F1F3F7] whitespace-nowrap shrink-0 cursor-pointer"
+                className="min-h-[40px] rounded-md border border-strong px-3 py-2 text-xs text-ink-2 hover:border-accent hover:text-ink whitespace-nowrap shrink-0 cursor-pointer"
               >
                 Clear
               </button>
             )}
-            <span className="font-mono text-[11px] text-[#9AA3B5] tabular-nums whitespace-nowrap shrink-0 px-1">
+            <span className="font-mono text-[11px] text-ink-muted tabular-nums whitespace-nowrap shrink-0 px-1">
               {filteredPayments.length} / {payments.length}
             </span>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3">
-          <div className="flex items-center gap-2 text-xs text-[#9AA3B5]">
-            <Layers className="h-3.5 w-3.5 text-[#D4AF37] shrink-0" />
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-subtle pt-3">
+          <div className="flex items-center gap-2 text-xs text-ink-muted">
+            <Layers className="h-3.5 w-3.5 text-accent shrink-0" />
             <span>Date Grouping:</span>
           </div>
           <div
             role="group"
             aria-label="Group transactions by date"
-            className="inline-flex flex-wrap items-center gap-1 rounded-md border border-white/10 bg-[#0B0D12] p-1"
+            className="inline-flex flex-wrap items-center gap-1 rounded-md border border-subtle bg-surface-alt p-1"
           >
             {(
               [
@@ -2657,8 +2678,8 @@ export function TransactionHistoryPage({
                   onClick={() => setGroupBy(opt.value)}
                   className={`rounded px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                     active
-                      ? 'bg-[#D4AF37] text-[#0B0D12] font-semibold'
-                      : 'text-[#9AA3B5] hover:text-[#F1F3F7]'
+                      ? 'bg-accent-fill text-[#0B0D12] font-semibold'
+                      : 'text-ink-muted hover:text-ink'
                   }`}
                 >
                   {opt.label}
@@ -2670,29 +2691,29 @@ export function TransactionHistoryPage({
       </div>
 
       {openInvoices.length > 0 && (
-        <div className="rounded-lg border border-[#D4AF37]/30 bg-[#121620] p-5 space-y-3">
+        <div className="rounded-lg border border-accent bg-surface p-5 space-y-3 shadow-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h2 className="font-display text-base font-semibold text-[#F1F3F7]">
+              <h2 className="font-display text-base font-semibold text-ink">
                 Open Subscription Invoices &amp; Payment Requests
               </h2>
-              <p className="text-xs text-[#9AA3B5]">
+              <p className="text-xs text-ink-muted">
                 Pending seller invoices ready for Pi Checkout.
               </p>
             </div>
-            <span className="font-mono text-xs text-[#D4AF37] tabular-nums">{openInvoices.length} awaiting payment</span>
+            <span className="font-mono text-xs font-semibold text-accent tabular-nums">{openInvoices.length} awaiting payment</span>
           </div>
-          <div className="divide-y divide-white/10">
+          <div className="divide-y divide-subtle">
             {openInvoices.map((inv) => (
               <div key={inv.id} className="flex flex-wrap items-center justify-between gap-3 py-2.5 text-xs">
                 <div className="space-y-0.5">
-                  <div className="font-medium text-[#F1F3F7]">{inv.itemTitle}</div>
-                  <div className="font-mono text-[11px] text-[#9AA3B5]">
+                  <div className="font-medium text-ink">{inv.itemTitle}</div>
+                  <div className="font-mono text-[11px] text-ink-muted">
                     <PrivacyMask>{inv.orderReference}</PrivacyMask> · {inv.merchant.business_name}
                   </div>
                 </div>
                 <div className="flex items-center gap-3">
-                  <span className="font-mono font-semibold text-[#D4AF37] tabular-nums">
+                  <span className="font-mono font-semibold text-accent tabular-nums">
                     <PrivacyMask>{formatPi(inv.totalPi)}</PrivacyMask>
                   </span>
                   {onStartCheckout && (
@@ -2740,10 +2761,10 @@ export function TransactionHistoryPage({
           <div className="md:hidden space-y-3">
             {sortedPayments.map(renderMobileCard)}
           </div>
-          <div className="hidden md:block overflow-x-auto rounded-lg border border-white/10 bg-[#121620]">
+          <div className="hidden md:block overflow-x-auto rounded-lg border border-subtle bg-surface shadow-xs">
             <table className="w-full text-left text-xs">
               {renderTableHead()}
-              <tbody className="divide-y divide-white/5">
+              <tbody className="divide-y divide-subtle">
                 {sortedPayments.map(renderTransactionRow)}
               </tbody>
             </table>
@@ -2752,17 +2773,17 @@ export function TransactionHistoryPage({
       ) : (
         <div className="space-y-4">
           {groupedPayments.map((group) => (
-            <div key={group.key} className="overflow-hidden rounded-lg border border-white/10 bg-[#121620]">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-[#0B0D12] px-4 py-3">
+            <div key={group.key} className="overflow-hidden rounded-lg border border-subtle bg-surface shadow-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-subtle bg-surface-alt px-4 py-3">
                 <div className="flex items-center gap-2">
-                  <Calendar className="h-3.5 w-3.5 text-[#D4AF37] shrink-0" />
-                  <span className="font-display text-sm font-semibold text-[#F1F3F7]">{group.label}</span>
+                  <Calendar className="h-3.5 w-3.5 text-accent shrink-0" />
+                  <span className="font-display text-sm font-semibold text-ink">{group.label}</span>
                 </div>
                 <div className="flex items-center gap-4 font-mono text-xs tabular-nums">
-                  <span className="text-[#9AA3B5]">
+                  <span className="text-ink-muted">
                     {group.items.length} transaction{group.items.length === 1 ? '' : 's'}
                   </span>
-                  <span className="font-semibold text-[#D4AF37]">
+                  <span className="font-semibold text-accent">
                     Subtotal: <PrivacyMask>{formatPi(group.totalPi.toFixed(2))}</PrivacyMask>
                   </span>
                 </div>
@@ -2773,7 +2794,7 @@ export function TransactionHistoryPage({
               <div className="hidden md:block overflow-x-auto">
                 <table className="w-full text-left text-xs">
                   {renderTableHead()}
-                  <tbody className="divide-y divide-white/5">
+                  <tbody className="divide-y divide-subtle">
                     {group.items.map(renderTransactionRow)}
                   </tbody>
                 </table>
@@ -2786,28 +2807,28 @@ export function TransactionHistoryPage({
       {/* CSV / PDF Export Modal */}
       {isExportModalOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
           onClick={() => setIsExportModalOpen(false)}
         >
           <div
             role="dialog"
             aria-modal="true"
             aria-labelledby="export-csv-modal-title"
-            className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-lg border border-white/15 bg-[#121620] p-6 shadow-2xl space-y-5"
+            className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-lg border border-strong bg-surface p-6 shadow-2xl space-y-5"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-start justify-between gap-4 border-b border-white/10 pb-4">
+            <div className="flex items-start justify-between gap-4 border-b border-subtle pb-4">
               <div className="space-y-1">
-                <div className="flex items-center gap-2 text-[#D4AF37]">
+                <div className="flex items-center gap-2 text-accent">
                   <Calendar className="h-4 w-4 shrink-0" />
-                  <span className="text-[11px] font-mono uppercase tracking-wider">
+                  <span className="text-[11px] font-mono font-semibold uppercase tracking-wider">
                     {exportFormat === 'PDF' ? 'PDF Statement' : 'CSV Spreadsheet Export'}
                   </span>
                 </div>
-                <h2 id="export-csv-modal-title" className="font-display text-lg font-semibold text-[#F1F3F7]">
+                <h2 id="export-csv-modal-title" className="font-display text-lg font-semibold text-ink">
                   {exportFormat === 'PDF' ? 'Download Printable PDF Statement' : 'Select Export Date Range'}
                 </h2>
-                <p className="text-xs text-[#9AA3B5]">
+                <p className="text-xs text-ink-muted">
                   Export uses your active search, status, network, and time-range filters. Leave dates blank to include all filtered records.
                 </p>
               </div>
@@ -2815,20 +2836,20 @@ export function TransactionHistoryPage({
                 type="button"
                 aria-label="Close export modal"
                 onClick={() => setIsExportModalOpen(false)}
-                className="rounded-md p-1.5 text-[#9AA3B5] hover:bg-white/5 hover:text-[#F1F3F7] cursor-pointer"
+                className="rounded-md p-1.5 text-ink-muted hover:bg-surface-hover hover:text-ink cursor-pointer"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            <div className="flex items-center justify-between rounded-md border border-white/10 bg-[#0B0D12] px-3 py-2">
-              <span className="text-xs text-[#9AA3B5]">Export format</span>
+            <div className="flex items-center justify-between rounded-md border border-subtle bg-surface-alt px-3 py-2">
+              <span className="text-xs text-ink-muted">Export format</span>
               <div role="group" aria-label="Export format" className="inline-flex gap-1">
                 <button
                   type="button"
                   onClick={() => setExportFormat('CSV')}
                   className={`rounded px-2.5 py-1 text-[11px] font-semibold cursor-pointer ${
-                    exportFormat === 'CSV' ? 'bg-[#D4AF37] text-[#0B0D12]' : 'text-[#9AA3B5] hover:text-[#F1F3F7]'
+                    exportFormat === 'CSV' ? 'bg-accent-fill text-[#0B0D12]' : 'text-ink-muted hover:text-ink'
                   }`}
                 >
                   CSV
@@ -2837,7 +2858,7 @@ export function TransactionHistoryPage({
                   type="button"
                   onClick={() => setExportFormat('PDF')}
                   className={`rounded px-2.5 py-1 text-[11px] font-semibold cursor-pointer ${
-                    exportFormat === 'PDF' ? 'bg-[#D4AF37] text-[#0B0D12]' : 'text-[#9AA3B5] hover:text-[#F1F3F7]'
+                    exportFormat === 'PDF' ? 'bg-accent-fill text-[#0B0D12]' : 'text-ink-muted hover:text-ink'
                   }`}
                 >
                   PDF Report
@@ -2847,14 +2868,14 @@ export function TransactionHistoryPage({
 
             <div className="space-y-3">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="text-[11px] text-[#9AA3B5] mr-1">Quick range:</span>
+                <span className="text-[11px] text-ink-muted mr-1">Quick range:</span>
                 <button
                   type="button"
                   onClick={() => applyDatePreset('ALL')}
                   className={`rounded border px-2.5 py-1 text-[11px] whitespace-nowrap cursor-pointer ${
                     !exportStartDate && !exportEndDate
-                      ? 'border-[#D4AF37]/60 bg-[#D4AF37]/15 text-[#D4AF37]'
-                      : 'border-white/15 bg-[#0B0D12] text-[#A3ACBE] hover:border-white/30'
+                      ? 'border-accent bg-accent-soft text-accent font-semibold'
+                      : 'border-strong bg-surface-alt text-ink-2 hover:border-accent'
                   }`}
                 >
                   All Dates
@@ -2862,21 +2883,21 @@ export function TransactionHistoryPage({
                 <button
                   type="button"
                   onClick={() => applyDatePreset('7D')}
-                  className="rounded border border-white/15 bg-[#0B0D12] px-2.5 py-1 text-[11px] text-[#A3ACBE] hover:border-[#D4AF37]/50 hover:text-[#F1F3F7] whitespace-nowrap cursor-pointer"
+                  className="rounded border border-strong bg-surface-alt px-2.5 py-1 text-[11px] text-ink-2 hover:border-accent hover:text-ink whitespace-nowrap cursor-pointer"
                 >
                   Last 7 Days
                 </button>
                 <button
                   type="button"
                   onClick={() => applyDatePreset('30D')}
-                  className="rounded border border-white/15 bg-[#0B0D12] px-2.5 py-1 text-[11px] text-[#A3ACBE] hover:border-[#D4AF37]/50 hover:text-[#F1F3F7] whitespace-nowrap cursor-pointer"
+                  className="rounded border border-strong bg-surface-alt px-2.5 py-1 text-[11px] text-ink-2 hover:border-accent hover:text-ink whitespace-nowrap cursor-pointer"
                 >
                   Last 30 Days
                 </button>
                 <button
                   type="button"
                   onClick={() => applyDatePreset('MONTH')}
-                  className="rounded border border-white/15 bg-[#0B0D12] px-2.5 py-1 text-[11px] text-[#A3ACBE] hover:border-[#D4AF37]/50 hover:text-[#F1F3F7] whitespace-nowrap cursor-pointer"
+                  className="rounded border border-strong bg-surface-alt px-2.5 py-1 text-[11px] text-ink-2 hover:border-accent hover:text-ink whitespace-nowrap cursor-pointer"
                 >
                   This Month
                 </button>
@@ -2884,25 +2905,25 @@ export function TransactionHistoryPage({
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <label className="block space-y-1.5">
-                  <span className="block text-[11px] font-medium text-[#A3ACBE]">Start Date</span>
+                  <span className="block text-[11px] font-medium text-ink-2">Start Date</span>
                   <input
                     type="date"
                     value={exportStartDate}
                     max={exportEndDate || undefined}
                     onChange={(e) => setExportStartDate(e.target.value)}
                     aria-label="Export start date"
-                    className="w-full rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 font-mono text-xs text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
+                    className="w-full rounded-md border border-strong bg-surface-alt px-3 py-2 font-mono text-xs text-ink focus:border-accent focus:outline-none"
                   />
                 </label>
                 <label className="block space-y-1.5">
-                  <span className="block text-[11px] font-medium text-[#A3ACBE]">End Date</span>
+                  <span className="block text-[11px] font-medium text-ink-2">End Date</span>
                   <input
                     type="date"
                     value={exportEndDate}
                     min={exportStartDate || undefined}
                     onChange={(e) => setExportEndDate(e.target.value)}
                     aria-label="Export end date"
-                    className="w-full rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 font-mono text-xs text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
+                    className="w-full rounded-md border border-strong bg-surface-alt px-3 py-2 font-mono text-xs text-ink focus:border-accent focus:outline-none"
                   />
                 </label>
               </div>
@@ -2911,28 +2932,28 @@ export function TransactionHistoryPage({
             {isInvalidDateRange ? (
               <AlertBanner variant="error" message="Start date must be on or before end date." />
             ) : (
-              <div className="rounded-md border border-white/10 bg-[#0B0D12] p-3.5 text-xs space-y-1.5">
+              <div className="rounded-md border border-subtle bg-surface-alt p-3.5 text-xs space-y-1.5">
                 <div className="flex items-center justify-between">
-                  <span className="text-[#9AA3B5]">Transactions to export</span>
-                  <span className="font-mono font-semibold text-[#F1F3F7] tabular-nums">
+                  <span className="text-ink-muted">Transactions to export</span>
+                  <span className="font-mono font-semibold text-ink tabular-nums">
                     {exportCandidatePayments.length} of {filteredPayments.length} filtered
                   </span>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span className="text-[#9AA3B5]">Total export volume</span>
-                  <span className="font-mono font-semibold text-[#D4AF37] tabular-nums">
+                  <span className="text-ink-muted">Total export volume</span>
+                  <span className="font-mono font-semibold text-accent tabular-nums">
                     {formatPi(exportTotalPi)}
                   </span>
                 </div>
                 {exportCandidatePayments.length === 0 && (
-                  <p className="pt-1 text-[11px] text-amber-300">
+                  <p className="pt-1 text-[11px] text-warn">
                     No filtered transactions fall within this date range.
                   </p>
                 )}
               </div>
             )}
 
-            <div className="flex items-center justify-end gap-3 border-t border-white/10 pt-4">
+            <div className="flex items-center justify-end gap-3 border-t border-subtle pt-4">
               <Button type="button" variant="secondary" onClick={() => setIsExportModalOpen(false)}>
                 Cancel
               </Button>
@@ -2952,7 +2973,7 @@ export function TransactionHistoryPage({
       {/* Private Note Editor Modal */}
       {editingNotePayment && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
           onClick={() => setEditingNotePayment(null)}
         >
           <form
@@ -2961,18 +2982,18 @@ export function TransactionHistoryPage({
             aria-labelledby="private-note-modal-title"
             onSubmit={(e) => handleSavePrivateNote(e, false)}
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-lg border border-white/15 bg-[#121620] p-6 shadow-2xl space-y-4"
+            className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-lg border border-strong bg-surface p-6 shadow-2xl space-y-4"
           >
-            <div className="flex items-start justify-between gap-4 border-b border-white/10 pb-3">
+            <div className="flex items-start justify-between gap-4 border-b border-subtle pb-3">
               <div className="space-y-1">
-                <div className="flex items-center gap-2 text-[#D4AF37]">
+                <div className="flex items-center gap-2 text-accent">
                   <StickyNote className="h-4 w-4 shrink-0" />
-                  <span className="font-mono text-[11px] uppercase tracking-wider">Private Bookkeeping</span>
+                  <span className="font-mono text-[11px] font-semibold uppercase tracking-wider">Private Bookkeeping</span>
                 </div>
-                <h2 id="private-note-modal-title" className="font-display text-lg font-semibold text-[#F1F3F7]">
+                <h2 id="private-note-modal-title" className="font-display text-lg font-semibold text-ink">
                   Transaction Label &amp; Note
                 </h2>
-                <p className="font-mono text-[11px] text-[#9AA3B5]">
+                <p className="font-mono text-[11px] text-ink-muted">
                   {String(editingNotePayment.order_reference)} · {formatPi(String(editingNotePayment.amountPi))}
                 </p>
               </div>
@@ -2980,7 +3001,7 @@ export function TransactionHistoryPage({
                 type="button"
                 aria-label="Close note editor"
                 onClick={() => setEditingNotePayment(null)}
-                className="rounded-md p-1.5 text-[#9AA3B5] hover:bg-white/5 hover:text-[#F1F3F7] cursor-pointer"
+                className="rounded-md p-1.5 text-ink-muted hover:bg-surface-hover hover:text-ink cursor-pointer"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -2988,7 +3009,7 @@ export function TransactionHistoryPage({
 
             <div className="space-y-2">
               <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-[11px] text-[#9AA3B5] mr-1">Quick labels:</span>
+                <span className="text-[11px] text-ink-muted mr-1">Quick labels:</span>
                 {['Business Expense', 'Inventory', 'Client Billing', 'Reimbursable', 'Personal'].map((preset) => (
                   <button
                     key={preset}
@@ -2996,8 +3017,8 @@ export function TransactionHistoryPage({
                     onClick={() => setNoteLabelInput(preset)}
                     className={`rounded border px-2 py-0.5 text-[11px] cursor-pointer ${
                       noteLabelInput === preset
-                        ? 'border-[#D4AF37]/60 bg-[#D4AF37]/15 text-[#D4AF37]'
-                        : 'border-white/15 bg-[#0B0D12] text-[#A3ACBE] hover:text-[#F1F3F7]'
+                        ? 'border-accent bg-accent-soft text-accent font-semibold'
+                        : 'border-strong bg-surface-alt text-ink-2 hover:text-ink'
                     }`}
                   >
                     {preset}
@@ -3005,30 +3026,30 @@ export function TransactionHistoryPage({
                 ))}
               </div>
               <label className="block space-y-1.5">
-                <span className="block text-[11px] font-medium text-[#A3ACBE]">Private Label (max 60 chars)</span>
+                <span className="block text-[11px] font-medium text-ink-2">Private Label (max 60 chars)</span>
                 <input
                   type="text"
                   maxLength={60}
                   value={noteLabelInput}
                   onChange={(e) => setNoteLabelInput(e.target.value)}
                   placeholder="e.g., Q4 Hardware Purchase"
-                  className="w-full rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7] placeholder:text-[#7E8799] focus:border-[#D4AF37] focus:outline-none"
+                  className="w-full rounded-md border border-strong bg-surface-alt px-3 py-2 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
                 />
               </label>
               <label className="block space-y-1.5">
-                <span className="block text-[11px] font-medium text-[#A3ACBE]">Private Note (visible only to you)</span>
+                <span className="block text-[11px] font-medium text-ink-2">Private Note (visible only to you)</span>
                 <textarea
                   rows={3}
                   maxLength={500}
                   value={noteTextInput}
                   onChange={(e) => setNoteTextInput(e.target.value)}
                   placeholder="Invoice reference, project code, or reconciliation memo..."
-                  className="w-full rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7] placeholder:text-[#7E8799] focus:border-[#D4AF37] focus:outline-none"
+                  className="w-full rounded-md border border-strong bg-surface-alt px-3 py-2 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
                 />
               </label>
             </div>
 
-            <div className="flex items-center justify-between gap-2 border-t border-white/10 pt-4">
+            <div className="flex items-center justify-between gap-2 border-t border-subtle pt-4">
               <Button
                 type="button"
                 variant="ghost"
@@ -3054,7 +3075,7 @@ export function TransactionHistoryPage({
       {/* Open Dispute Modal */}
       {disputeModalPayment && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
           onClick={() => setDisputeModalPayment(null)}
         >
           <form
@@ -3063,18 +3084,18 @@ export function TransactionHistoryPage({
             aria-labelledby="dispute-modal-title"
             onSubmit={handleSubmitDispute}
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-lg border border-white/15 bg-[#121620] p-6 shadow-2xl space-y-4"
+            className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-lg border border-strong bg-surface p-6 shadow-2xl space-y-4"
           >
-            <div className="flex items-start justify-between gap-4 border-b border-white/10 pb-3">
+            <div className="flex items-start justify-between gap-4 border-b border-subtle pb-3">
               <div className="space-y-1">
-                <div className="flex items-center gap-2 text-red-300">
+                <div className="flex items-center gap-2 text-bad">
                   <AlertTriangle className="h-4 w-4 shrink-0" />
-                  <span className="font-mono text-[11px] tracking-wider">Buyer Dispute Resolution</span>
+                  <span className="font-mono text-[11px] font-semibold tracking-wider">Buyer Dispute Resolution</span>
                 </div>
-                <h2 id="dispute-modal-title" className="font-display text-lg font-semibold text-[#F1F3F7]">
+                <h2 id="dispute-modal-title" className="font-display text-lg font-semibold text-ink">
                   Open Order Dispute
                 </h2>
-                <p className="font-mono text-[11px] text-[#9AA3B5]">
+                <p className="font-mono text-[11px] text-ink-muted">
                   {String(disputeModalPayment.order_reference)} · {String(disputeModalPayment.business_name)} ·{' '}
                   {formatPi(String(disputeModalPayment.amountPi))}
                 </p>
@@ -3083,7 +3104,7 @@ export function TransactionHistoryPage({
                 type="button"
                 aria-label="Close dispute dialog"
                 onClick={() => setDisputeModalPayment(null)}
-                className="rounded-md p-1.5 text-[#9AA3B5] hover:bg-white/5 hover:text-[#F1F3F7] cursor-pointer"
+                className="rounded-md p-1.5 text-ink-muted hover:bg-surface-hover hover:text-ink cursor-pointer"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -3091,11 +3112,11 @@ export function TransactionHistoryPage({
 
             <div className="space-y-3">
               <label className="block space-y-1.5">
-                <span className="block text-[11px] font-medium text-[#A3ACBE]">Reason</span>
+                <span className="block text-[11px] font-medium text-ink-2">Reason</span>
                 <select
                   value={disputeReason}
                   onChange={(e) => setDisputeReason(e.target.value)}
-                  className="w-full rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
+                  className="w-full rounded-md border border-strong bg-surface-alt px-3 py-2 text-xs text-ink focus:border-accent focus:outline-none"
                 >
                   <option value="NON_DELIVERY">Item or Service Not Received</option>
                   <option value="SIGNIFICANTLY_NOT_AS_DESCRIBED">Not As Described</option>
@@ -3105,7 +3126,7 @@ export function TransactionHistoryPage({
               </label>
 
               <label className="block space-y-1.5">
-                <span className="block text-[11px] font-medium text-[#A3ACBE]">Issue Summary (min 10 chars)</span>
+                <span className="block text-[11px] font-medium text-ink-2">Issue Summary (min 10 chars)</span>
                 <textarea
                   required
                   minLength={10}
@@ -3113,12 +3134,12 @@ export function TransactionHistoryPage({
                   value={disputeDesc}
                   onChange={(e) => setDisputeDesc(e.target.value)}
                   placeholder="Summarize what went wrong with this order..."
-                  className="w-full rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7] placeholder:text-[#7E8799] focus:border-[#D4AF37] focus:outline-none"
+                  className="w-full rounded-md border border-strong bg-surface-alt px-3 py-2 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
                 />
               </label>
 
               <label className="block space-y-1.5">
-                <span className="block text-[11px] font-medium text-[#A3ACBE]">
+                <span className="block text-[11px] font-medium text-ink-2">
                   Supporting Evidence (communication logs, tracking numbers, discrepancy details)
                 </span>
                 <textarea
@@ -3128,28 +3149,28 @@ export function TransactionHistoryPage({
                   value={disputeEvidence}
                   onChange={(e) => setDisputeEvidence(e.target.value)}
                   placeholder="Share factual evidence with the seller and dispute review team..."
-                  className="w-full rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7] placeholder:text-[#7E8799] focus:border-[#D4AF37] focus:outline-none"
+                  className="w-full rounded-md border border-strong bg-surface-alt px-3 py-2 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
                 />
               </label>
 
               <label className="block space-y-1.5">
-                <span className="block text-[11px] font-medium text-[#A3ACBE]">Reference / Tracking Link (Optional)</span>
+                <span className="block text-[11px] font-medium text-ink-2">Reference / Tracking Link (Optional)</span>
                 <input
                   type="text"
                   maxLength={500}
                   value={disputeEvidenceRef}
                   onChange={(e) => setDisputeEvidenceRef(e.target.value)}
                   placeholder="Invoice # / tracking ID / receipt link"
-                  className="w-full rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 font-mono text-xs text-[#F1F3F7] placeholder:text-[#7E8799] focus:border-[#D4AF37] focus:outline-none"
+                  className="w-full rounded-md border border-strong bg-surface-alt px-3 py-2 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
                 />
               </label>
             </div>
 
-            <div className="rounded-md border border-amber-500/25 bg-amber-500/10 p-3 text-[11px] text-amber-200">
+            <div className="rounded-md border border-warn-border bg-warn-soft p-3 text-[11px] text-warn">
               Submitting places the order under dispute, attaches your evidence, and notifies {String(disputeModalPayment.business_name)} right away.
             </div>
 
-            <div className="flex items-center justify-end gap-2 border-t border-white/10 pt-3">
+            <div className="flex items-center justify-end gap-2 border-t border-subtle pt-3">
               <Button type="button" variant="secondary" size="sm" onClick={() => setDisputeModalPayment(null)}>
                 Cancel
               </Button>
@@ -3175,14 +3196,14 @@ export function TransactionHistoryPage({
         {viewingDisputePayment && (
           <div className="space-y-3 text-xs">
             <div>
-              <div className="text-[#9AA3B5]">Reason Category</div>
-              <div className="font-mono text-[#F1F3F7] mt-0.5">
+              <div className="text-ink-muted">Reason Category</div>
+              <div className="font-mono text-ink mt-0.5">
                 {String(viewingDisputePayment.dispute_reason_category || '-')}
               </div>
             </div>
             <div>
-              <div className="text-[#9AA3B5]">Issue Summary</div>
-              <div className="mt-1 rounded-md border border-white/10 bg-[#0B0D12] p-3 text-[#D1D7E3]">
+              <div className="text-ink-muted">Issue Summary</div>
+              <div className="mt-1 rounded-md border border-subtle bg-surface-alt p-3 text-ink-2">
                 {String(viewingDisputePayment.dispute_description || 'No description recorded.')}
               </div>
             </div>
@@ -3196,11 +3217,11 @@ export function TransactionHistoryPage({
               if (items.length === 0) return null;
               return (
                 <div>
-                  <div className="text-[#9AA3B5]">Submitted Evidence</div>
+                  <div className="text-ink-muted">Submitted Evidence</div>
                   <div className="mt-1 space-y-2">
                     {items.map((ev, idx) => (
-                      <div key={idx} className="rounded-md border border-white/10 bg-[#0B0D12] p-3 text-[#D1D7E3]">
-                        <div className="font-mono text-[10px] text-[#D4AF37] mb-1">{ev.type || 'EVIDENCE'}</div>
+                      <div key={idx} className="rounded-md border border-subtle bg-surface-alt p-3 text-ink-2">
+                        <div className="font-mono text-[10px] font-semibold text-accent mb-1">{ev.type || 'EVIDENCE'}</div>
                         <div>{ev.content}</div>
                       </div>
                     ))}
@@ -3210,13 +3231,13 @@ export function TransactionHistoryPage({
             })()}
             {Boolean(viewingDisputePayment.dispute_merchant_response) && (
               <div>
-                <div className="text-[#9AA3B5]">Seller Response</div>
-                <div className="mt-1 rounded-md border border-emerald-500/25 bg-emerald-500/10 p-3 text-emerald-200">
+                <div className="text-ink-muted">Seller Response</div>
+                <div className="mt-1 rounded-md border border-good-border bg-good-soft p-3 text-good">
                   {String(viewingDisputePayment.dispute_merchant_response)}
                 </div>
               </div>
             )}
-            <div className="flex justify-end border-t border-white/10 pt-3">
+            <div className="flex justify-end border-t border-subtle pt-3">
               <Button type="button" variant="secondary" size="sm" onClick={() => setViewingDisputePayment(null)}>
                 Close
               </Button>
@@ -3235,7 +3256,7 @@ export function TransactionHistoryPage({
         {reviewModalPayment && (
           <form onSubmit={handleSubmitReview} className="space-y-4">
             <div className="space-y-2">
-              <div className="text-xs font-medium text-[#A3ACBE]">Rating (1–5 Stars)</div>
+              <div className="text-xs font-medium text-ink-2">Rating (1–5 Stars)</div>
               <div className="flex items-center gap-2">
                 {[1, 2, 3, 4, 5].map((star) => (
                   <button
@@ -3245,8 +3266,8 @@ export function TransactionHistoryPage({
                     aria-label={`${star} star${star === 1 ? '' : 's'}`}
                     className={`min-h-[40px] min-w-[40px] flex items-center justify-center rounded-md border cursor-pointer transition-colors ${
                       reviewRating >= star
-                        ? 'border-[#D4AF37]/60 bg-[#D4AF37]/15 text-[#D4AF37]'
-                        : 'border-white/15 bg-[#0B0D12] text-[#7E8799]'
+                        ? 'border-accent bg-accent-soft text-accent'
+                        : 'border-strong bg-surface-alt text-ink-muted'
                     }`}
                   >
                     <Star className={`h-4 w-4 ${reviewRating >= star ? 'fill-current' : ''}`} />
@@ -3256,7 +3277,7 @@ export function TransactionHistoryPage({
             </div>
 
             <label className="block space-y-1.5">
-              <span className="block text-xs font-medium text-[#A3ACBE]">Your Verified Review (min 5 chars)</span>
+              <span className="block text-xs font-medium text-ink-2">Your Verified Review (min 5 chars)</span>
               <textarea
                 required
                 minLength={5}
@@ -3265,11 +3286,11 @@ export function TransactionHistoryPage({
                 value={reviewComment}
                 onChange={(e) => setReviewComment(e.target.value)}
                 placeholder="Share how fast delivery was, item quality, and communication..."
-                className="w-full rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
+                className="w-full rounded-md border border-strong bg-surface-alt px-3 py-2 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
               />
             </label>
 
-            <div className="flex justify-end gap-2 border-t border-white/10 pt-3">
+            <div className="flex justify-end gap-2 border-t border-subtle pt-3">
               <Button type="button" variant="secondary" size="sm" onClick={() => setReviewModalPayment(null)}>
                 Cancel
               </Button>

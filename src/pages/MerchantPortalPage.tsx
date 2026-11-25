@@ -4,6 +4,7 @@ import {
   CalendarClock,
   CheckCircle2,
   Circle,
+  Copy,
   Download,
   Fingerprint,
   KeyRound,
@@ -18,13 +19,13 @@ import {
   Webhook,
 } from 'lucide-react';
 import {
-  browserSupportsWebAuthn,
   startAuthentication,
   startRegistration,
 } from '@simplewebauthn/browser';
 import { ApiError, apiRequest, asArray, type AuthUser, type PageRoute } from '../lib/api';
-import { formatUserError } from '../lib/errors';
+import { formatUserError, formatWebAuthnBrowserError } from '../lib/errors';
 import { formatDateTime, formatInteger, formatPi, humanizeStatus } from '../lib/format';
+import { detectWebAuthnCapabilities, type WebAuthnCapabilities } from '../lib/pi-sdk';
 import { PrivacyMask, PrivacyModeToggle } from '../lib/privacy';
 import {
   downloadAuditCsv,
@@ -39,7 +40,9 @@ import {
   Button,
   ConfirmDialog,
   EmptyState,
+  InputField,
   PageHeader,
+  PasswordInput,
   StatusText,
 } from '../components/ui';
 
@@ -68,6 +71,28 @@ interface MerchantListingSummary {
   category_name: string;
   quantity_available?: number;
   billing_unit?: string;
+}
+
+function downloadMerchantRecoveryCodes(codes: string[], merchantName: string) {
+  const body = [
+    'PI TRADE CONNECT — MERCHANT 2FA RECOVERY CODES',
+    `Merchant: ${merchantName}`,
+    `Generated: ${new Date().toISOString()}`,
+    '',
+    'Store these 10 single-use recovery codes in a secure password manager or offline vault.',
+    'Each code can be used once if you lose access to your authenticator app.',
+    '',
+    ...codes.map((c, idx) => `${String(idx + 1).padStart(2, '0')}. ${c}`),
+    '',
+  ].join('\n');
+
+  const blob = new Blob([body], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'pi-trade-connect-merchant-recovery-codes.txt';
+  a.click();
+  URL.revokeObjectURL(url);
 }
 
 export function MerchantDashboardPage({
@@ -153,6 +178,15 @@ export function MerchantDashboardPage({
   const [mfaOtpAuthUrl, setMfaOtpAuthUrl] = useState('');
   const [mfaCode, setMfaCode] = useState('');
   const [mfaEnabledState, setMfaEnabledState] = useState<boolean>(Boolean(user?.mfaEnabled));
+  const [recoveryCodesRemaining, setRecoveryCodesRemaining] = useState<number>(
+    user?.recoveryCodesRemaining ?? 0
+  );
+  const [newRecoveryCodes, setNewRecoveryCodes] = useState<string[]>([]);
+  const [savedRecoveryAck, setSavedRecoveryAck] = useState(false);
+  const [codesCopied, setCodesCopied] = useState(false);
+  const [regenOpen, setRegenOpen] = useState(false);
+  const [regenPw, setRegenPw] = useState('');
+  const [regenTotp, setRegenTotp] = useState('');
   const [disableMfaPw, setDisableMfaPw] = useState('');
   const [disableMfaCode, setDisableMfaCode] = useState('');
   const [profSupportEmail, setProfSupportEmail] = useState('');
@@ -161,12 +195,14 @@ export function MerchantDashboardPage({
   const [profCountry, setProfCountry] = useState('');
   const [sessions, setSessions] = useState<ActiveSessionItem[]>([]);
   const [webauthnCreds, setWebauthnCreds] = useState<WebAuthnCredentialItem[]>([]);
+  const [webauthnCaps, setWebauthnCaps] = useState<WebAuthnCapabilities | null>(null);
   const [stepUpActive, setStepUpActive] = useState(false);
   const [deviceLabel, setDeviceLabel] = useState('Merchant TouchID / Hardware Key');
   const [biometricBusy, setBiometricBusy] = useState(false);
   const [needsQsStepUp, setNeedsQsStepUp] = useState(false);
   const [changePwCurrent, setChangePwCurrent] = useState('');
   const [changePwNext, setChangePwNext] = useState('');
+  const [changePwConfirm, setChangePwConfirm] = useState('');
   const [auditSearch, setAuditSearch] = useState('');
   const [auditActionFilter, setAuditActionFilter] = useState('');
 
@@ -191,6 +227,10 @@ export function MerchantDashboardPage({
   const [qsMemo, setQsMemo] = useState('Quick Send Pi Payment Request');
   const [favAddressInput, setFavAddressInput] = useState('');
   const [favLabelInput, setFavLabelInput] = useState('');
+
+  useEffect(() => {
+    void detectWebAuthnCapabilities().then(setWebauthnCaps);
+  }, []);
 
   const loadDashboard = async () => {
     try {
@@ -244,6 +284,7 @@ export function MerchantDashboardPage({
   useEffect(() => {
     if (user && (user.role === 'MERCHANT' || user.role === 'ADMIN' || user.role === 'SUPER_ADMIN')) {
       setMfaEnabledState(Boolean(user.mfaEnabled));
+      setRecoveryCodesRemaining(user.recoveryCodesRemaining ?? 0);
       void loadDashboard();
     }
   }, [user]);
@@ -256,7 +297,7 @@ export function MerchantDashboardPage({
           title="Merchant Account Required"
           description="Register or sign in with a Merchant account to publish listings, connect WooCommerce stores, issue API keys, and manage payouts."
           actionLabel="Register / Sign In as Merchant"
-          onAction={() => onNavigate('register', 'merchant')}
+          onAction={() => onNavigate('register', 'register')}
         />
       </div>
     );
@@ -570,17 +611,65 @@ export function MerchantDashboardPage({
     setError('');
     setNotice('');
     try {
-      await apiRequest('/api/v1/auth/mfa/enable', { method: 'POST', body: JSON.stringify({ code: mfaCode }) });
+      const r = await apiRequest<{
+        mfaEnabled: boolean;
+        recoveryCodes?: string[];
+        recoveryCodesRemaining?: number;
+      }>('/api/v1/auth/mfa/enable', {
+        method: 'POST',
+        body: JSON.stringify({ code: mfaCode }),
+      });
+      const codes = asArray<string>(r.recoveryCodes);
+      const count = r.recoveryCodesRemaining ?? codes.length;
       setMfaEnabledState(true);
+      setRecoveryCodesRemaining(count);
+      setNewRecoveryCodes(codes);
+      setSavedRecoveryAck(false);
       setMfaSecret('');
       setMfaQrUrl('');
       setMfaOtpAuthUrl('');
       setMfaCode('');
       if (user && onAuthChange) {
-        onAuthChange({ ...user, mfaEnabled: true, mfaSetupRequired: false });
+        onAuthChange({
+          ...user,
+          mfaEnabled: true,
+          mfaSetupRequired: false,
+          recoveryCodesRemaining: count,
+        });
       }
-      setNotice('Two-Factor Authentication enabled and protecting your merchant account.');
+      setNotice('Two-Factor Authentication enabled. Save your 10 single-use recovery codes below.');
       await loadDashboard();
+    } catch (e) {
+      setError(formatUserError(e));
+    }
+  };
+
+  const handleRegenerateMerchantRecoveryCodes = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setNotice('');
+    try {
+      const r = await apiRequest<{ recoveryCodes: string[]; recoveryCodesRemaining: number }>(
+        '/api/v1/auth/mfa/recovery-codes/regenerate',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            currentPassword: regenPw || undefined,
+            code: regenTotp.trim() || undefined,
+          }),
+        }
+      );
+      const codes = asArray<string>(r.recoveryCodes);
+      setNewRecoveryCodes(codes);
+      setRecoveryCodesRemaining(r.recoveryCodesRemaining ?? codes.length);
+      setSavedRecoveryAck(false);
+      setRegenOpen(false);
+      setRegenPw('');
+      setRegenTotp('');
+      if (user && onAuthChange) {
+        onAuthChange({ ...user, recoveryCodesRemaining: r.recoveryCodesRemaining ?? codes.length });
+      }
+      setNotice('Generated 10 fresh single-use recovery codes. Previous recovery codes were invalidated.');
     } catch (e) {
       setError(formatUserError(e));
     }
@@ -608,8 +697,8 @@ export function MerchantDashboardPage({
     e.preventDefault();
     setError('');
     setNotice('');
-    if (!browserSupportsWebAuthn()) {
-      setError('Biometric passkeys are not supported in this browser.');
+    if (webauthnCaps && (!webauthnCaps.secureContext || !webauthnCaps.apiAvailable)) {
+      setError(webauthnCaps.userGuidance);
       return;
     }
     setBiometricBusy(true);
@@ -633,7 +722,7 @@ export function MerchantDashboardPage({
       setNotice('Biometric hardware passkey enrolled.');
       await loadDashboard();
     } catch (e) {
-      setError(formatUserError(e, 'Passkey registration failed.'));
+      setError(formatWebAuthnBrowserError(e));
     } finally {
       setBiometricBusy(false);
     }
@@ -642,6 +731,10 @@ export function MerchantDashboardPage({
   const handleMerchantStepUp = async () => {
     setError('');
     setNotice('');
+    if (webauthnCaps && (!webauthnCaps.secureContext || !webauthnCaps.apiAvailable)) {
+      setError(webauthnCaps.userGuidance);
+      return;
+    }
     setBiometricBusy(true);
     try {
       const optRes = await apiRequest<{
@@ -661,7 +754,7 @@ export function MerchantDashboardPage({
       setNotice('Biometric verification active for 15 minutes.');
       await loadDashboard();
     } catch (e) {
-      setError(formatUserError(e, 'Biometric confirmation failed.'));
+      setError(formatWebAuthnBrowserError(e));
     } finally {
       setBiometricBusy(false);
     }
@@ -685,13 +778,22 @@ export function MerchantDashboardPage({
     e.preventDefault();
     setError('');
     setNotice('');
+    if (changePwNext !== changePwConfirm) {
+      setError('New password and confirmation do not match.');
+      return;
+    }
     try {
       const r = await apiRequest<{ revokedOtherSessions: number }>('/api/v1/auth/change-password', {
         method: 'POST',
-        body: JSON.stringify({ currentPassword: changePwCurrent, newPassword: changePwNext }),
+        body: JSON.stringify({
+          currentPassword: changePwCurrent,
+          newPassword: changePwNext,
+          confirmPassword: changePwConfirm,
+        }),
       });
       setChangePwCurrent('');
       setChangePwNext('');
+      setChangePwConfirm('');
       setNotice(`Password updated. ${r.revokedOtherSessions} other active session(s) signed out.`);
       await loadDashboard();
     } catch (e) {
@@ -915,19 +1017,33 @@ export function MerchantDashboardPage({
     }
   };
 
+  const handleCopyCodes = async () => {
+    if (newRecoveryCodes.length === 0) return;
+    try {
+      await navigator.clipboard.writeText(newRecoveryCodes.join('\n'));
+      setCodesCopied(true);
+      setTimeout(() => setCodesCopied(false), 2000);
+    } catch {
+      // Clipboard fallback harmless
+    }
+  };
+
+  const inputClass =
+    'w-full min-h-[42px] rounded-md border border-strong bg-surface-alt px-3 py-2 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none';
+
   // Mandatory 2FA Setup Gate for Merchant accounts before workspace access
   if (user.role === 'MERCHANT' && data !== null && !mfaEnabledState) {
     return (
       <div className="mx-auto max-w-2xl px-4 sm:px-6 py-12 sm:py-14 space-y-6">
-        <div className="rounded-lg border border-[#D4AF37]/40 bg-[#121620] p-6 sm:p-8 space-y-6">
+        <div className="rounded-lg border border-accent/40 bg-surface p-6 sm:p-8 space-y-6 shadow-xs">
           <div className="flex items-start gap-3">
-            <ShieldCheck className="h-7 w-7 text-[#D4AF37] shrink-0 mt-0.5" />
+            <ShieldCheck className="h-7 w-7 text-accent shrink-0 mt-0.5" />
             <div className="space-y-1">
-              <div className="text-xs font-semibold text-[#D4AF37]">Step 1 of Merchant Setup</div>
-              <h1 className="font-display text-2xl font-bold text-[#F1F3F7]">
+              <div className="text-xs font-semibold text-accent">Step 1 of Merchant Setup</div>
+              <h1 className="font-display text-2xl font-bold text-ink">
                 Enable Two-Factor Authentication (TOTP)
               </h1>
-              <p className="text-xs leading-relaxed text-[#A3ACBE]">
+              <p className="text-xs leading-relaxed text-ink-2">
                 For buyer and merchant security, every Merchant account activates authenticator 2FA before connecting stores, generating API keys, or publishing products.
               </p>
             </div>
@@ -943,32 +1059,32 @@ export function MerchantDashboardPage({
             </Button>
           ) : (
             <form onSubmit={handleEnableMfa} className="space-y-5">
-              <div className="grid grid-cols-1 gap-5 sm:grid-cols-12 items-center rounded-md border border-white/10 bg-[#0B0D12] p-4">
+              <div className="grid grid-cols-1 gap-5 sm:grid-cols-12 items-center rounded-md border border-subtle bg-surface-alt p-4">
                 {mfaQrUrl && (
                   <div className="sm:col-span-5 flex justify-center">
                     <img
                       src={mfaQrUrl}
                       alt="TOTP 2FA QR Code"
-                      className="h-44 w-44 rounded-md border border-white/15 bg-white p-2"
+                      className="h-44 w-44 rounded-md border border-subtle bg-white p-2"
                     />
                   </div>
                 )}
                 <div className="sm:col-span-7 space-y-2 text-xs">
-                  <div className="font-semibold text-[#F1F3F7]">1. Scan QR Code with Authenticator App</div>
-                  <p className="text-[#9AA3B5]">
+                  <div className="font-semibold text-ink">1. Scan QR Code with Authenticator App</div>
+                  <p className="text-ink-2">
                     Use Google Authenticator, Authy, 1Password, or Apple Passwords—or copy this secret manually:
                   </p>
-                  <div className="rounded border border-white/10 bg-[#121620] p-2.5 font-mono text-xs text-[#D4AF37] break-all">
+                  <div className="rounded border border-subtle bg-surface p-2.5 font-mono text-xs text-accent break-all">
                     {mfaSecret}
                   </div>
                   {mfaOtpAuthUrl && (
-                    <div className="font-mono text-[10px] text-[#7E8799] truncate">{mfaOtpAuthUrl}</div>
+                    <div className="font-mono text-[10px] text-ink-muted truncate">{mfaOtpAuthUrl}</div>
                   )}
                 </div>
               </div>
 
               <div className="space-y-2">
-                <label className="block text-xs font-medium text-[#A3ACBE]">
+                <label className="block text-xs font-medium text-ink-2">
                   2. Enter 6-Digit Verification Code
                 </label>
                 <div className="flex flex-col gap-3 sm:flex-row">
@@ -976,10 +1092,11 @@ export function MerchantDashboardPage({
                     required
                     minLength={6}
                     maxLength={6}
+                    inputMode="numeric"
                     placeholder="000000"
                     value={mfaCode}
                     onChange={(e) => setMfaCode(e.target.value)}
-                    className="flex-1 min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2.5 font-mono text-sm tracking-widest text-[#F1F3F7]"
+                    className="flex-1 min-h-[44px] rounded-md border border-strong bg-surface-alt px-3 py-2.5 font-mono text-sm tracking-widest text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
                   />
                   <Button type="submit">
                     Verify &amp; Unlock Workspace
@@ -1023,7 +1140,7 @@ export function MerchantDashboardPage({
         <aside className="lg:col-span-3 space-y-3">
           <nav
             aria-label="Merchant workspace sections"
-            className="flex lg:block overflow-x-auto lg:overflow-visible gap-1.5 rounded-lg border border-white/10 bg-[#121620] p-2 lg:space-y-1"
+            className="flex lg:block overflow-x-auto lg:overflow-visible gap-1.5 rounded-lg border border-subtle bg-surface p-2 lg:space-y-1"
           >
             {navItems.map((item) => (
               <button
@@ -1032,8 +1149,8 @@ export function MerchantDashboardPage({
                 onClick={() => setSection(item.id)}
                 className={`shrink-0 lg:block lg:w-full min-h-[40px] rounded-md px-3 py-2 text-left text-xs font-medium whitespace-nowrap lg:truncate cursor-pointer transition-colors ${
                   section === item.id
-                    ? 'bg-[#D4AF37] text-[#0B0D12] font-semibold'
-                    : 'text-[#A3ACBE] hover:bg-white/5 hover:text-white'
+                    ? 'bg-accent-fill text-[#0B0D12] font-semibold'
+                    : 'text-ink-2 hover:bg-surface-hover hover:text-ink'
                 }`}
               >
                 {item.label}
@@ -1045,6 +1162,68 @@ export function MerchantDashboardPage({
         <div className="lg:col-span-9 space-y-6 min-w-0">
           {error && <AlertBanner variant="error" message={error} onRetry={loadDashboard} onDismiss={() => setError('')} />}
           {notice && <AlertBanner variant="success" message={notice} onDismiss={() => setNotice('')} />}
+
+          {/* One-time display of freshly generated 2FA recovery codes */}
+          {newRecoveryCodes.length > 0 && (
+            <div className="rounded-lg border border-accent/50 bg-accent-soft/45 p-5 sm:p-6 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-2">
+                    <ShieldCheck className="h-4 w-4 text-accent" />
+                    <h2 className="font-display text-base font-bold text-ink">
+                      Save Your 10 Single-Use Merchant 2FA Recovery Codes
+                    </h2>
+                  </div>
+                  <p className="text-xs text-ink-2">
+                    Displayed once for your protection. Copy or download these backup codes before dismissing.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button type="button" variant="secondary" size="sm" onClick={handleCopyCodes}>
+                    <Copy className="h-3.5 w-3.5" />
+                    <span>{codesCopied ? 'Copied!' : 'Copy All'}</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={() =>
+                      downloadMerchantRecoveryCodes(
+                        newRecoveryCodes,
+                        String(merchant.business_name || user.businessName || user.email || user.id)
+                      )
+                    }
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>Download .txt</span>
+                  </Button>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+                {newRecoveryCodes.map((c) => (
+                  <div
+                    key={c}
+                    className="rounded-md border border-strong bg-surface px-3 py-2 text-center font-mono text-xs font-semibold tracking-wider text-ink select-all"
+                  >
+                    {c}
+                  </div>
+                ))}
+              </div>
+              <label className="flex items-center gap-2.5 text-xs text-ink-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={savedRecoveryAck}
+                  onChange={(e) => setSavedRecoveryAck(e.target.checked)}
+                  className="h-4 w-4 rounded border-strong accent-[var(--theme-accent-fill)]"
+                />
+                <span>I have copied or downloaded these merchant recovery codes securely.</span>
+              </label>
+              {savedRecoveryAck && (
+                <Button type="button" variant="secondary" size="sm" onClick={() => setNewRecoveryCodes([])}>
+                  Done — Hide Recovery Codes
+                </Button>
+              )}
+            </div>
+          )}
 
           {section === 'overview' && (
             <div className="space-y-6">
@@ -1060,36 +1239,36 @@ export function MerchantDashboardPage({
               />
 
               {/* Progressive 5-Step Setup Checklist */}
-              <div className="rounded-lg border border-white/10 bg-[#121620] p-5 sm:p-6 space-y-4">
+              <div className="rounded-lg border border-subtle bg-surface p-5 sm:p-6 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <h2 className="font-display text-base font-semibold text-[#F1F3F7]">
+                    <h2 className="font-display text-base font-semibold text-ink">
                       Store Readiness Checklist
                     </h2>
-                    <p className="text-xs text-[#9AA3B5]">
+                    <p className="text-xs text-ink-2">
                       {completedChecklistCount} of {setupChecklist.length} recommended setup steps complete
                     </p>
                   </div>
-                  <span className="font-mono text-xs font-semibold text-[#D4AF37] tabular-nums">
+                  <span className="font-mono text-xs font-semibold text-accent tabular-nums">
                     {Math.round((completedChecklistCount / setupChecklist.length) * 100)}%
                   </span>
                 </div>
-                <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#0B0D12]">
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-alt">
                   <div
-                    className="h-full bg-[#D4AF37] transition-all"
+                    className="h-full bg-accent-fill transition-all"
                     style={{ width: `${Math.round((completedChecklistCount / setupChecklist.length) * 100)}%` }}
                   />
                 </div>
-                <div className="divide-y divide-white/5">
+                <div className="divide-y divide-subtle">
                   {setupChecklist.map((item) => (
                     <div key={item.id} className="flex items-center justify-between gap-3 py-2.5 text-xs">
                       <div className="flex items-center gap-2.5 min-w-0">
                         {item.done ? (
-                          <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
+                          <CheckCircle2 className="h-4 w-4 text-good shrink-0" />
                         ) : (
-                          <Circle className="h-4 w-4 text-[#5C6475] shrink-0" />
+                          <Circle className="h-4 w-4 text-ink-muted shrink-0" />
                         )}
-                        <span className={item.done ? 'text-[#A3ACBE] line-through' : 'text-[#F1F3F7] font-medium'}>
+                        <span className={item.done ? 'text-ink-2 line-through' : 'text-ink font-medium'}>
                           {item.label}
                         </span>
                       </div>
@@ -1097,7 +1276,7 @@ export function MerchantDashboardPage({
                         <button
                           type="button"
                           onClick={() => setSection(item.target)}
-                          className="text-xs font-semibold text-[#D4AF37] hover:underline shrink-0 cursor-pointer"
+                          className="text-xs font-semibold text-accent hover:underline shrink-0 cursor-pointer"
                         >
                           Complete &rarr;
                         </button>
@@ -1108,54 +1287,54 @@ export function MerchantDashboardPage({
               </div>
 
               <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
-                <div className="rounded-lg border border-white/10 bg-[#121620] p-4">
-                  <div className="text-xs text-[#9AA3B5]">Total Orders</div>
-                  <div className="mt-1 font-mono text-2xl font-semibold text-[#F1F3F7] tabular-nums">
+                <div className="rounded-lg border border-subtle bg-surface p-4">
+                  <div className="text-xs text-ink-muted">Total Orders</div>
+                  <div className="mt-1 font-mono text-2xl font-semibold text-ink tabular-nums">
                     {formatInteger(metrics.totalOrders ?? 0)}
                   </div>
                 </div>
-                <div className="rounded-lg border border-white/10 bg-[#121620] p-4">
-                  <div className="text-xs text-[#9AA3B5]">Gross Volume</div>
-                  <div className="mt-1 font-mono text-2xl font-semibold text-[#D4AF37] tabular-nums">
+                <div className="rounded-lg border border-subtle bg-surface p-4">
+                  <div className="text-xs text-ink-muted">Gross Volume</div>
+                  <div className="mt-1 font-mono text-2xl font-semibold text-accent tabular-nums">
                     <PrivacyMask>{formatPi(metrics.grossPi ?? '0')}</PrivacyMask>
                   </div>
                 </div>
-                <div className="rounded-lg border border-white/10 bg-[#121620] p-4">
-                  <div className="text-xs text-[#9AA3B5]">Service Fees</div>
-                  <div className="mt-1 font-mono text-2xl font-semibold text-[#F1F3F7] tabular-nums">
+                <div className="rounded-lg border border-subtle bg-surface p-4">
+                  <div className="text-xs text-ink-muted">Service Fees</div>
+                  <div className="mt-1 font-mono text-2xl font-semibold text-ink tabular-nums">
                     <PrivacyMask>{formatPi(metrics.feesPi ?? '0')}</PrivacyMask>
                   </div>
                 </div>
-                <div className="rounded-lg border border-white/10 bg-[#121620] p-4">
-                  <div className="text-xs text-[#9AA3B5]">Net Earnings</div>
-                  <div className="mt-1 font-mono text-2xl font-semibold text-[#F1F3F7] tabular-nums">
+                <div className="rounded-lg border border-subtle bg-surface p-4">
+                  <div className="text-xs text-ink-muted">Net Earnings</div>
+                  <div className="mt-1 font-mono text-2xl font-semibold text-ink tabular-nums">
                     <PrivacyMask>{formatPi(metrics.netSellerPi ?? '0')}</PrivacyMask>
                   </div>
                 </div>
               </div>
 
               {notifications.length > 0 && (
-                <div className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-3">
+                <div className="rounded-lg border border-subtle bg-surface p-6 space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      <Bell className="h-4 w-4 text-[#D4AF37] shrink-0" />
-                      <h2 className="font-display text-base font-semibold text-[#F1F3F7]">
+                      <Bell className="h-4 w-4 text-accent shrink-0" />
+                      <h2 className="font-display text-base font-semibold text-ink">
                         Notifications &amp; Dispute Alerts
                       </h2>
                     </div>
-                    <span className="font-mono text-xs text-[#D4AF37] tabular-nums">
+                    <span className="font-mono text-xs text-accent tabular-nums">
                       {unreadNotifications.length} unread
                     </span>
                   </div>
-                  <div className="divide-y divide-white/5 text-xs">
+                  <div className="divide-y divide-subtle text-xs">
                     {notifications.slice(0, 6).map((n) => (
                       <div key={String(n.id)} className="flex flex-wrap items-start justify-between gap-3 py-2.5">
                         <div className="space-y-0.5">
-                          <div className={`font-medium ${n.is_read ? 'text-[#A3ACBE]' : 'text-[#F1F3F7]'}`}>
+                          <div className={`font-medium ${n.is_read ? 'text-ink-2' : 'text-ink'}`}>
                             {String(n.title)}
                           </div>
-                          <div className="text-[#9AA3B5]">{String(n.body)}</div>
-                          <div className="text-[11px] text-[#7E8799]">
+                          <div className="text-ink-2">{String(n.body)}</div>
+                          <div className="text-[11px] text-ink-muted">
                             {String(n.category)} · {formatDateTime(n.created_at)}
                           </div>
                         </div>
@@ -1182,14 +1361,14 @@ export function MerchantDashboardPage({
                 </div>
               )}
 
-              <div className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-4">
+              <div className="rounded-lg border border-subtle bg-surface p-6 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="space-y-0.5">
                     <div className="flex items-center gap-2">
-                      <Send className="h-4 w-4 text-[#D4AF37] shrink-0" />
-                      <h2 className="font-display text-base font-semibold text-[#F1F3F7]">Quick Send to Saved Wallets</h2>
+                      <Send className="h-4 w-4 text-accent shrink-0" />
+                      <h2 className="font-display text-base font-semibold text-ink">Quick Send to Saved Wallets</h2>
                     </div>
-                    <p className="text-xs text-[#9AA3B5]">
+                    <p className="text-xs text-ink-2">
                       Create tracked payment requests for suppliers or frequent Pi counterparties.
                     </p>
                   </div>
@@ -1199,7 +1378,7 @@ export function MerchantDashboardPage({
                 </div>
 
                 {favoriteWallets.length === 0 ? (
-                  <p className="text-xs text-[#9AA3B5]">
+                  <p className="text-xs text-ink-2">
                     No saved wallets yet. Save frequent counterparties inside Quick Send.
                   </p>
                 ) : (
@@ -1213,11 +1392,11 @@ export function MerchantDashboardPage({
                           setQsLabel(String(fw.label || fw.business_name || ''));
                           setSection('quick-send');
                         }}
-                        className="inline-flex min-h-[40px] items-center gap-2 rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7] hover:border-[#D4AF37] cursor-pointer"
+                        className="inline-flex min-h-[40px] items-center gap-2 rounded-md border border-strong bg-surface-alt px-3 py-2 text-xs text-ink hover:border-accent cursor-pointer transition-colors"
                       >
-                        <Star className="h-3 w-3 text-[#D4AF37] fill-current shrink-0" />
+                        <Star className="h-3 w-3 text-accent fill-current shrink-0" />
                         <span className="font-medium">{String(fw.label || fw.business_name || 'Saved Wallet')}</span>
-                        <span className="font-mono text-[11px] text-[#9AA3B5] max-w-[140px] truncate">
+                        <span className="font-mono text-[11px] text-ink-2 max-w-[140px] truncate">
                           <PrivacyMask>{String(fw.wallet_address)}</PrivacyMask>
                         </span>
                       </button>
@@ -1226,16 +1405,16 @@ export function MerchantDashboardPage({
                 )}
               </div>
 
-              <div className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-3">
-                <h2 className="font-display text-base font-semibold text-[#F1F3F7]">Recent Activity</h2>
+              <div className="rounded-lg border border-subtle bg-surface p-6 space-y-3">
+                <h2 className="font-display text-base font-semibold text-ink">Recent Activity</h2>
                 {activityLogs.length === 0 ? (
-                  <p className="text-xs text-[#9AA3B5]">No activity recorded yet.</p>
+                  <p className="text-xs text-ink-muted">No activity recorded yet.</p>
                 ) : (
-                  <div className="divide-y divide-white/5 text-xs">
+                  <div className="divide-y divide-subtle text-xs">
                     {activityLogs.slice(0, 8).map((l) => (
                       <div key={String(l.id)} className="flex justify-between gap-3 py-2">
-                        <span className="font-mono text-[#D1D7E3] truncate">{String(l.action)}</span>
-                        <span className="text-[#7E8799] shrink-0">{formatDateTime(l.created_at)}</span>
+                        <span className="font-mono text-ink-2 truncate">{String(l.action)}</span>
+                        <span className="text-ink-muted shrink-0">{formatDateTime(l.created_at)}</span>
                       </div>
                     ))}
                   </div>
@@ -1246,22 +1425,22 @@ export function MerchantDashboardPage({
 
           {section === 'catalog' && (
             <div className="space-y-6">
-              <div className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-5">
-                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-4">
+              <div className="rounded-lg border border-subtle bg-surface p-6 space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-subtle pb-4">
                   <div>
-                    <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">
+                    <h2 className="font-display text-lg font-semibold text-ink">
                       Publish a Product or Service
                     </h2>
-                    <p className="text-xs text-[#9AA3B5]">
+                    <p className="text-xs text-ink-2">
                       Choose whether you are selling a physical/digital product with stock tracking or a bookable service.
                     </p>
                   </div>
-                  <div className="flex rounded-md border border-white/10 bg-[#0B0D12] p-1">
+                  <div className="flex rounded-md border border-subtle bg-surface-alt p-1">
                     <button
                       type="button"
                       onClick={() => setListingMode('PRODUCT')}
-                      className={`rounded px-3 py-1.5 text-xs font-medium cursor-pointer ${
-                        listingMode === 'PRODUCT' ? 'bg-[#D4AF37] text-[#0B0D12] font-semibold' : 'text-[#A3ACBE]'
+                      className={`rounded px-3 py-1.5 text-xs font-medium cursor-pointer transition-colors ${
+                        listingMode === 'PRODUCT' ? 'bg-accent-fill text-[#0B0D12] font-semibold' : 'text-ink-2 hover:text-ink'
                       }`}
                     >
                       Physical / Digital Product
@@ -1269,8 +1448,8 @@ export function MerchantDashboardPage({
                     <button
                       type="button"
                       onClick={() => setListingMode('SERVICE')}
-                      className={`rounded px-3 py-1.5 text-xs font-medium cursor-pointer ${
-                        listingMode === 'SERVICE' ? 'bg-[#D4AF37] text-[#0B0D12] font-semibold' : 'text-[#A3ACBE]'
+                      className={`rounded px-3 py-1.5 text-xs font-medium cursor-pointer transition-colors ${
+                        listingMode === 'SERVICE' ? 'bg-accent-fill text-[#0B0D12] font-semibold' : 'text-ink-2 hover:text-ink'
                       }`}
                     >
                       Professional Service
@@ -1281,22 +1460,22 @@ export function MerchantDashboardPage({
                 {listingMode === 'PRODUCT' ? (
                   <form onSubmit={handleCreateProduct} className="space-y-4">
                     <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                      <label className="block space-y-1.5 text-xs text-[#A3ACBE]">
+                      <label className="block space-y-1.5 text-xs text-ink-2">
                         <span>SKU / Product Code</span>
                         <input
                           required
                           placeholder="e.g. DAC-01"
                           value={sku}
                           onChange={(e) => setSku(e.target.value)}
-                          className="w-full min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7]"
+                          className={inputClass}
                         />
                       </label>
-                      <label className="block space-y-1.5 text-xs text-[#A3ACBE]">
+                      <label className="block space-y-1.5 text-xs text-ink-2">
                         <span>Marketplace Category</span>
                         <select
                           value={listingCatId}
                           onChange={(e) => setListingCatId(e.target.value)}
-                          className="w-full min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7]"
+                          className={inputClass}
                         >
                           {categories.map((c) => (
                             <option key={c.id} value={c.id}>
@@ -1305,7 +1484,7 @@ export function MerchantDashboardPage({
                           ))}
                         </select>
                       </label>
-                      <label className="block space-y-1.5 text-xs text-[#A3ACBE] md:col-span-2">
+                      <label className="block space-y-1.5 text-xs text-ink-2 md:col-span-2">
                         <span>Product Title</span>
                         <input
                           required
@@ -1313,10 +1492,10 @@ export function MerchantDashboardPage({
                           placeholder="e.g. Mechanical Keyboard or WordPress Theme License"
                           value={prodTitle}
                           onChange={(e) => setProdTitle(e.target.value)}
-                          className="w-full min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7]"
+                          className={inputClass}
                         />
                       </label>
-                      <label className="block space-y-1.5 text-xs text-[#A3ACBE]">
+                      <label className="block space-y-1.5 text-xs text-ink-2">
                         <span>Unit Price (Pi)</span>
                         <input
                           required
@@ -1325,10 +1504,10 @@ export function MerchantDashboardPage({
                           min="0.01"
                           value={prodPricePi}
                           onChange={(e) => setProdPricePi(e.target.value)}
-                          className="w-full min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 font-mono text-xs text-[#F1F3F7]"
+                          className={`${inputClass} font-mono`}
                         />
                       </label>
-                      <label className="block space-y-1.5 text-xs text-[#A3ACBE]">
+                      <label className="block space-y-1.5 text-xs text-ink-2">
                         <span>Available Stock Quantity</span>
                         <input
                           required
@@ -1336,10 +1515,10 @@ export function MerchantDashboardPage({
                           min="0"
                           value={prodStock}
                           onChange={(e) => setProdStock(Number(e.target.value))}
-                          className="w-full min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 font-mono text-xs text-[#F1F3F7]"
+                          className={`${inputClass} font-mono`}
                         />
                       </label>
-                      <label className="block space-y-1.5 text-xs text-[#A3ACBE]">
+                      <label className="block space-y-1.5 text-xs text-ink-2">
                         <span>Promotional Discount (%)</span>
                         <input
                           type="number"
@@ -1348,20 +1527,20 @@ export function MerchantDashboardPage({
                           step="0.5"
                           value={prodDiscountPct}
                           onChange={(e) => setProdDiscountPct(e.target.value)}
-                          className="w-full min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 font-mono text-xs text-[#F1F3F7]"
+                          className={`${inputClass} font-mono`}
                         />
                       </label>
-                      <label className="block space-y-1.5 text-xs text-[#A3ACBE]">
+                      <label className="block space-y-1.5 text-xs text-ink-2">
                         <span>Shipping Regions (comma-separated)</span>
                         <input
                           value={listingRegions}
                           onChange={(e) => setListingRegions(e.target.value)}
                           placeholder="GLOBAL, US, EU"
-                          className="w-full min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 font-mono text-xs text-[#F1F3F7]"
+                          className={`${inputClass} font-mono`}
                         />
                       </label>
                     </div>
-                    <label className="block space-y-1.5 text-xs text-[#A3ACBE]">
+                    <label className="block space-y-1.5 text-xs text-ink-2">
                       <span>Product Description &amp; Fulfillment Details (min 10 chars)</span>
                       <textarea
                         required
@@ -1370,7 +1549,7 @@ export function MerchantDashboardPage({
                         placeholder="Describe features, condition, shipping speed, or digital delivery method..."
                         value={prodDesc}
                         onChange={(e) => setProdDesc(e.target.value)}
-                        className="w-full rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7]"
+                        className="w-full rounded-md border border-strong bg-surface-alt px-3 py-2 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
                       />
                     </label>
                     <Button type="submit">Publish Product</Button>
@@ -1378,22 +1557,22 @@ export function MerchantDashboardPage({
                 ) : (
                   <form onSubmit={handleCreateService} className="space-y-4">
                     <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                      <label className="block space-y-1.5 text-xs text-[#A3ACBE]">
+                      <label className="block space-y-1.5 text-xs text-ink-2">
                         <span>Service Code</span>
                         <input
                           required
                           placeholder="e.g. SRV-AUDIT-01"
                           value={srvCode}
                           onChange={(e) => setSrvCode(e.target.value)}
-                          className="w-full min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7]"
+                          className={inputClass}
                         />
                       </label>
-                      <label className="block space-y-1.5 text-xs text-[#A3ACBE]">
+                      <label className="block space-y-1.5 text-xs text-ink-2">
                         <span>Marketplace Category</span>
                         <select
                           value={listingCatId}
                           onChange={(e) => setListingCatId(e.target.value)}
-                          className="w-full min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7]"
+                          className={inputClass}
                         >
                           {categories.map((c) => (
                             <option key={c.id} value={c.id}>
@@ -1402,7 +1581,7 @@ export function MerchantDashboardPage({
                           ))}
                         </select>
                       </label>
-                      <label className="block space-y-1.5 text-xs text-[#A3ACBE] md:col-span-2">
+                      <label className="block space-y-1.5 text-xs text-ink-2 md:col-span-2">
                         <span>Service Title</span>
                         <input
                           required
@@ -1410,10 +1589,10 @@ export function MerchantDashboardPage({
                           placeholder="e.g. Full WooCommerce Store Setup & Speed Audit"
                           value={srvTitle}
                           onChange={(e) => setSrvTitle(e.target.value)}
-                          className="w-full min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7]"
+                          className={inputClass}
                         />
                       </label>
-                      <label className="block space-y-1.5 text-xs text-[#A3ACBE]">
+                      <label className="block space-y-1.5 text-xs text-ink-2">
                         <span>Service Rate (Pi)</span>
                         <input
                           required
@@ -1422,22 +1601,22 @@ export function MerchantDashboardPage({
                           min="0.01"
                           value={srvRatePi}
                           onChange={(e) => setSrvRatePi(e.target.value)}
-                          className="w-full min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 font-mono text-xs text-[#F1F3F7]"
+                          className={`${inputClass} font-mono`}
                         />
                       </label>
-                      <label className="block space-y-1.5 text-xs text-[#A3ACBE]">
+                      <label className="block space-y-1.5 text-xs text-ink-2">
                         <span>Billing Unit</span>
                         <select
                           value={srvBillingUnit}
                           onChange={(e) => setSrvBillingUnit(e.target.value as 'FIXED' | 'HOURLY' | 'MILESTONE')}
-                          className="w-full min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7]"
+                          className={inputClass}
                         >
                           <option value="FIXED">Fixed Price</option>
                           <option value="HOURLY">Hourly Rate</option>
                           <option value="MILESTONE">Per Milestone</option>
                         </select>
                       </label>
-                      <label className="block space-y-1.5 text-xs text-[#A3ACBE]">
+                      <label className="block space-y-1.5 text-xs text-ink-2">
                         <span>Estimated Delivery Days</span>
                         <input
                           required
@@ -1446,20 +1625,20 @@ export function MerchantDashboardPage({
                           max="365"
                           value={srvDeliveryDays}
                           onChange={(e) => setSrvDeliveryDays(Number(e.target.value))}
-                          className="w-full min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 font-mono text-xs text-[#F1F3F7]"
+                          className={`${inputClass} font-mono`}
                         />
                       </label>
-                      <label className="block space-y-1.5 text-xs text-[#A3ACBE]">
+                      <label className="block space-y-1.5 text-xs text-ink-2">
                         <span>Service Regions (comma-separated)</span>
                         <input
                           value={listingRegions}
                           onChange={(e) => setListingRegions(e.target.value)}
                           placeholder="GLOBAL, US, SG"
-                          className="w-full min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 font-mono text-xs text-[#F1F3F7]"
+                          className={`${inputClass} font-mono`}
                         />
                       </label>
                     </div>
-                    <label className="block space-y-1.5 text-xs text-[#A3ACBE]">
+                    <label className="block space-y-1.5 text-xs text-ink-2">
                       <span>Scope &amp; Deliverables (min 10 chars)</span>
                       <textarea
                         required
@@ -1468,7 +1647,7 @@ export function MerchantDashboardPage({
                         placeholder="Explain what clients receive, revision rounds, and handoff deliverables..."
                         value={srvDesc}
                         onChange={(e) => setSrvDesc(e.target.value)}
-                        className="w-full rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7]"
+                        className="w-full rounded-md border border-strong bg-surface-alt px-3 py-2 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
                       />
                     </label>
                     <Button type="submit">Publish Service</Button>
@@ -1476,9 +1655,9 @@ export function MerchantDashboardPage({
                 )}
               </div>
 
-              <div className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-3">
+              <div className="rounded-lg border border-subtle bg-surface p-6 space-y-3">
                 <div className="flex items-center justify-between gap-2">
-                  <h3 className="font-display text-base font-semibold text-[#F1F3F7]">
+                  <h3 className="font-display text-base font-semibold text-ink">
                     Your Active Marketplace Listings
                   </h3>
                   <Button type="button" variant="ghost" size="sm" onClick={() => onNavigate('listings')}>
@@ -1486,24 +1665,24 @@ export function MerchantDashboardPage({
                   </Button>
                 </div>
                 {myListings.length === 0 ? (
-                  <div className="flex items-center gap-3 py-4 text-xs text-[#9AA3B5]">
-                    <Package className="h-4 w-4 shrink-0 text-[#7E8799]" />
+                  <div className="flex items-center gap-3 py-4 text-xs text-ink-2">
+                    <Package className="h-4 w-4 shrink-0 text-ink-muted" />
                     <span>You have not published any products or services yet. Use the form above to go live.</span>
                   </div>
                 ) : (
-                  <div className="divide-y divide-white/5 text-xs">
+                  <div className="divide-y divide-subtle text-xs">
                     {myListings.map((l) => (
                       <div key={l.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
                         <div className="space-y-0.5">
-                          <div className="font-semibold text-[#F1F3F7]">{l.title}</div>
-                          <div className="text-[#9AA3B5]">
+                          <div className="font-semibold text-ink">{l.title}</div>
+                          <div className="text-ink-2">
                             {l.listingType === 'SERVICE' ? 'Service' : 'Product'} · {l.category_name} ·{' '}
                             {l.listingType === 'PRODUCT'
                               ? `${formatInteger(l.quantity_available ?? 0)} in stock`
                               : l.billing_unit || 'Fixed'}
                           </div>
                         </div>
-                        <div className="font-mono font-semibold text-[#D4AF37] tabular-nums">
+                        <div className="font-mono font-semibold text-accent tabular-nums">
                           {formatPi(l.pricePi)}
                         </div>
                       </div>
@@ -1516,31 +1695,31 @@ export function MerchantDashboardPage({
 
           {section === 'orders' && (
             <div className="space-y-6">
-              <div className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-4">
-                <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">Orders &amp; Payment Reconciliation</h2>
+              <div className="rounded-lg border border-subtle bg-surface p-6 space-y-4">
+                <h2 className="font-display text-lg font-semibold text-ink">Orders &amp; Payment Reconciliation</h2>
                 {recentOrders.length === 0 ? (
-                  <p className="text-xs text-[#9AA3B5]">No buyer orders received yet.</p>
+                  <p className="text-xs text-ink-muted">No buyer orders received yet.</p>
                 ) : (
                   <>
                     <div className="md:hidden space-y-2.5">
                       {recentOrders.map((o) => (
-                        <div key={String(o.id)} className="rounded-md border border-white/10 bg-[#0B0D12] p-3 text-xs space-y-1">
+                        <div key={String(o.id)} className="rounded-md border border-subtle bg-surface-alt p-3 text-xs space-y-1">
                           <div className="flex items-center justify-between font-mono">
-                            <span className="text-[#F1F3F7]">
+                            <span className="text-ink">
                               <PrivacyMask>{String(o.order_reference)}</PrivacyMask>
                             </span>
                             <StatusText tone={o.status === 'PAID' ? 'good' : 'gold'}>
                               {humanizeStatus(o.status)}
                             </StatusText>
                           </div>
-                          <div className="text-[#A3ACBE] truncate">{String(o.buyer_email)}</div>
-                          <div className="text-[#7E8799]">Payment: {humanizeStatus(o.payment_status || 'UNPAID')}</div>
+                          <div className="text-ink-2 truncate">{String(o.buyer_email)}</div>
+                          <div className="text-ink-muted">Payment: {humanizeStatus(o.payment_status || 'UNPAID')}</div>
                         </div>
                       ))}
                     </div>
                     <div className="hidden md:block overflow-x-auto">
                       <table className="w-full text-left text-xs">
-                        <thead className="border-b border-white/10 text-[#9AA3B5]">
+                        <thead className="border-b border-subtle text-ink-muted">
                           <tr>
                             <th className="py-2">Order Ref</th>
                             <th className="py-2">Buyer</th>
@@ -1548,15 +1727,15 @@ export function MerchantDashboardPage({
                             <th className="py-2">Pi Payment</th>
                           </tr>
                         </thead>
-                        <tbody className="divide-y divide-white/5 font-mono">
+                        <tbody className="divide-y divide-subtle font-mono">
                           {recentOrders.map((o) => (
                             <tr key={String(o.id)}>
-                              <td className="py-2.5 text-[#F1F3F7]">
+                              <td className="py-2.5 text-ink">
                                 <PrivacyMask>{String(o.order_reference)}</PrivacyMask>
                               </td>
-                              <td className="py-2.5 font-sans text-[#A3ACBE]">{String(o.buyer_email)}</td>
-                              <td className="py-2.5 text-[#D4AF37]">{humanizeStatus(o.status)}</td>
-                              <td className="py-2.5 text-[#9AA3B5]">{humanizeStatus(o.payment_status || 'UNPAID')}</td>
+                              <td className="py-2.5 font-sans text-ink-2">{String(o.buyer_email)}</td>
+                              <td className="py-2.5 text-accent">{humanizeStatus(o.status)}</td>
+                              <td className="py-2.5 text-ink-muted">{humanizeStatus(o.payment_status || 'UNPAID')}</td>
                             </tr>
                           ))}
                         </tbody>
@@ -1566,15 +1745,15 @@ export function MerchantDashboardPage({
                 )}
               </div>
 
-              <div className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-4">
+              <div className="rounded-lg border border-subtle bg-surface p-6 space-y-4">
                 <div className="flex items-center justify-between gap-2">
-                  <h3 className="font-display text-base font-semibold text-[#F1F3F7]">Buyer Disputes &amp; Evidence</h3>
-                  <span className="font-mono text-xs text-red-300 tabular-nums">{disputes.length} total</span>
+                  <h3 className="font-display text-base font-semibold text-ink">Buyer Disputes &amp; Evidence</h3>
+                  <span className="font-mono text-xs text-bad tabular-nums">{disputes.length} total</span>
                 </div>
                 {disputes.length === 0 ? (
-                  <p className="text-xs text-[#9AA3B5]">No buyer disputes filed against your orders.</p>
+                  <p className="text-xs text-ink-muted">No buyer disputes filed against your orders.</p>
                 ) : (
-                  <div className="divide-y divide-white/10">
+                  <div className="divide-y divide-subtle">
                     {disputes.map((d) => {
                       let evidenceList: Array<{ type?: string; content?: string }> = [];
                       try {
@@ -1586,29 +1765,29 @@ export function MerchantDashboardPage({
                         <div key={String(d.id)} className="py-4 space-y-3 text-xs">
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="space-y-0.5">
-                              <div className="font-mono font-semibold text-[#F1F3F7]">
+                              <div className="font-mono font-semibold text-ink">
                                 <PrivacyMask>{String(d.order_reference)}</PrivacyMask> ·{' '}
                                 <PrivacyMask>{formatPi(String(d.amountPi || '0'))}</PrivacyMask> · {String(d.reason_category)}
                               </div>
-                              <div className="text-[#9AA3B5]">Buyer: {String(d.buyer_email)}</div>
+                              <div className="text-ink-2">Buyer: {String(d.buyer_email)}</div>
                             </div>
                             <StatusText tone="bad">{humanizeStatus(d.status)}</StatusText>
                           </div>
-                          <div className="rounded-md border border-white/10 bg-[#0B0D12] p-3 text-[#D1D7E3]">
+                          <div className="rounded-md border border-subtle bg-surface-alt p-3 text-ink-2">
                             {String(d.description)}
                           </div>
                           {evidenceList.length > 0 && (
                             <div className="space-y-1.5">
                               {evidenceList.map((ev, idx) => (
-                                <div key={idx} className="rounded-md border border-white/10 bg-[#0B0D12] p-2.5 text-[#D1D7E3]">
-                                  <span className="font-mono text-[10px] text-[#D4AF37] mr-2">{ev.type || 'EVIDENCE'}:</span>
+                                <div key={idx} className="rounded-md border border-subtle bg-surface-alt p-2.5 text-ink-2">
+                                  <span className="font-mono text-[10px] text-accent mr-2">{ev.type || 'EVIDENCE'}:</span>
                                   <span>{ev.content}</span>
                                 </div>
                               ))}
                             </div>
                           )}
                           {d.merchant_response ? (
-                            <div className="rounded-md border border-emerald-500/25 bg-emerald-500/10 p-3 text-emerald-200">
+                            <div className="rounded-md border border-good-border bg-good-soft p-3 text-good">
                               Your response: {String(d.merchant_response)}
                             </div>
                           ) : (
@@ -1619,7 +1798,7 @@ export function MerchantDashboardPage({
                                 onChange={(e) =>
                                   setDisputeResponses((prev) => ({ ...prev, [String(d.id)]: e.target.value }))
                                 }
-                                className="flex-1 min-h-[40px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7]"
+                                className="flex-1 min-h-[40px] rounded-md border border-strong bg-surface-alt px-3 py-2 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
                               />
                               <Button type="button" size="sm" onClick={() => handleRespondDispute(String(d.id))}>
                                 Submit Response
@@ -1637,9 +1816,9 @@ export function MerchantDashboardPage({
 
           {section === 'stores' && (
             <div className="space-y-6">
-              <form onSubmit={handleConnectStore} className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-4">
-                <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">Connect Storefront</h2>
-                <p className="text-xs text-[#9AA3B5]">
+              <form onSubmit={handleConnectStore} className="rounded-lg border border-subtle bg-surface p-6 space-y-4">
+                <h2 className="font-display text-lg font-semibold text-ink">Connect Storefront</h2>
+                <p className="text-xs text-ink-2">
                   Register your WooCommerce website or custom e-commerce storefront to connect API checkout.
                 </p>
                 <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
@@ -1648,12 +1827,12 @@ export function MerchantDashboardPage({
                     placeholder="Store Name"
                     value={storeName}
                     onChange={(e) => setStoreName(e.target.value)}
-                    className="min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7]"
+                    className={inputClass}
                   />
                   <select
                     value={storePlatform}
                     onChange={(e) => setStorePlatform(e.target.value)}
-                    className="min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7]"
+                    className={inputClass}
                   >
                     <option value="WOOCOMMERCE">WooCommerce</option>
                     <option value="SHOPIFY">Shopify</option>
@@ -1668,27 +1847,27 @@ export function MerchantDashboardPage({
                     placeholder="https://yourstore.com"
                     value={storeUrl}
                     onChange={(e) => setStoreUrl(e.target.value)}
-                    className="min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7]"
+                    className={inputClass}
                   />
                 </div>
                 <Button type="submit">Connect Store (Testnet)</Button>
               </form>
 
-              <div className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-3">
+              <div className="rounded-lg border border-subtle bg-surface p-6 space-y-3">
                 <div className="flex items-center justify-between">
-                  <h3 className="font-display text-base font-semibold text-[#F1F3F7]">Connected Storefronts</h3>
+                  <h3 className="font-display text-base font-semibold text-ink">Connected Storefronts</h3>
                   <Button type="button" variant="ghost" size="sm" onClick={() => onNavigate('woocommerce')}>
                     WooCommerce Setup Guide &rarr;
                   </Button>
                 </div>
                 {stores.length === 0 ? (
-                  <p className="text-xs text-[#9AA3B5]">No storefronts connected yet.</p>
+                  <p className="text-xs text-ink-muted">No storefronts connected yet.</p>
                 ) : (
                   stores.map((s) => (
-                    <div key={String(s.id)} className="flex flex-wrap items-center justify-between gap-2 border-b border-white/5 py-2.5 text-xs">
+                    <div key={String(s.id)} className="flex flex-wrap items-center justify-between gap-2 border-b border-subtle py-2.5 text-xs">
                       <div>
-                        <div className="font-semibold text-[#F1F3F7]">{String(s.store_name)}</div>
-                        <div className="font-mono text-[#9AA3B5]">
+                        <div className="font-semibold text-ink">{String(s.store_name)}</div>
+                        <div className="font-mono text-ink-2">
                           {String(s.platform)} · {String(s.store_url)}
                         </div>
                       </div>
@@ -1704,9 +1883,9 @@ export function MerchantDashboardPage({
 
           {section === 'developers' && (
             <div className="space-y-6">
-              <form onSubmit={handleCreateKey} className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-4">
-                <div className="flex items-center gap-2 text-base font-semibold text-[#F1F3F7]">
-                  <KeyRound className="h-4 w-4 text-[#D4AF37]" />
+              <form onSubmit={handleCreateKey} className="rounded-lg border border-subtle bg-surface p-6 space-y-4">
+                <div className="flex items-center gap-2 text-base font-semibold text-ink">
+                  <KeyRound className="h-4 w-4 text-accent" />
                   <span>Merchant API Keys</span>
                 </div>
                 <div className="flex flex-col gap-3 sm:flex-row">
@@ -1714,22 +1893,22 @@ export function MerchantDashboardPage({
                     required
                     value={keyLabel}
                     onChange={(e) => setKeyLabel(e.target.value)}
-                    className="flex-1 min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7]"
+                    className={`${inputClass} flex-1`}
                   />
                   <Button type="submit">Generate Key</Button>
                 </div>
                 {newPlaintextKey && (
-                  <div className="rounded-md border border-[#D4AF37]/40 bg-[#080A0E] p-3 font-mono text-xs text-[#D4AF37] break-all">
+                  <div className="rounded-md border border-accent/40 bg-accent-soft p-3 font-mono text-xs text-accent break-all">
                     Copy now (shown once): {newPlaintextKey}
                   </div>
                 )}
-                <div className="divide-y divide-white/5 text-xs">
+                <div className="divide-y divide-subtle text-xs">
                   {apiKeys.map((k) => (
                     <div key={String(k.id)} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
                       <div>
-                        <span className="text-[#F1F3F7] font-medium">{String(k.label)}</span>{' '}
-                        <span className="font-mono text-[#9AA3B5]">({String(k.key_prefix)}...)</span>
-                        <span className="ml-2 text-[11px] text-[#7E8799]">{String(k.environment)}</span>
+                        <span className="text-ink font-medium">{String(k.label)}</span>{' '}
+                        <span className="font-mono text-ink-2">({String(k.key_prefix)}...)</span>
+                        <span className="ml-2 text-[11px] text-ink-muted">{String(k.environment)}</span>
                       </div>
                       <div className="flex items-center gap-3">
                         <StatusText tone={k.is_active ? 'good' : 'bad'}>
@@ -1760,13 +1939,13 @@ export function MerchantDashboardPage({
                 </div>
               </form>
 
-              <form onSubmit={handleCreateWebhook} className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-4">
+              <form onSubmit={handleCreateWebhook} className="rounded-lg border border-subtle bg-surface p-6 space-y-4">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <Webhook className="h-4 w-4 text-[#D4AF37]" />
-                    <h3 className="font-display text-base font-semibold text-[#F1F3F7]">Webhook Endpoints</h3>
+                    <Webhook className="h-4 w-4 text-accent" />
+                    <h3 className="font-display text-base font-semibold text-ink">Webhook Endpoints</h3>
                   </div>
-                  <span className="text-[11px] text-[#9AA3B5]">HTTPS · HMAC-SHA256</span>
+                  <span className="text-[11px] text-ink-muted">HTTPS · HMAC-SHA256</span>
                 </div>
                 <div className="flex flex-col gap-3 sm:flex-row">
                   <input
@@ -1774,23 +1953,23 @@ export function MerchantDashboardPage({
                     type="url"
                     value={webhookUrl}
                     onChange={(e) => setWebhookUrl(e.target.value)}
-                    className="flex-1 min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 font-mono text-xs text-[#F1F3F7]"
+                    className={`${inputClass} flex-1 font-mono`}
                   />
                   <Button type="submit" variant="secondary">
                     Add Endpoint
                   </Button>
                 </div>
                 {newWebhookSecret && (
-                  <div className="rounded-md bg-[#080A0E] p-3 font-mono text-xs text-[#D4AF37] break-all">
+                  <div className="rounded-md border border-accent/40 bg-accent-soft p-3 font-mono text-xs text-accent break-all">
                     Signing Secret (shown once): {newWebhookSecret}
                   </div>
                 )}
-                <div className="divide-y divide-white/5 text-xs">
+                <div className="divide-y divide-subtle text-xs">
                   {webhooks.map((w) => (
                     <div key={String(w.id)} className="flex flex-wrap items-center justify-between gap-2 py-2.5 font-mono">
                       <div className="min-w-0">
-                        <div className="text-[#F1F3F7] truncate">{String(w.url)}</div>
-                        <div className="text-[11px] text-[#7E8799]">{String(w.signing_secret_preview)}...</div>
+                        <div className="text-ink truncate">{String(w.url)}</div>
+                        <div className="text-[11px] text-ink-muted">{String(w.signing_secret_preview)}...</div>
                       </div>
                       <div className="flex items-center gap-2 shrink-0">
                         <Button type="button" variant="secondary" size="sm" onClick={() => handleTestWebhook(String(w.id))}>
@@ -1820,14 +1999,14 @@ export function MerchantDashboardPage({
                 </div>
               </form>
 
-              <div className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-3">
-                <h3 className="font-display text-base font-semibold text-[#F1F3F7]">Recent Webhook Deliveries</h3>
+              <div className="rounded-lg border border-subtle bg-surface p-6 space-y-3">
+                <h3 className="font-display text-base font-semibold text-ink">Recent Webhook Deliveries</h3>
                 {webhookLogs.length === 0 ? (
-                  <p className="text-xs text-[#9AA3B5]">No outbound webhook events dispatched yet.</p>
+                  <p className="text-xs text-ink-muted">No outbound webhook events dispatched yet.</p>
                 ) : (
                   <div className="overflow-x-auto">
                     <table className="w-full text-left text-xs">
-                      <thead className="border-b border-white/10 text-[#9AA3B5]">
+                      <thead className="border-b border-subtle text-ink-muted">
                         <tr>
                           <th className="py-2">Event</th>
                           <th className="py-2">Status</th>
@@ -1836,24 +2015,24 @@ export function MerchantDashboardPage({
                           <th className="py-2">Time</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-white/5 font-mono">
+                      <tbody className="divide-y divide-subtle font-mono">
                         {webhookLogs.map((log) => (
                           <tr key={String(log.id)}>
-                            <td className="py-2 text-[#F1F3F7]">{String(log.event_type)}</td>
+                            <td className="py-2 text-ink">{String(log.event_type)}</td>
                             <td
                               className={`py-2 ${
                                 log.delivery_status === 'DELIVERED'
-                                  ? 'text-emerald-300'
+                                  ? 'text-good'
                                   : log.delivery_status === 'FAILED'
-                                    ? 'text-red-300'
-                                    : 'text-[#D4AF37]'
+                                    ? 'text-bad'
+                                    : 'text-accent'
                               }`}
                             >
                               {humanizeStatus(log.delivery_status)}
                             </td>
-                            <td className="py-2 text-[#9AA3B5]">{log.http_status ? String(log.http_status) : '—'}</td>
-                            <td className="py-2 text-[#9AA3B5] max-w-xs truncate">{String(log.last_error || 'OK')}</td>
-                            <td className="py-2 text-[#7E8799]">{formatDateTime(log.created_at)}</td>
+                            <td className="py-2 text-ink-2">{log.http_status ? String(log.http_status) : '—'}</td>
+                            <td className="py-2 text-ink-2 max-w-xs truncate">{String(log.last_error || 'OK')}</td>
+                            <td className="py-2 text-ink-muted">{formatDateTime(log.created_at)}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -1866,12 +2045,12 @@ export function MerchantDashboardPage({
 
           {section === 'recurring' && (
             <div className="space-y-6">
-              <form onSubmit={handleCreateRecurringPlan} className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-4">
+              <form onSubmit={handleCreateRecurringPlan} className="rounded-lg border border-subtle bg-surface p-6 space-y-4">
                 <div className="flex items-center gap-2">
-                  <CalendarClock className="h-4 w-4 text-[#D4AF37] shrink-0" />
-                  <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">Create Recurring Billing Plan</h2>
+                  <CalendarClock className="h-4 w-4 text-accent shrink-0" />
+                  <h2 className="font-display text-lg font-semibold text-ink">Create Recurring Billing Plan</h2>
                 </div>
-                <p className="text-xs text-[#9AA3B5]">
+                <p className="text-xs text-ink-2">
                   Create subscription plans and bill customers with Pi invoice orders.
                 </p>
                 <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
@@ -1880,12 +2059,12 @@ export function MerchantDashboardPage({
                     placeholder="Plan Name (e.g. Monthly Cloud Hosting)"
                     value={planName}
                     onChange={(e) => setPlanName(e.target.value)}
-                    className="min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7]"
+                    className={inputClass}
                   />
                   <select
                     value={planInterval}
                     onChange={(e) => setPlanInterval(e.target.value as typeof planInterval)}
-                    className="min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7]"
+                    className={inputClass}
                   >
                     <option value="WEEKLY">Weekly</option>
                     <option value="MONTHLY">Monthly</option>
@@ -1900,29 +2079,29 @@ export function MerchantDashboardPage({
                     placeholder="Amount in Pi"
                     value={planAmountPi}
                     onChange={(e) => setPlanAmountPi(e.target.value)}
-                    className="min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 font-mono text-xs text-[#F1F3F7]"
+                    className={`${inputClass} font-mono`}
                   />
                 </div>
                 <input
                   placeholder="Optional billing terms or deliverable description"
                   value={planDesc}
                   onChange={(e) => setPlanDesc(e.target.value)}
-                  className="w-full min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7]"
+                  className={inputClass}
                 />
                 <Button type="submit">Create Recurring Plan</Button>
               </form>
 
-              <div className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-3">
-                <h3 className="font-display text-base font-semibold text-[#F1F3F7]">Configured Plans</h3>
+              <div className="rounded-lg border border-subtle bg-surface p-6 space-y-3">
+                <h3 className="font-display text-base font-semibold text-ink">Configured Plans</h3>
                 {recurringPlans.length === 0 ? (
-                  <p className="text-xs text-[#9AA3B5]">No recurring plans created yet.</p>
+                  <p className="text-xs text-ink-muted">No recurring plans created yet.</p>
                 ) : (
-                  <div className="divide-y divide-white/5 text-xs">
+                  <div className="divide-y divide-subtle text-xs">
                     {recurringPlans.map((pl) => (
                       <div key={String(pl.id)} className="flex flex-wrap items-center justify-between gap-3 py-2.5">
                         <div className="space-y-0.5">
-                          <div className="font-semibold text-[#F1F3F7]">{String(pl.plan_name)}</div>
-                          <div className="font-mono text-[#9AA3B5]">
+                          <div className="font-semibold text-ink">{String(pl.plan_name)}</div>
+                          <div className="font-mono text-ink-2">
                             {formatPi(String(pl.amountPi))} · {String(pl.interval)} · {pl.is_active ? 'Active' : 'Paused'}
                           </div>
                         </div>
@@ -1940,14 +2119,14 @@ export function MerchantDashboardPage({
                 )}
               </div>
 
-              <form onSubmit={handleEnrollSubscription} className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-4">
-                <h3 className="font-display text-base font-semibold text-[#F1F3F7]">Issue Customer Invoice</h3>
+              <form onSubmit={handleEnrollSubscription} className="rounded-lg border border-subtle bg-surface p-6 space-y-4">
+                <h3 className="font-display text-base font-semibold text-ink">Issue Customer Invoice</h3>
                 <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
                   <select
                     required
                     value={subPlanId}
                     onChange={(e) => setSubPlanId(e.target.value)}
-                    className="min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7]"
+                    className={inputClass}
                   >
                     <option value="">Select recurring plan...</option>
                     {recurringPlans
@@ -1964,35 +2143,35 @@ export function MerchantDashboardPage({
                     placeholder="Customer Email"
                     value={subCustomerEmail}
                     onChange={(e) => setSubCustomerEmail(e.target.value)}
-                    className="min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7]"
+                    className={inputClass}
                   />
                   <input
                     placeholder="Customer Pi Wallet (optional)"
                     value={subCustomerWallet}
                     onChange={(e) => setSubCustomerWallet(e.target.value)}
-                    className="min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 font-mono text-xs text-[#F1F3F7]"
+                    className={`${inputClass} font-mono`}
                   />
                 </div>
-                <label className="flex items-center gap-2 text-xs text-[#A3ACBE] cursor-pointer">
+                <label className="flex items-center gap-2 text-xs text-ink-2 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={issueInitialInvoice}
                     onChange={(e) => setIssueInitialInvoice(e.target.checked)}
-                    className="accent-[#D4AF37]"
+                    className="accent-[var(--theme-accent-fill)]"
                   />
                   <span>Generate first invoice immediately</span>
                 </label>
                 <Button type="submit">Enroll Customer &amp; Issue Invoice</Button>
               </form>
 
-              <div className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-3">
-                <h3 className="font-display text-base font-semibold text-[#F1F3F7]">Customer Subscriptions</h3>
+              <div className="rounded-lg border border-subtle bg-surface p-6 space-y-3">
+                <h3 className="font-display text-base font-semibold text-ink">Customer Subscriptions</h3>
                 {customerSubscriptions.length === 0 ? (
-                  <p className="text-xs text-[#9AA3B5]">No customers enrolled yet.</p>
+                  <p className="text-xs text-ink-muted">No customers enrolled yet.</p>
                 ) : (
                   <div className="overflow-x-auto">
                     <table className="w-full text-left text-xs">
-                      <thead className="border-b border-white/10 text-[#9AA3B5]">
+                      <thead className="border-b border-subtle text-ink-muted">
                         <tr>
                           <th className="py-2 pr-4">Customer</th>
                           <th className="py-2 pr-4">Plan</th>
@@ -2003,35 +2182,35 @@ export function MerchantDashboardPage({
                           <th className="py-2 text-right">Actions</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-white/5 font-mono">
+                      <tbody className="divide-y divide-subtle font-mono">
                         {customerSubscriptions.map((sub) => (
                           <tr key={String(sub.id)}>
-                            <td className="py-2.5 pr-4 font-sans text-[#F1F3F7]">{String(sub.customer_email)}</td>
-                            <td className="py-2.5 pr-4 font-sans text-[#D1D7E3]">
+                            <td className="py-2.5 pr-4 font-sans text-ink">{String(sub.customer_email)}</td>
+                            <td className="py-2.5 pr-4 font-sans text-ink-2">
                               {String(sub.plan_name)} ({String(sub.interval)})
                             </td>
-                            <td className="py-2.5 pr-4 text-right text-[#D4AF37] tabular-nums whitespace-nowrap">
+                            <td className="py-2.5 pr-4 text-right text-accent tabular-nums whitespace-nowrap">
                               {formatPi(String(sub.amountPi))}
                             </td>
-                            <td className="py-2.5 pr-4 text-[#9AA3B5] tabular-nums">{String(sub.cycles_billed ?? 0)}</td>
-                            <td className="py-2.5 pr-4 text-[#9AA3B5] tabular-nums whitespace-nowrap">
+                            <td className="py-2.5 pr-4 text-ink-2 tabular-nums">{String(sub.cycles_billed ?? 0)}</td>
+                            <td className="py-2.5 pr-4 text-ink-2 tabular-nums whitespace-nowrap">
                               {String(sub.next_billing_at).slice(0, 10)}
                             </td>
-                            <td className="py-2.5 pr-4 text-[#D1D7E3] whitespace-nowrap">{humanizeStatus(sub.status)}</td>
+                            <td className="py-2.5 pr-4 text-ink-2 whitespace-nowrap">{humanizeStatus(sub.status)}</td>
                             <td className="py-2.5 text-right space-x-2 whitespace-nowrap font-sans">
                               {sub.status === 'ACTIVE' && (
                                 <>
                                   <button
                                     type="button"
                                     onClick={() => handleGenerateNextInvoice(String(sub.id))}
-                                    className="text-xs font-semibold text-[#D4AF37] hover:underline cursor-pointer"
+                                    className="text-xs font-semibold text-accent hover:underline cursor-pointer"
                                   >
                                     Issue Invoice
                                   </button>
                                   <button
                                     type="button"
                                     onClick={() => handleUpdateSubscriptionStatus(String(sub.id), 'PAUSED')}
-                                    className="text-xs text-[#A3ACBE] hover:underline cursor-pointer"
+                                    className="text-xs text-ink-2 hover:underline cursor-pointer"
                                   >
                                     Pause
                                   </button>
@@ -2041,7 +2220,7 @@ export function MerchantDashboardPage({
                                 <button
                                   type="button"
                                   onClick={() => handleUpdateSubscriptionStatus(String(sub.id), 'ACTIVE')}
-                                  className="text-xs text-emerald-300 hover:underline cursor-pointer"
+                                  className="text-xs text-good hover:underline cursor-pointer"
                                 >
                                   Resume
                                 </button>
@@ -2059,7 +2238,7 @@ export function MerchantDashboardPage({
                                       action: () => handleUpdateSubscriptionStatus(String(sub.id), 'CANCELLED'),
                                     })
                                   }
-                                  className="text-xs text-red-400 hover:underline cursor-pointer"
+                                  className="text-xs text-bad hover:underline cursor-pointer"
                                 >
                                   Cancel
                                 </button>
@@ -2073,14 +2252,14 @@ export function MerchantDashboardPage({
                 )}
               </div>
 
-              <div className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-3">
-                <h3 className="font-display text-base font-semibold text-[#F1F3F7]">Issued Invoices</h3>
+              <div className="rounded-lg border border-subtle bg-surface p-6 space-y-3">
+                <h3 className="font-display text-base font-semibold text-ink">Issued Invoices</h3>
                 {recurringInvoices.length === 0 ? (
-                  <p className="text-xs text-[#9AA3B5]">No invoices issued yet.</p>
+                  <p className="text-xs text-ink-muted">No invoices issued yet.</p>
                 ) : (
                   <div className="overflow-x-auto">
                     <table className="w-full text-left text-xs">
-                      <thead className="border-b border-white/10 text-[#9AA3B5]">
+                      <thead className="border-b border-subtle text-ink-muted">
                         <tr>
                           <th className="py-2 pr-4">Invoice Ref</th>
                           <th className="py-2 pr-4">Customer</th>
@@ -2090,19 +2269,19 @@ export function MerchantDashboardPage({
                           <th className="py-2">Payment</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-white/5 font-mono">
+                      <tbody className="divide-y divide-subtle font-mono">
                         {recurringInvoices.map((inv) => (
                           <tr key={String(inv.id)}>
-                            <td className="py-2.5 pr-4 text-[#F1F3F7] whitespace-nowrap">
+                            <td className="py-2.5 pr-4 text-ink whitespace-nowrap">
                               <PrivacyMask>{String(inv.order_reference)}</PrivacyMask>
                             </td>
-                            <td className="py-2.5 pr-4 font-sans text-[#A3ACBE]">{String(inv.buyer_email)}</td>
-                            <td className="py-2.5 pr-4 font-sans text-[#D1D7E3]">{String(inv.item_title || '-')}</td>
-                            <td className="py-2.5 pr-4 text-right text-[#D4AF37] tabular-nums whitespace-nowrap">
+                            <td className="py-2.5 pr-4 font-sans text-ink-2">{String(inv.buyer_email)}</td>
+                            <td className="py-2.5 pr-4 font-sans text-ink-2">{String(inv.item_title || '-')}</td>
+                            <td className="py-2.5 pr-4 text-right text-accent tabular-nums whitespace-nowrap">
                               <PrivacyMask>{formatPi(String(inv.totalPi))}</PrivacyMask>
                             </td>
-                            <td className="py-2.5 pr-4 text-[#D1D7E3] whitespace-nowrap">{humanizeStatus(inv.status)}</td>
-                            <td className="py-2.5 text-[#9AA3B5] whitespace-nowrap">
+                            <td className="py-2.5 pr-4 text-ink-2 whitespace-nowrap">{humanizeStatus(inv.status)}</td>
+                            <td className="py-2.5 text-ink-muted whitespace-nowrap">
                               {humanizeStatus(inv.payment_status || 'AWAITING_CHECKOUT')}
                             </td>
                           </tr>
@@ -2117,10 +2296,10 @@ export function MerchantDashboardPage({
 
           {section === 'quick-send' && (
             <div className="space-y-6">
-              <div className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-4">
+              <div className="rounded-lg border border-subtle bg-surface p-6 space-y-4">
                 <div>
-                  <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">Quick Send Payment Request</h2>
-                  <p className="text-xs text-[#9AA3B5]">
+                  <h2 className="font-display text-lg font-semibold text-ink">Quick Send Payment Request</h2>
+                  <p className="text-xs text-ink-2">
                     {custodialA2uEnabled
                       ? 'Custodial payout mode enabled: dispatches queue for Pi App-to-User settlement.'
                       : 'Creates a tracked Pi payment request awaiting customer or partner confirmation.'}
@@ -2130,36 +2309,36 @@ export function MerchantDashboardPage({
                 <form onSubmit={handleQuickSend} className="space-y-4">
                   <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                     <label className="block space-y-1.5">
-                      <span className="block text-[11px] font-medium text-[#A3ACBE]">Recipient Pi Wallet Address</span>
+                      <span className="block text-[11px] font-medium text-ink-2">Recipient Pi Wallet Address</span>
                       <input
                         required
                         placeholder="G... or saved counterparty identifier"
                         value={qsAddress}
                         onChange={(e) => setQsAddress(e.target.value)}
-                        className="w-full min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 font-mono text-xs text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
+                        className={`${inputClass} font-mono`}
                       />
                     </label>
                     <label className="block space-y-1.5">
-                      <span className="block text-[11px] font-medium text-[#A3ACBE]">Recipient Label</span>
+                      <span className="block text-[11px] font-medium text-ink-2">Recipient Label</span>
                       <input
                         placeholder="e.g. Verified Logistics Partner"
                         value={qsLabel}
                         onChange={(e) => setQsLabel(e.target.value)}
-                        className="w-full min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
+                        className={inputClass}
                       />
                     </label>
                     <label className="block space-y-1.5">
-                      <span className="block text-[11px] font-medium text-[#A3ACBE]">Recipient Email (Optional)</span>
+                      <span className="block text-[11px] font-medium text-ink-2">Recipient Email (Optional)</span>
                       <input
                         type="email"
                         placeholder="recipient@example.com"
                         value={qsEmail}
                         onChange={(e) => setQsEmail(e.target.value)}
-                        className="w-full min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
+                        className={inputClass}
                       />
                     </label>
                     <label className="block space-y-1.5">
-                      <span className="block text-[11px] font-medium text-[#A3ACBE]">Amount (Pi)</span>
+                      <span className="block text-[11px] font-medium text-ink-2">Amount (Pi)</span>
                       <input
                         required
                         type="number"
@@ -2167,23 +2346,23 @@ export function MerchantDashboardPage({
                         min="0.0000001"
                         value={qsAmountPi}
                         onChange={(e) => setQsAmountPi(e.target.value)}
-                        className="w-full min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 font-mono text-xs text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
+                        className={`${inputClass} font-mono`}
                       />
                     </label>
                   </div>
                   <label className="block space-y-1.5">
-                    <span className="block text-[11px] font-medium text-[#A3ACBE]">Memo / Reference</span>
+                    <span className="block text-[11px] font-medium text-ink-2">Memo / Reference</span>
                     <input
                       maxLength={240}
                       value={qsMemo}
                       onChange={(e) => setQsMemo(e.target.value)}
-                      className="w-full min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
+                      className={inputClass}
                     />
                   </label>
                   {needsQsStepUp && (
-                    <div className="rounded-md border border-[#D4AF37]/40 bg-[#D4AF37]/10 p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
-                      <div className="flex items-center gap-2 text-[#F1F3F7]">
-                        <Fingerprint className="h-4 w-4 text-[#D4AF37] shrink-0" />
+                    <div className="rounded-md border border-accent/40 bg-accent-soft p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+                      <div className="flex items-center gap-2 text-ink">
+                        <Fingerprint className="h-4 w-4 text-accent shrink-0" />
                         <span>Dispatches of 100 Pi or more require biometric confirmation.</span>
                       </div>
                       <Button type="button" size="sm" disabled={biometricBusy} onClick={handleMerchantStepUp}>
@@ -2199,13 +2378,13 @@ export function MerchantDashboardPage({
                 </form>
               </div>
 
-              <div className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-4">
+              <div className="rounded-lg border border-subtle bg-surface p-6 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <Star className="h-4 w-4 text-[#D4AF37] fill-current shrink-0" />
-                    <h3 className="font-display text-base font-semibold text-[#F1F3F7]">Saved Wallet Bookmarks</h3>
+                    <Star className="h-4 w-4 text-accent fill-current shrink-0" />
+                    <h3 className="font-display text-base font-semibold text-ink">Saved Wallet Bookmarks</h3>
                   </div>
-                  <span className="font-mono text-xs text-[#9AA3B5] tabular-nums">{favoriteWallets.length} saved</span>
+                  <span className="font-mono text-xs text-ink-2 tabular-nums">{favoriteWallets.length} saved</span>
                 </div>
 
                 <form onSubmit={handleAddFavoriteWallet} className="grid grid-cols-1 gap-3 sm:grid-cols-12">
@@ -2214,13 +2393,13 @@ export function MerchantDashboardPage({
                     placeholder="Pi wallet address to bookmark..."
                     value={favAddressInput}
                     onChange={(e) => setFavAddressInput(e.target.value)}
-                    className="sm:col-span-6 min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 font-mono text-xs text-[#F1F3F7]"
+                    className={`${inputClass} sm:col-span-6 font-mono`}
                   />
                   <input
                     placeholder="Label (e.g. Supplier A)"
                     value={favLabelInput}
                     onChange={(e) => setFavLabelInput(e.target.value)}
-                    className="sm:col-span-4 min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7]"
+                    className={`${inputClass} sm:col-span-4`}
                   />
                   <Button type="submit" variant="secondary" className="sm:col-span-2">
                     Save
@@ -2228,14 +2407,14 @@ export function MerchantDashboardPage({
                 </form>
 
                 {favoriteWallets.length === 0 ? (
-                  <p className="text-xs text-[#9AA3B5]">No saved wallets yet.</p>
+                  <p className="text-xs text-ink-muted">No saved wallets yet.</p>
                 ) : (
-                  <div className="divide-y divide-white/5 text-xs">
+                  <div className="divide-y divide-subtle text-xs">
                     {favoriteWallets.map((fw) => (
                       <div key={String(fw.id)} className="flex flex-wrap items-center justify-between gap-3 py-2.5">
                         <div className="space-y-0.5 min-w-0">
-                          <div className="font-medium text-[#F1F3F7]">{String(fw.label || fw.business_name || 'Saved Wallet')}</div>
-                          <div className="font-mono text-[11px] text-[#9AA3B5] truncate">
+                          <div className="font-medium text-ink">{String(fw.label || fw.business_name || 'Saved Wallet')}</div>
+                          <div className="font-mono text-[11px] text-ink-2 truncate">
                             <PrivacyMask>{String(fw.wallet_address)}</PrivacyMask>
                           </div>
                         </div>
@@ -2258,7 +2437,7 @@ export function MerchantDashboardPage({
                             aria-label={`Remove ${String(fw.wallet_address)}`}
                             onClick={() => handleRemoveFavoriteWallet(String(fw.wallet_address))}
                           >
-                            <Trash2 className="h-3.5 w-3.5 text-red-300" />
+                            <Trash2 className="h-3.5 w-3.5 text-bad" />
                           </Button>
                         </div>
                       </div>
@@ -2267,14 +2446,14 @@ export function MerchantDashboardPage({
                 )}
               </div>
 
-              <div className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-3">
-                <h3 className="font-display text-base font-semibold text-[#F1F3F7]">Recent Quick Send History</h3>
+              <div className="rounded-lg border border-subtle bg-surface p-6 space-y-3">
+                <h3 className="font-display text-base font-semibold text-ink">Recent Quick Send History</h3>
                 {quickSends.length === 0 ? (
-                  <p className="text-xs text-[#9AA3B5]">No Quick Send requests created yet.</p>
+                  <p className="text-xs text-ink-muted">No Quick Send requests created yet.</p>
                 ) : (
                   <div className="overflow-x-auto">
                     <table className="w-full text-left text-xs">
-                      <thead className="border-b border-white/10 text-[#9AA3B5]">
+                      <thead className="border-b border-subtle text-ink-muted">
                         <tr>
                           <th className="py-2 pr-4">Order Ref</th>
                           <th className="py-2 pr-4">Recipient</th>
@@ -2284,26 +2463,26 @@ export function MerchantDashboardPage({
                           <th className="py-2">Created</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-white/5 font-mono">
+                      <tbody className="divide-y divide-subtle font-mono">
                         {quickSends.map((q) => (
                           <tr key={String(q.id)}>
-                            <td className="py-2.5 pr-4 text-[#F1F3F7] whitespace-nowrap">
+                            <td className="py-2.5 pr-4 text-ink whitespace-nowrap">
                               <PrivacyMask>{String(q.order_reference || q.id)}</PrivacyMask>
                             </td>
-                            <td className="py-2.5 pr-4 font-sans text-[#D1D7E3]">
+                            <td className="py-2.5 pr-4 font-sans text-ink-2">
                               <div>{String(q.recipient_label || 'Recipient')}</div>
-                              <div className="font-mono text-[11px] text-[#7E8799] max-w-[200px] truncate">
+                              <div className="font-mono text-[11px] text-ink-muted max-w-[200px] truncate">
                                 <PrivacyMask>{String(q.recipient_address)}</PrivacyMask>
                               </div>
                             </td>
-                            <td className="py-2.5 pr-4 text-right text-[#D4AF37] tabular-nums whitespace-nowrap">
+                            <td className="py-2.5 pr-4 text-right text-accent tabular-nums whitespace-nowrap">
                               <PrivacyMask>{formatPi(String(q.amountPi))}</PrivacyMask>
                             </td>
-                            <td className="py-2.5 pr-4 text-[#9AA3B5] whitespace-nowrap">{String(q.mode)}</td>
-                            <td className="py-2.5 pr-4 text-[#D1D7E3] whitespace-nowrap">
+                            <td className="py-2.5 pr-4 text-ink-2 whitespace-nowrap">{String(q.mode)}</td>
+                            <td className="py-2.5 pr-4 text-ink-2 whitespace-nowrap">
                               {humanizeStatus(q.order_status || q.status)}
                             </td>
-                            <td className="py-2.5 text-[#7E8799] tabular-nums whitespace-nowrap">
+                            <td className="py-2.5 text-ink-muted tabular-nums whitespace-nowrap">
                               {formatDateTime(q.created_at)}
                             </td>
                           </tr>
@@ -2318,47 +2497,47 @@ export function MerchantDashboardPage({
 
           {section === 'kyb' && (
             <div className="space-y-6">
-              <div className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-4">
+              <div className="rounded-lg border border-subtle bg-surface p-6 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <CheckCircle2 className="h-4 w-4 text-[#D4AF37]" />
-                    <h2 className="font-display text-base font-semibold text-[#F1F3F7]">Account Security Summary</h2>
+                    <CheckCircle2 className="h-4 w-4 text-accent" />
+                    <h2 className="font-display text-base font-semibold text-ink">Account Security Summary</h2>
                   </div>
                   <StatusText tone={kybStatus === 'VERIFIED' ? 'good' : 'gold'}>
                     {humanizeStatus(kybStatus)}
                   </StatusText>
                 </div>
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 text-xs">
-                  <div className="rounded-md border border-white/10 bg-[#0B0D12] p-3">
-                    <div className="text-[#7E8799]">Email</div>
-                    <div className={`mt-1 font-mono font-semibold ${user.email ? (user.emailVerified ? 'text-emerald-300' : 'text-amber-300') : 'text-emerald-300'}`}>
+                  <div className="rounded-md border border-subtle bg-surface-alt p-3">
+                    <div className="text-ink-muted">Email</div>
+                    <div className={`mt-1 font-mono font-semibold ${user.email ? (user.emailVerified ? 'text-good' : 'text-warn') : 'text-good'}`}>
                       {user.email ? (user.emailVerified ? 'Verified' : 'Unverified') : 'Pi OAuth'}
                     </div>
                   </div>
-                  <div className="rounded-md border border-white/10 bg-[#0B0D12] p-3">
-                    <div className="text-[#7E8799]">Two-Factor Auth</div>
-                    <div className={`mt-1 font-mono font-semibold ${mfaEnabledState ? 'text-emerald-300' : 'text-amber-300'}`}>
-                      {mfaEnabledState ? 'Active' : 'Disabled'}
+                  <div className="rounded-md border border-subtle bg-surface-alt p-3">
+                    <div className="text-ink-muted">Two-Factor Auth</div>
+                    <div className={`mt-1 font-mono font-semibold ${mfaEnabledState ? 'text-good' : 'text-warn'}`}>
+                      {mfaEnabledState ? `Active · ${recoveryCodesRemaining}/10` : 'Disabled'}
                     </div>
                   </div>
-                  <div className="rounded-md border border-white/10 bg-[#0B0D12] p-3">
-                    <div className="text-[#7E8799]">Active Sessions</div>
-                    <div className="mt-1 font-mono font-semibold text-[#F1F3F7] tabular-nums">{sessions.length}</div>
+                  <div className="rounded-md border border-subtle bg-surface-alt p-3">
+                    <div className="text-ink-muted">Active Sessions</div>
+                    <div className="mt-1 font-mono font-semibold text-ink tabular-nums">{sessions.length}</div>
                   </div>
-                  <div className="rounded-md border border-white/10 bg-[#0B0D12] p-3">
-                    <div className="text-[#7E8799]">Session Protection</div>
-                    <div className="mt-1 font-mono font-semibold text-emerald-300">Encrypted</div>
+                  <div className="rounded-md border border-subtle bg-surface-alt p-3">
+                    <div className="text-ink-muted">Session Protection</div>
+                    <div className="mt-1 font-mono font-semibold text-good">Encrypted</div>
                   </div>
                 </div>
               </div>
 
               {/* Subscription Plan Tier Selector */}
-              <div className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-4">
+              <div className="rounded-lg border border-subtle bg-surface p-6 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">Merchant Plan &amp; Fee Tier</h2>
-                    <p className="text-xs text-[#9AA3B5]">
-                      Current plan: <strong className="text-[#D4AF37]">{String(merchant.plan_tier || 'FREE')}</strong>. Upgrade or downgrade anytime.
+                    <h2 className="font-display text-lg font-semibold text-ink">Merchant Plan &amp; Fee Tier</h2>
+                    <p className="text-xs text-ink-2">
+                      Current plan: <strong className="text-accent">{String(merchant.plan_tier || 'FREE')}</strong>. Upgrade or downgrade anytime.
                     </p>
                   </div>
                 </div>
@@ -2376,12 +2555,12 @@ export function MerchantDashboardPage({
                       <div
                         key={tier.id}
                         className={`rounded-md border p-4 space-y-2 ${
-                          isCurrent ? 'border-[#D4AF37] bg-[#D4AF37]/10' : 'border-white/10 bg-[#0B0D12]'
+                          isCurrent ? 'border-accent bg-accent-soft' : 'border-subtle bg-surface-alt'
                         }`}
                       >
-                        <div className="font-display text-sm font-semibold text-[#F1F3F7]">{tier.name}</div>
-                        <div className="font-mono text-xs text-[#D4AF37]">{tier.fee}</div>
-                        <div className="text-xs text-[#9AA3B5]">{tier.price}</div>
+                        <div className="font-display text-sm font-semibold text-ink">{tier.name}</div>
+                        <div className="font-mono text-xs text-accent">{tier.fee}</div>
+                        <div className="text-xs text-ink-2">{tier.price}</div>
                         <Button
                           type="button"
                           variant={isCurrent ? 'secondary' : 'primary'}
@@ -2398,9 +2577,9 @@ export function MerchantDashboardPage({
                 </div>
               </div>
 
-              <form onSubmit={handleUpdateProfile} className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-4">
-                <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">Business Profile &amp; Public Pi Wallet</h2>
-                <p className="text-xs text-[#9AA3B5]">
+              <form onSubmit={handleUpdateProfile} className="rounded-lg border border-subtle bg-surface p-6 space-y-4">
+                <h2 className="font-display text-lg font-semibold text-ink">Business Profile &amp; Public Pi Wallet</h2>
+                <p className="text-xs text-ink-2">
                   Displayed on verified buyer receipts and order records.
                 </p>
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -2408,140 +2587,193 @@ export function MerchantDashboardPage({
                     placeholder="Pi Public App Wallet (e.g. G... or @merchant)"
                     value={profWalletPublic}
                     onChange={(e) => setProfWalletPublic(e.target.value)}
-                    className="min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 font-mono text-xs text-[#F1F3F7] sm:col-span-2"
+                    className={`${inputClass} font-mono sm:col-span-2`}
                   />
                   <input
                     type="email"
                     placeholder="Support Email"
                     value={profSupportEmail}
                     onChange={(e) => setProfSupportEmail(e.target.value)}
-                    className="min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7]"
+                    className={inputClass}
                   />
                   <input
                     placeholder="Country / Jurisdiction"
                     value={profCountry}
                     onChange={(e) => setProfCountry(e.target.value)}
-                    className="min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7]"
+                    className={inputClass}
                   />
                   <input
                     type="url"
                     placeholder="Storefront Website URL (optional)"
                     value={profWebsiteUrl}
                     onChange={(e) => setProfWebsiteUrl(e.target.value)}
-                    className="min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7] sm:col-span-2"
+                    className={`${inputClass} sm:col-span-2`}
                   />
                 </div>
                 <Button type="submit">Save Profile &amp; Wallet</Button>
               </form>
 
-              <form onSubmit={handleSubmitKyb} className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-4">
-                <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">Business Verification (KYB)</h2>
+              <form onSubmit={handleSubmitKyb} className="rounded-lg border border-subtle bg-surface p-6 space-y-4">
+                <h2 className="font-display text-lg font-semibold text-ink">Business Verification (KYB)</h2>
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                   <input
                     required
                     placeholder="Business Registration / Tax Reference"
                     value={kybDoc}
                     onChange={(e) => setKybDoc(e.target.value)}
-                    className="min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7]"
+                    className={inputClass}
                   />
                   <input
                     required
                     placeholder="Jurisdiction (e.g. US, SG, DE)"
                     value={kybJurisdiction}
                     onChange={(e) => setKybJurisdiction(e.target.value)}
-                    className="min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7]"
+                    className={inputClass}
                   />
                 </div>
                 <Button type="submit">Submit for Review</Button>
               </form>
 
               <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
-                <div className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-4">
+                <div className="rounded-lg border border-subtle bg-surface p-6 space-y-4">
                   <div className="flex items-center justify-between gap-2">
-                    <h3 className="font-display text-base font-semibold text-[#F1F3F7]">Two-Factor Authentication</h3>
+                    <h3 className="font-display text-base font-semibold text-ink">Two-Factor Authentication</h3>
                     {user.role === 'MERCHANT' && <StatusText tone="good">REQUIRED</StatusText>}
                   </div>
                   {mfaEnabledState && (
-                    <div className="text-xs text-emerald-300">
-                      Authenticator 2FA is active on your merchant account.
+                    <div className="text-xs text-good space-y-2">
+                      <div>
+                        Authenticator 2FA is active ({recoveryCodesRemaining} / 10 recovery codes unused).
+                      </div>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => setRegenOpen((v) => !v)}
+                      >
+                        Regenerate 10 Recovery Codes
+                      </Button>
                     </div>
                   )}
                   <Button type="button" variant="secondary" onClick={handleSetupMfa}>
-                    <QrCode className="h-3.5 w-3.5 text-[#D4AF37]" />
+                    <QrCode className="h-3.5 w-3.5 text-accent" />
                     <span>{mfaEnabledState ? 'Rotate 2FA Secret' : 'Generate 2FA QR Code'}</span>
                   </Button>
                   {mfaSecret && (
-                    <form onSubmit={handleEnableMfa} className="space-y-3 rounded-md border border-white/10 bg-[#0B0D12] p-3">
+                    <form onSubmit={handleEnableMfa} className="space-y-3 rounded-md border border-subtle bg-surface-alt p-3">
                       {mfaQrUrl && (
-                        <img src={mfaQrUrl} alt="TOTP 2FA QR Code" className="h-36 w-36 rounded bg-white p-1.5" />
+                        <img src={mfaQrUrl} alt="TOTP 2FA QR Code" className="h-36 w-36 rounded bg-white p-1.5 border border-subtle" />
                       )}
-                      <div className="font-mono text-xs text-[#D4AF37] break-all">Secret: {mfaSecret}</div>
+                      <div className="font-mono text-xs text-accent break-all">Secret: {mfaSecret}</div>
                       <div className="flex gap-2">
                         <input
                           required
                           maxLength={6}
+                          inputMode="numeric"
                           placeholder="6-digit code"
                           value={mfaCode}
                           onChange={(e) => setMfaCode(e.target.value)}
-                          className="flex-1 min-h-[40px] rounded-md border border-white/15 bg-[#121620] px-3 py-2 font-mono text-xs text-[#F1F3F7]"
+                          className="flex-1 min-h-[40px] rounded-md border border-strong bg-surface px-3 py-2 font-mono text-xs text-ink"
                         />
                         <Button type="submit" size="sm">Confirm</Button>
                       </div>
                     </form>
                   )}
-                  {mfaEnabledState && user.role !== 'MERCHANT' && (
-                    <form onSubmit={handleDisableMfa} className="space-y-3 pt-2 border-t border-white/10">
-                      <input
-                        required
-                        type="password"
-                        placeholder="Current Password"
-                        value={disableMfaPw}
-                        onChange={(e) => setDisableMfaPw(e.target.value)}
-                        className="w-full min-h-[40px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7]"
+
+                  {mfaEnabledState && regenOpen && (
+                    <form onSubmit={handleRegenerateMerchantRecoveryCodes} className="space-y-3 rounded-md border border-subtle bg-surface-alt p-3">
+                      <div className="text-xs font-semibold text-ink">Confirm Recovery Code Regeneration</div>
+                      <PasswordInput
+                        label="Current Password (or enter 6-digit code below)"
+                        value={regenPw}
+                        onChange={(e) => setRegenPw(e.target.value)}
+                      />
+                      <InputField
+                        label="Current 6-Digit Authenticator Code"
+                        maxLength={6}
+                        inputMode="numeric"
+                        placeholder="123456"
+                        value={regenTotp}
+                        onChange={(e) => setRegenTotp(e.target.value)}
+                        className="font-mono"
                       />
                       <div className="flex gap-2">
-                        <input
-                          required
-                          maxLength={6}
-                          placeholder="Current 6-digit MFA code"
-                          value={disableMfaCode}
-                          onChange={(e) => setDisableMfaCode(e.target.value)}
-                          className="flex-1 min-h-[40px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 font-mono text-xs text-[#F1F3F7]"
-                        />
+                        <Button type="submit" size="sm">Generate 10 Codes</Button>
+                        <Button type="button" variant="ghost" size="sm" onClick={() => setRegenOpen(false)}>Cancel</Button>
+                      </div>
+                    </form>
+                  )}
+
+                  {mfaEnabledState && user.role !== 'MERCHANT' && (
+                    <form onSubmit={handleDisableMfa} className="space-y-3 pt-2 border-t border-subtle">
+                      <PasswordInput
+                        label="Current Password"
+                        required
+                        value={disableMfaPw}
+                        onChange={(e) => setDisableMfaPw(e.target.value)}
+                      />
+                      <div className="flex gap-2 items-end">
+                        <div className="flex-1">
+                          <InputField
+                            label="Current 6-Digit MFA Code"
+                            required
+                            maxLength={6}
+                            value={disableMfaCode}
+                            onChange={(e) => setDisableMfaCode(e.target.value)}
+                            className="font-mono"
+                          />
+                        </div>
                         <Button type="submit" variant="danger" size="sm">Disable MFA</Button>
                       </div>
                     </form>
                   )}
                 </div>
 
-                <form onSubmit={handleMerchantChangePassword} className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-3">
-                  <h3 className="font-display text-base font-semibold text-[#F1F3F7]">Update Password</h3>
-                  <input
+                <form onSubmit={handleMerchantChangePassword} className="rounded-lg border border-subtle bg-surface p-6 space-y-3">
+                  <h3 className="font-display text-base font-semibold text-ink">Update Password</h3>
+                  <PasswordInput
+                    label="Current Password"
                     required
-                    type="password"
-                    placeholder="Current Password"
+                    autoComplete="current-password"
                     value={changePwCurrent}
                     onChange={(e) => setChangePwCurrent(e.target.value)}
-                    className="w-full min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7]"
                   />
-                  <input
+                  <PasswordInput
+                    label="New Password"
                     required
-                    type="password"
                     minLength={8}
-                    placeholder="New Password (upper, lower & number)"
+                    autoComplete="new-password"
+                    hint="Min 8 chars with uppercase, lowercase, and a number."
                     value={changePwNext}
                     onChange={(e) => setChangePwNext(e.target.value)}
-                    className="w-full min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7]"
                   />
-                  <Button type="submit">Update Password</Button>
+                  <PasswordInput
+                    label="Confirm New Password"
+                    required
+                    minLength={8}
+                    autoComplete="new-password"
+                    value={changePwConfirm}
+                    onChange={(e) => setChangePwConfirm(e.target.value)}
+                    error={
+                      changePwConfirm && changePwConfirm !== changePwNext
+                        ? 'Passwords do not match.'
+                        : undefined
+                    }
+                  />
+                  <Button
+                    type="submit"
+                    disabled={Boolean(changePwConfirm) && changePwConfirm !== changePwNext}
+                  >
+                    Update Password
+                  </Button>
                 </form>
               </div>
 
-              <div className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-4">
+              <div className="rounded-lg border border-subtle bg-surface p-6 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <Fingerprint className="h-4 w-4 text-[#D4AF37]" />
-                    <h3 className="font-display text-base font-semibold text-[#F1F3F7]">Biometric Passkeys</h3>
+                    <Fingerprint className="h-4 w-4 text-accent" />
+                    <h3 className="font-display text-base font-semibold text-ink">Biometric Passkeys</h3>
                   </div>
                   {webauthnCreds.length > 0 && (
                     <div className="flex items-center gap-2">
@@ -2556,6 +2788,9 @@ export function MerchantDashboardPage({
                     </div>
                   )}
                 </div>
+                {webauthnCaps && !webauthnCaps.platformAuthenticatorAvailable && (
+                  <AlertBanner variant="info" message={webauthnCaps.userGuidance} />
+                )}
                 <form onSubmit={handleMerchantEnrollWebAuthn} className="flex flex-col gap-3 sm:flex-row">
                   <input
                     required
@@ -2563,19 +2798,25 @@ export function MerchantDashboardPage({
                     placeholder="Passkey Label"
                     value={deviceLabel}
                     onChange={(e) => setDeviceLabel(e.target.value)}
-                    className="flex-1 min-h-[42px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7]"
+                    className={`${inputClass} flex-1`}
                   />
-                  <Button type="submit" disabled={biometricBusy}>
+                  <Button
+                    type="submit"
+                    disabled={
+                      biometricBusy ||
+                      Boolean(webauthnCaps && (!webauthnCaps.secureContext || !webauthnCaps.apiAvailable))
+                    }
+                  >
                     {biometricBusy ? 'Waiting for Device...' : 'Add Passkey'}
                   </Button>
                 </form>
                 {webauthnCreds.length > 0 && (
-                  <div className="divide-y divide-white/5 text-xs">
+                  <div className="divide-y divide-subtle text-xs">
                     {webauthnCreds.map((c) => (
                       <div key={c.id} className="flex items-center justify-between py-2">
                         <div>
-                          <div className="text-[#F1F3F7] font-medium">{c.deviceLabel}</div>
-                          <div className="font-mono text-[11px] text-[#7E8799]">
+                          <div className="text-ink font-medium">{c.deviceLabel}</div>
+                          <div className="font-mono text-[11px] text-ink-muted">
                             {c.deviceType} · {formatDateTime(c.createdAt)}
                           </div>
                         </div>
@@ -2602,16 +2843,16 @@ export function MerchantDashboardPage({
                 )}
               </div>
 
-              <div className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-3">
-                <h3 className="font-display text-base font-semibold text-[#F1F3F7]">Active Device Sessions</h3>
-                <div className="divide-y divide-white/5 text-xs">
+              <div className="rounded-lg border border-subtle bg-surface p-6 space-y-3">
+                <h3 className="font-display text-base font-semibold text-ink">Active Device Sessions</h3>
+                <div className="divide-y divide-subtle text-xs">
                   {sessions.map((s) => (
                     <div key={s.id} className="flex items-center justify-between gap-2 py-2.5">
                       <div className="min-w-0">
-                        <div className="font-mono text-[#F1F3F7]">
+                        <div className="font-mono text-ink">
                           {s.ipAddress} {s.isCurrent ? '(Current)' : ''}
                         </div>
-                        <div className="text-[11px] text-[#7E8799] truncate">{s.userAgent}</div>
+                        <div className="text-[11px] text-ink-muted truncate">{s.userAgent}</div>
                       </div>
                       <Button type="button" variant="ghost" size="sm" onClick={() => handleRevokeSession(s.id)}>
                         Revoke
@@ -2626,11 +2867,11 @@ export function MerchantDashboardPage({
           )}
 
           {section === 'audit' && (
-            <div className="rounded-lg border border-white/10 bg-[#121620] p-6 space-y-4">
+            <div className="rounded-lg border border-subtle bg-surface p-6 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">Merchant Activity Audit Trail</h2>
-                  <p className="text-xs text-[#9AA3B5]">
+                  <h2 className="font-display text-lg font-semibold text-ink">Merchant Activity Audit Trail</h2>
+                  <p className="text-xs text-ink-2">
                     Tamper-evident SHA-256 hash-chained log of sensitive store, key, and order events.
                   </p>
                 </div>
@@ -2647,18 +2888,18 @@ export function MerchantDashboardPage({
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <div className="relative sm:col-span-2">
-                  <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#7E8799]" />
+                  <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-muted" />
                   <input
                     placeholder="Search action, IP address, or change description..."
                     value={auditSearch}
                     onChange={(e) => setAuditSearch(e.target.value)}
-                    className="w-full min-h-[40px] rounded-md border border-white/15 bg-[#0B0D12] pl-9 pr-3 py-2 text-xs text-[#F1F3F7]"
+                    className="w-full min-h-[40px] rounded-md border border-strong bg-surface-alt pl-9 pr-3 py-2 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
                   />
                 </div>
                 <select
                   value={auditActionFilter}
                   onChange={(e) => setAuditActionFilter(e.target.value)}
-                  className="min-h-[40px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7]"
+                  className={inputClass}
                 >
                   <option value="">All Actions</option>
                   {Array.from(new Set(activityLogs.map((l) => l.action))).map((act) => (
@@ -2671,7 +2912,7 @@ export function MerchantDashboardPage({
 
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
-                  <thead className="border-b border-white/10 text-[#9AA3B5]">
+                  <thead className="border-b border-subtle text-ink-muted">
                     <tr>
                       <th className="py-2 pr-3">Time</th>
                       <th className="py-2 pr-3">Action</th>
@@ -2680,16 +2921,16 @@ export function MerchantDashboardPage({
                       <th className="py-2">Hash Proof</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-white/5">
+                  <tbody className="divide-y divide-subtle">
                     {filteredMerchantAuditLogs.map((log) => (
                       <tr key={log.id}>
-                        <td className="py-2.5 pr-3 text-[#7E8799] whitespace-nowrap">{formatDateTime(log.created_at)}</td>
-                        <td className="py-2.5 pr-3 font-mono text-[#D4AF37] whitespace-nowrap">{log.action}</td>
-                        <td className="py-2.5 pr-3 text-[#D1D7E3]">
+                        <td className="py-2.5 pr-3 text-ink-muted whitespace-nowrap">{formatDateTime(log.created_at)}</td>
+                        <td className="py-2.5 pr-3 font-mono text-accent whitespace-nowrap">{log.action}</td>
+                        <td className="py-2.5 pr-3 text-ink-2">
                           <div>{log.nature_of_change || `${log.entity_type}:${log.entity_id}`}</div>
                         </td>
-                        <td className="py-2.5 pr-3 font-mono text-[#9AA3B5] whitespace-nowrap">{log.ip_address || '—'}</td>
-                        <td className="py-2.5 font-mono text-[10px] text-emerald-300 whitespace-nowrap">
+                        <td className="py-2.5 pr-3 font-mono text-ink-2 whitespace-nowrap">{log.ip_address || '—'}</td>
+                        <td className="py-2.5 font-mono text-[10px] text-good whitespace-nowrap">
                           {log.entry_hash ? `${log.entry_hash.slice(0, 14)}...` : 'CHAINED'}
                         </td>
                       </tr>

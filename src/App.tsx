@@ -9,6 +9,7 @@ import { LoadingGrid } from './components/ui';
 import { apiRequest, setCsrfToken, type AuthUser, type PageRoute } from './lib/api';
 import { AiAssistantProvider } from './lib/ai-assistant';
 import { PrivacyProvider } from './lib/privacy';
+import { ThemeProvider } from './lib/theme';
 import { getRouteTitle, parsePathToRoute, routeToPath } from './lib/router';
 import {
   ApiDocsPage,
@@ -59,8 +60,8 @@ function RouteLoadingFallback() {
   return (
     <div className="mx-auto max-w-7xl px-4 sm:px-6 py-14 space-y-6">
       <div className="space-y-2 animate-pulse">
-        <div className="h-3 w-36 rounded bg-white/10" />
-        <div className="h-8 w-72 rounded bg-white/10" />
+        <div className="h-3 w-36 rounded bg-surface-alt" />
+        <div className="h-8 w-72 rounded bg-surface-alt" />
       </div>
       <LoadingGrid rows={3} />
     </div>
@@ -159,106 +160,112 @@ export default function App() {
   }, [navigate]);
 
   return (
-    <PrivacyProvider>
-      <AiAssistantProvider user={user} currentPage={currentPage}>
-        <div className="flex min-h-screen flex-col bg-[#0B0D12] text-[#F1F3F7]">
-          <Navbar currentPage={currentPage} onNavigate={navigate} user={user} />
+    <ThemeProvider>
+      <PrivacyProvider>
+        <AiAssistantProvider user={user} currentPage={currentPage}>
+          <div className="flex min-h-screen flex-col bg-canvas text-ink">
+            <Navbar currentPage={currentPage} onNavigate={navigate} user={user} />
 
-        <IdleSessionManager
-          user={user}
-          serverPolicy={idlePolicy}
-          onIdleLogout={handleIdleLogout}
-          onManualLogout={handleManualLogout}
-        />
+            <IdleSessionManager
+              user={user}
+              serverPolicy={idlePolicy}
+              onIdleLogout={handleIdleLogout}
+              onManualLogout={handleManualLogout}
+            />
 
-        <main className="flex-1">
-          <ErrorBoundary
-            key={`${currentPage}:${routeSubTab || ''}`}
-            fallbackTitle="This page encountered a display error"
-            onResetHome={() => navigate('home')}
-          >
-            <Suspense fallback={<RouteLoadingFallback />}>
-              {currentPage === 'home' && <HomePage onNavigate={navigate} />}
-              {currentPage === 'explore' && <ExplorePage user={user} onNavigate={navigate} />}
-              {currentPage === 'how-it-works' && <HowItWorksPage onNavigate={navigate} />}
-              {currentPage === 'woocommerce' && <WooCommercePage onNavigate={navigate} />}
-              {currentPage === 'api-docs' && <ApiDocsPage onNavigate={navigate} />}
-              {currentPage === 'pricing' && <PricingPage onNavigate={navigate} />}
-              {currentPage === 'security' && <SecurityAndCompliancePage onNavigate={navigate} />}
-              {currentPage === 'help' && <HelpCenterPage onNavigate={navigate} />}
-              {currentPage === 'privacy' && <LegalPage mode="privacy" onNavigate={navigate} />}
-              {currentPage === 'terms' && <LegalPage mode="terms" onNavigate={navigate} />}
-              {currentPage === 'contact' && <ContactSupportPage onNavigate={navigate} />}
-              {currentPage === 'register' && (
-                <AuthRegisterPage
-                  user={user}
-                  onAuthChange={handleAuthChange}
-                  onNavigate={navigate}
-                  idlePolicy={idlePolicy}
-                  sessionNotice={idleNotice}
-                  onClearSessionNotice={() => setIdleNotice('')}
-                  initialTab={routeSubTab}
-                />
-              )}
-              {currentPage === 'signin-callback' && (
-                <PiOAuthCallbackPage onAuthChange={handleAuthChange} onNavigate={navigate} />
-              )}
-              {currentPage === 'listings' && (
-                <ListingsAndMatchingPage
-                  user={user}
-                  onNavigate={navigate}
-                  onStartCheckout={setActiveOrder}
-                  initialTab={routeSubTab}
-                />
-              )}
-              {currentPage === 'checkout' && (
-                <CheckoutPage
-                  order={activeOrder}
-                  onNavigate={navigate}
-                  onReceiptReady={setReceipt}
-                />
-              )}
-              {currentPage === 'confirmation' && (
-                <ConfirmationPage receipt={receipt} onNavigate={navigate} />
-              )}
-              {currentPage === 'transactions' && (
-                <TransactionHistoryPage
-                  user={user}
-                  onNavigate={navigate}
-                  onStartCheckout={setActiveOrder}
-                  initialSubTab={routeSubTab}
-                />
-              )}
-              {currentPage === 'merchant-dashboard' && (
-                <MerchantDashboardPage
-                  user={user}
-                  onAuthChange={handleAuthChange}
-                  onNavigate={navigate}
-                  idlePolicy={idlePolicy}
-                  initialSection={routeSubTab}
-                />
-              )}
-              {currentPage === 'admin' && (
-                <AdminDashboardPage user={user} onNavigate={navigate} />
-              )}
-              {currentPage === 'ai' && (
-                <AiAssistantPage
-                  user={user}
-                  onNavigate={navigate}
-                  initialSubTab={routeSubTab}
-                  lastVisitedRoute={lastVisitedRoute}
-                />
-              )}
-              {currentPage === 'not-found' && <NotFoundPage onNavigate={navigate} />}
-            </Suspense>
-          </ErrorBoundary>
-        </main>
+            <main className="flex-1">
+              <ErrorBoundary
+                key={`${currentPage}:${routeSubTab || ''}`}
+                fallbackTitle="This page encountered a display error"
+                onResetHome={() => navigate('home')}
+              >
+                <Suspense fallback={<RouteLoadingFallback />}>
+                  {currentPage === 'home' && <HomePage onNavigate={navigate} />}
+                  {currentPage === 'explore' && <ExplorePage user={user} onNavigate={navigate} />}
+                  {currentPage === 'how-it-works' && <HowItWorksPage onNavigate={navigate} />}
+                  {currentPage === 'woocommerce' && <WooCommercePage onNavigate={navigate} />}
+                  {currentPage === 'api-docs' && <ApiDocsPage onNavigate={navigate} />}
+                  {currentPage === 'pricing' && <PricingPage onNavigate={navigate} />}
+                  {currentPage === 'security' && <SecurityAndCompliancePage onNavigate={navigate} />}
+                  {currentPage === 'help' && <HelpCenterPage onNavigate={navigate} />}
+                  {currentPage === 'privacy' && <LegalPage mode="privacy" onNavigate={navigate} />}
+                  {currentPage === 'terms' && <LegalPage mode="terms" onNavigate={navigate} />}
+                  {currentPage === 'contact' && <ContactSupportPage onNavigate={navigate} />}
+                  {currentPage === 'register' && (
+                    <AuthRegisterPage
+                      user={user}
+                      onAuthChange={handleAuthChange}
+                      onNavigate={navigate}
+                      idlePolicy={idlePolicy}
+                      sessionNotice={idleNotice}
+                      onClearSessionNotice={() => setIdleNotice('')}
+                      initialTab={routeSubTab}
+                    />
+                  )}
+                  {currentPage === 'signin-callback' && (
+                    <PiOAuthCallbackPage
+                      currentUser={user}
+                      onAuthChange={handleAuthChange}
+                      onNavigate={navigate}
+                    />
+                  )}
+                  {currentPage === 'listings' && (
+                    <ListingsAndMatchingPage
+                      user={user}
+                      onNavigate={navigate}
+                      onStartCheckout={setActiveOrder}
+                      initialTab={routeSubTab}
+                    />
+                  )}
+                  {currentPage === 'checkout' && (
+                    <CheckoutPage
+                      order={activeOrder}
+                      onNavigate={navigate}
+                      onReceiptReady={setReceipt}
+                    />
+                  )}
+                  {currentPage === 'confirmation' && (
+                    <ConfirmationPage receipt={receipt} onNavigate={navigate} />
+                  )}
+                  {currentPage === 'transactions' && (
+                    <TransactionHistoryPage
+                      user={user}
+                      onNavigate={navigate}
+                      onStartCheckout={setActiveOrder}
+                      initialSubTab={routeSubTab}
+                    />
+                  )}
+                  {currentPage === 'merchant-dashboard' && (
+                    <MerchantDashboardPage
+                      user={user}
+                      onAuthChange={handleAuthChange}
+                      onNavigate={navigate}
+                      idlePolicy={idlePolicy}
+                      initialSection={routeSubTab}
+                    />
+                  )}
+                  {currentPage === 'admin' && (
+                    <AdminDashboardPage user={user} onNavigate={navigate} />
+                  )}
+                  {currentPage === 'ai' && (
+                    <AiAssistantPage
+                      user={user}
+                      onNavigate={navigate}
+                      initialSubTab={routeSubTab}
+                      lastVisitedRoute={lastVisitedRoute}
+                    />
+                  )}
+                  {currentPage === 'not-found' && <NotFoundPage onNavigate={navigate} />}
+                </Suspense>
+              </ErrorBoundary>
+            </main>
 
-          <Footer onNavigate={navigate} />
-          <AiContextDrawer currentPage={currentPage} user={user} onNavigate={navigate} />
-          <MobileBottomNav currentPage={currentPage} user={user} onNavigate={navigate} />
-        </div>
-      </AiAssistantProvider>
-    </PrivacyProvider>
+            <Footer onNavigate={navigate} />
+            <AiContextDrawer currentPage={currentPage} user={user} onNavigate={navigate} />
+            <MobileBottomNav currentPage={currentPage} user={user} onNavigate={navigate} />
+          </div>
+        </AiAssistantProvider>
+      </PrivacyProvider>
+    </ThemeProvider>
   );
 }

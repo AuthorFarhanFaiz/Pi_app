@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.1.0] - 2026-11-25
+### Dual Light/Dark Redesign, Auth/2FA Hardening & Testnet Readiness
+- **Dual Light Paper (Default) & Dark Obsidian Theme (`src/index.css`, `src/lib/theme.tsx`)**: Added CSS semantic surface, ink, border, and accessible accent tokens (`#F7F6F2`/`#FFFFFF`/`#8A5E0B` light; `#0B0D12`/`#121620`/`#D4AF37` dark) with persistent `localStorage` (`ptc_theme`), OS preference fallback, no-flash boot script, and accessible navbar/account toggles.
+- **Database Migration `0011_auth_2fa_recovery.sql` (D1 & SQLite)**: Added additive `mfa_pending_secret`, `mfa_last_used_step`, `mfa_recovery_codes_json`, `pi_linked_at` on `users` and created `password_reset_tokens`.
+- **Confirm Password, Forgot/Reset Password & Hardened 2FA**:
+  - Enforced server + client `confirmPassword` validation (`PASSWORD_MISMATCH`) across registration, password reset, and change-password endpoints.
+  - Added single-use SHA-256 hashed 30-minute `/forgot-password` and `/reset-password` flows that clear lockout counters and revoke existing sessions.
+  - Encrypted TOTP secrets at rest with AES-256-GCM (`v1.<iv>.<tag>.<ct>`), staged pending setup secrets until verification, enforced TOTP step-replay prevention (`MFA_CODE_REPLAYED`), and generated 10 single-use CSPRNG hashed recovery codes with regeneration and re-auth-gated disablement.
+- **WebAuthn Passkey & Pi Identity Linking Hardening**:
+  - Fixed malformed WebAuthn payload validation (`INVALID_WEBAUTHN_RESPONSE`), surfaced Pi Browser capability diagnostics and localized browser error messages (`formatWebAuthnBrowserError`), enforced two-step `MFA_REQUIRED` (`mfaChallengeToken`) completion on passkey & Pi OAuth logins, and added step-up gated `/pi-oauth/start` (`mode: 'link'`) and lockout-safe `/pi-unlink` (`CANNOT_UNLINK_LAST_AUTH_METHOD`).
+- **CSP & Security Headers (`public/_headers`, Worker & Express middleware)**: Synchronized `Cross-Origin-Opener-Policy: same-origin-allow-popups` and Pi Network SDK/OAuth CSP allowlists for Pi Browser & popups without exposing private keys.
+
 ## [1.0.1] - 2026-11-21
 ### Security & Reliability Hardening
 - **Per-Endpoint Encrypted Webhook HMAC Signing (`migration 006`)**: Encrypted each endpoint's `whsec_*` secret via AES-256-GCM at creation and decrypted during outbound dispatch so WooCommerce/merchant webhook verification matches the issued secret.

@@ -19,6 +19,7 @@ import {
   InputField,
   LoadingGrid,
   PageHeader,
+  PasswordInput,
   SegmentedTabs,
   SelectField,
   StatusText,
@@ -250,11 +251,11 @@ export function AdminDashboardPage({
   if (!user || (user.role !== 'ADMIN' && user.role !== 'SUPER_ADMIN')) {
     return (
       <div className="mx-auto max-w-2xl px-4 sm:px-6 py-20 text-center space-y-4">
-        <Shield className="mx-auto h-8 w-8 text-[#7E8799]" />
-        <h1 className="font-display text-2xl font-bold text-[#F1F3F7]">
+        <Shield className="mx-auto h-8 w-8 text-ink-muted" />
+        <h1 className="font-display text-2xl font-bold text-ink">
           Administrator Access Restricted
         </h1>
-        <p className="text-sm text-[#A3ACBE]">
+        <p className="text-sm text-ink-2">
           Only signed-in administrators or super admins can inspect merchant approvals, disputes,
           risk alerts, and compliance logs.
         </p>
@@ -449,27 +450,27 @@ export function AdminDashboardPage({
 
       <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
         <Card>
-          <div className="text-xs text-[#9AA3B5]">Verified Merchants</div>
-          <div className="mt-1 font-mono text-xl font-semibold text-[#F1F3F7] tabular-nums">
+          <div className="text-xs text-ink-muted">Verified Merchants</div>
+          <div className="mt-1 font-mono text-xl font-semibold text-ink tabular-nums">
             {formatInteger(overview.verifiedMerchants ?? 0)} /{' '}
             {formatInteger(overview.totalMerchants ?? 0)}
           </div>
         </Card>
         <Card>
-          <div className="text-xs text-[#9AA3B5]">Completed Volume</div>
-          <div className="mt-1 font-mono text-xl font-semibold text-[#D4AF37] tabular-nums">
+          <div className="text-xs text-ink-muted">Completed Volume</div>
+          <div className="mt-1 font-mono text-xl font-semibold text-accent tabular-nums">
             <PrivacyMask>{formatPi(overview.transactionVolumePi ?? 0)}</PrivacyMask>
           </div>
         </Card>
         <Card>
-          <div className="text-xs text-[#9AA3B5]">Platform Fees Earned</div>
-          <div className="mt-1 font-mono text-xl font-semibold text-[#F1F3F7] tabular-nums">
+          <div className="text-xs text-ink-muted">Platform Fees Earned</div>
+          <div className="mt-1 font-mono text-xl font-semibold text-ink tabular-nums">
             <PrivacyMask>{formatPi(overview.commissionRevenuePi ?? 0)}</PrivacyMask>
           </div>
         </Card>
         <Card>
-          <div className="text-xs text-[#9AA3B5]">Monthly Recurring Plan Value</div>
-          <div className="mt-1 font-mono text-xl font-semibold text-[#F1F3F7] tabular-nums">
+          <div className="text-xs text-ink-muted">Monthly Recurring Plan Value</div>
+          <div className="mt-1 font-mono text-xl font-semibold text-ink tabular-nums">
             <PrivacyMask>${overview.subscriptionMrrUsd ?? '0.00'}</PrivacyMask>
           </div>
         </Card>
@@ -503,10 +504,10 @@ export function AdminDashboardPage({
             <Card className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">
+                  <h2 className="font-display text-lg font-semibold text-ink">
                     Merchant Verification Queue
                   </h2>
-                  <p className="text-xs text-[#9AA3B5]">
+                  <p className="text-xs text-ink-2">
                     Approve legitimate businesses or suspend accounts that violate marketplace rules.
                   </p>
                 </div>
@@ -529,20 +530,20 @@ export function AdminDashboardPage({
                       return (
                         <div
                           key={String(m.id)}
-                          className="rounded-lg border border-white/10 bg-[#0B0D12] p-4 space-y-3 text-xs"
+                          className="rounded-lg border border-subtle bg-surface-alt p-4 space-y-3 text-xs"
                         >
                           <div className="flex items-start justify-between gap-2">
                             <div>
-                              <div className="font-semibold text-[#F1F3F7]">
+                              <div className="font-semibold text-ink">
                                 {String(m.business_name)}
                               </div>
-                              <div className="text-[#9AA3B5]">{String(m.country)}</div>
+                              <div className="text-ink-2">{String(m.country)}</div>
                             </div>
                             <StatusText tone={statusTone(status)}>
                               {humanizeStatus(status)}
                             </StatusText>
                           </div>
-                          <div className="font-mono text-[11px] text-[#7E8799]">
+                          <div className="font-mono text-[11px] text-ink-muted">
                             Doc Ref: {String(m.latest_kyb_doc || 'Not submitted')}
                           </div>
                           <div className="grid grid-cols-3 gap-2 pt-1">
@@ -596,7 +597,7 @@ export function AdminDashboardPage({
                   {/* Desktop table */}
                   <div className="hidden md:block overflow-x-auto">
                     <table className="w-full text-left text-xs">
-                      <thead className="border-b border-white/10 text-[#9AA3B5]">
+                      <thead className="border-b border-subtle text-ink-muted">
                         <tr>
                           <th className="py-2.5 pr-4">Business</th>
                           <th className="py-2.5 pr-4">Country</th>
@@ -605,28 +606,28 @@ export function AdminDashboardPage({
                           <th className="py-2.5 text-right">Actions</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-white/5">
+                      <tbody className="divide-y divide-subtle">
                         {merchants.map((m) => {
                           const status = String(m.verification_status || '');
                           return (
                             <tr key={String(m.id)}>
-                              <td className="py-3 pr-4 font-medium text-[#F1F3F7]">
+                              <td className="py-3 pr-4 font-medium text-ink">
                                 {String(m.business_name)}
                               </td>
-                              <td className="py-3 pr-4 text-[#9AA3B5]">{String(m.country)}</td>
+                              <td className="py-3 pr-4 text-ink-2">{String(m.country)}</td>
                               <td className="py-3 pr-4">
                                 <StatusText tone={statusTone(status)}>
                                   {humanizeStatus(status)}
                                 </StatusText>
                               </td>
-                              <td className="py-3 pr-4 font-mono text-[#9AA3B5]">
+                              <td className="py-3 pr-4 font-mono text-ink-2">
                                 {String(m.latest_kyb_doc || '—')}
                               </td>
                               <td className="py-3 text-right space-x-3 whitespace-nowrap">
                                 <button
                                   type="button"
                                   onClick={() => handleReviewMerchant(String(m.id), 'VERIFIED')}
-                                  className="text-emerald-300 hover:underline cursor-pointer font-medium"
+                                  className="text-good hover:underline cursor-pointer font-medium"
                                 >
                                   Approve
                                 </button>
@@ -643,7 +644,7 @@ export function AdminDashboardPage({
                                         handleReviewMerchant(String(m.id), 'REJECTED'),
                                     })
                                   }
-                                  className="text-red-300 hover:underline cursor-pointer font-medium"
+                                  className="text-bad hover:underline cursor-pointer font-medium"
                                 >
                                   Decline
                                 </button>
@@ -660,7 +661,7 @@ export function AdminDashboardPage({
                                         handleReviewMerchant(String(m.id), 'SUSPENDED'),
                                     })
                                   }
-                                  className="text-amber-300 hover:underline cursor-pointer font-medium"
+                                  className="text-warn hover:underline cursor-pointer font-medium"
                                 >
                                   Suspend
                                 </button>
@@ -680,10 +681,10 @@ export function AdminDashboardPage({
             <Card className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">
+                  <h2 className="font-display text-lg font-semibold text-ink">
                     Buyer &amp; Merchant Dispute Arbitration
                   </h2>
-                  <p className="text-xs text-[#9AA3B5]">
+                  <p className="text-xs text-ink-2">
                     Inspect buyer claims and seller responses, record arbitration notes, and issue a
                     final resolution.
                   </p>
@@ -693,19 +694,19 @@ export function AdminDashboardPage({
 
               {disputes.length === 0 ? (
                 <EmptyState
-                  icon={<CheckCircle2 className="h-7 w-7 text-emerald-300" />}
+                  icon={<CheckCircle2 className="h-7 w-7 text-good" />}
                   title="No disputes on record"
                   description="When a shopper opens an order dispute, it appears here for arbitration."
                 />
               ) : (
-                <div className="divide-y divide-white/10">
+                <div className="divide-y divide-subtle">
                   {disputes.map((d) => {
                     const status = String(d.status || '');
                     const id = String(d.id);
                     return (
                       <div key={id} className="py-4 space-y-3 text-xs">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="font-mono text-[#F1F3F7]">
+                          <div className="font-mono text-ink">
                             <PrivacyMask>{String(d.order_reference)}</PrivacyMask> ·{' '}
                             {String(d.business_name)} · {humanizeStatus(d.reason_category)}
                           </div>
@@ -713,11 +714,11 @@ export function AdminDashboardPage({
                             {humanizeStatus(status)}
                           </StatusText>
                         </div>
-                        <div className="text-sm text-[#D1D7E3] leading-relaxed">
+                        <div className="text-sm text-ink-2 leading-relaxed">
                           {String(d.description)}
                         </div>
                         {Boolean(d.merchant_response) && (
-                          <div className="rounded-md border border-emerald-500/25 bg-[#0B0D12] p-3 text-emerald-200">
+                          <div className="rounded-md border border-good-border bg-good-soft p-3 text-good">
                             <span className="font-semibold">Merchant response:</span>{' '}
                             {String(d.merchant_response)}
                           </div>
@@ -733,7 +734,7 @@ export function AdminDashboardPage({
                                 [id]: e.target.value,
                               }))
                             }
-                            className="flex-1 min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7]"
+                            className="flex-1 min-h-[44px] rounded-md border border-strong bg-surface-alt px-3 py-2 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
                           />
                           <div className="flex flex-wrap gap-2">
                             <Button
@@ -773,10 +774,10 @@ export function AdminDashboardPage({
             <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
               <Card className="space-y-4">
                 <div>
-                  <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">
+                  <h2 className="font-display text-lg font-semibold text-ink">
                     System Safety &amp; Network Controls
                   </h2>
-                  <p className="text-xs text-[#9AA3B5]">
+                  <p className="text-xs text-ink-2">
                     Every governance change requires a documented reason and is appended to the
                     immutable audit chain.
                   </p>
@@ -790,7 +791,7 @@ export function AdminDashboardPage({
                 />
 
                 {isSuperAdmin ? (
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 rounded-md border border-[#D4AF37]/25 bg-[#0B0D12] p-3">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 rounded-md border border-accent/35 bg-surface-alt p-3">
                     <InputField
                       label="Step-Up 6-Digit 2FA Code"
                       placeholder="Required unless passkey active"
@@ -798,8 +799,7 @@ export function AdminDashboardPage({
                       onChange={(e) => setStepUpMfaCode(e.target.value)}
                       className="font-mono"
                     />
-                    <InputField
-                      type="password"
+                    <PasswordInput
                       label="Or Re-enter Account Password"
                       placeholder="Alternative step-up confirmation"
                       value={stepUpPassword}
@@ -813,7 +813,7 @@ export function AdminDashboardPage({
                   />
                 )}
 
-                <div className="divide-y divide-white/5 text-xs">
+                <div className="divide-y divide-subtle text-xs">
                   {settings.map((s) => {
                     const k = String(s.key);
                     const v = String(s.value);
@@ -821,9 +821,9 @@ export function AdminDashboardPage({
                     return (
                       <div key={k} className="flex items-center justify-between py-3 gap-3">
                         <div className="min-w-0">
-                          <div className="font-mono text-[#F1F3F7] truncate">{k}</div>
+                          <div className="font-mono text-ink truncate">{k}</div>
                           {k === 'pi_network_mode' && (
-                            <div className="text-[11px] text-[#7E8799]">
+                            <div className="text-[11px] text-ink-muted">
                               {humanizeNetworkMode(v)}
                             </div>
                           )}
@@ -844,7 +844,7 @@ export function AdminDashboardPage({
                                   action: () => handleToggleSetting(k, v, targetMode),
                                 });
                               }}
-                              className="min-h-[38px] rounded-md border border-white/15 bg-[#0B0D12] px-2.5 py-1.5 font-mono text-xs text-[#D4AF37]"
+                              className="min-h-[38px] rounded-md border border-strong bg-surface-alt px-2.5 py-1.5 font-mono text-xs text-accent focus:border-accent focus:outline-none"
                             >
                               <option value="testnet_sandbox">testnet_sandbox</option>
                               <option value="testnet_live">testnet_live</option>
@@ -886,8 +886,8 @@ export function AdminDashboardPage({
               <Card className="space-y-4">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <ShieldAlert className="h-4 w-4 text-amber-300" />
-                    <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">
+                    <ShieldAlert className="h-4 w-4 text-warn" />
+                    <h2 className="font-display text-lg font-semibold text-ink">
                       Transaction Risk Alerts
                     </h2>
                   </div>
@@ -898,22 +898,22 @@ export function AdminDashboardPage({
 
                 {riskAlerts.length === 0 ? (
                   <EmptyState
-                    icon={<ShieldCheck className="h-7 w-7 text-emerald-300" />}
+                    icon={<ShieldCheck className="h-7 w-7 text-good" />}
                     title="No flagged risk events"
                     description="Automated checks review order velocity, amounts, and account signals in real time."
                   />
                 ) : (
-                  <div className="divide-y divide-white/5 text-xs max-h-96 overflow-y-auto">
+                  <div className="divide-y divide-subtle text-xs max-h-96 overflow-y-auto">
                     {riskAlerts.map((r) => (
                       <div key={String(r.id)} className="flex items-center justify-between gap-3 py-3">
                         <div className="min-w-0 space-y-1">
-                          <div className="flex items-center gap-2 font-mono text-[#F1F3F7]">
+                          <div className="flex items-center gap-2 font-mono text-ink">
                             <StatusText tone={statusTone(String(r.risk_level))}>
                               {humanizeStatus(r.risk_level)}
                             </StatusText>
-                            <span className="text-[#9AA3B5]">Score {String(r.risk_score)}</span>
+                            <span className="text-ink-2">Score {String(r.risk_score)}</span>
                           </div>
-                          <div className="text-[11px] text-[#9AA3B5] break-words">
+                          <div className="text-[11px] text-ink-2 break-words">
                             {String(r.reasons_json)}
                           </div>
                         </div>
@@ -941,17 +941,17 @@ export function AdminDashboardPage({
             <Card className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">
+                  <h2 className="font-display text-lg font-semibold text-ink">
                     Super Admin User &amp; Role Governance
                   </h2>
-                  <p className="text-xs text-[#9AA3B5]">
+                  <p className="text-xs text-ink-2">
                     Promote verified Buyer accounts to Administrator or revoke Administrator access. Merchant-linked accounts and the sole Super Admin are locked.
                   </p>
                 </div>
                 <StatusText tone="neutral">{formatInteger(governanceUsers.length)} users</StatusText>
               </div>
 
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-3 rounded-md border border-[#D4AF37]/25 bg-[#0B0D12] p-3.5">
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-3 rounded-md border border-accent/35 bg-surface-alt p-3.5">
                 <InputField
                   label="Audit Reason"
                   placeholder="Reason for role update (min 5 chars)"
@@ -965,8 +965,7 @@ export function AdminDashboardPage({
                   onChange={(e) => setStepUpMfaCode(e.target.value)}
                   className="font-mono"
                 />
-                <InputField
-                  type="password"
+                <PasswordInput
                   label="Or Re-enter Password"
                   placeholder="Confirm Super Admin password"
                   value={stepUpPassword}
@@ -982,7 +981,7 @@ export function AdminDashboardPage({
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">
-                    <thead className="border-b border-white/10 text-[#9AA3B5]">
+                    <thead className="border-b border-subtle text-ink-muted">
                       <tr>
                         <th className="py-2.5 pr-4">User</th>
                         <th className="py-2.5 pr-4">Role</th>
@@ -991,7 +990,7 @@ export function AdminDashboardPage({
                         <th className="py-2.5 text-right">Governance</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-white/5">
+                    <tbody className="divide-y divide-subtle">
                       {governanceUsers.map((u) => {
                         const isProtectedOwner =
                           u.role === 'SUPER_ADMIN' ||
@@ -1001,8 +1000,8 @@ export function AdminDashboardPage({
                         return (
                           <tr key={u.id}>
                             <td className="py-3 pr-4">
-                              <div className="font-medium text-[#F1F3F7]">{u.full_name}</div>
-                              <div className="font-mono text-[11px] text-[#9AA3B5]">{userIdentifier}</div>
+                              <div className="font-medium text-ink">{u.full_name}</div>
+                              <div className="font-mono text-[11px] text-ink-2">{userIdentifier}</div>
                             </td>
                             <td className="py-3 pr-4">
                               <StatusText
@@ -1017,7 +1016,7 @@ export function AdminDashboardPage({
                                 {humanizeRole(u.role)}
                               </StatusText>
                             </td>
-                            <td className="py-3 pr-4 text-[11px] text-[#9AA3B5]">
+                            <td className="py-3 pr-4 text-[11px] text-ink-2">
                               {u.email
                                 ? u.email_verified
                                   ? 'Email Verified'
@@ -1027,16 +1026,16 @@ export function AdminDashboardPage({
                                   : 'Pi OAuth'}{' '}
                               · {u.mfa_enabled ? '2FA Active' : '2FA Off'}
                             </td>
-                            <td className="py-3 pr-4 text-[#9AA3B5]">
+                            <td className="py-3 pr-4 text-ink-2">
                               {u.business_name || '—'}
                             </td>
                             <td className="py-3 text-right whitespace-nowrap">
                               {isProtectedOwner ? (
-                                <span className="font-mono text-[11px] text-[#D4AF37]">
+                                <span className="font-mono text-[11px] text-accent">
                                   Owner Locked
                                 </span>
                               ) : isMerchantLinked ? (
-                                <span className="font-mono text-[11px] text-[#7E8799]">
+                                <span className="font-mono text-[11px] text-ink-muted">
                                   Merchant Locked
                                 </span>
                               ) : u.role === 'ADMIN' ? (
@@ -1091,12 +1090,12 @@ export function AdminDashboardPage({
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="space-y-1">
                   <div className="flex items-center gap-2">
-                    <KeyRound className="h-4 w-4 text-[#D4AF37]" />
-                    <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">
+                    <KeyRound className="h-4 w-4 text-accent" />
+                    <h2 className="font-display text-lg font-semibold text-ink">
                       Production Environment &amp; Live Pi Configuration Audit
                     </h2>
                   </div>
-                  <p className="text-xs text-[#9AA3B5]">
+                  <p className="text-xs text-ink-2">
                     Server-side secret-free status across {configDiag.variables.length} environment
                     variables. No secret values are ever sent to browsers.
                   </p>
@@ -1119,22 +1118,22 @@ export function AdminDashboardPage({
               </div>
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs">
-                <div className="rounded-lg border border-white/10 bg-[#0B0D12] p-3.5">
-                  <div className="text-[#9AA3B5]">Pi Network Mode</div>
-                  <div className="mt-1 font-medium text-[#D4AF37]">
+                <div className="rounded-lg border border-subtle bg-surface-alt p-3.5">
+                  <div className="text-ink-muted">Pi Network Mode</div>
+                  <div className="mt-1 font-medium text-accent">
                     {humanizeNetworkMode(configDiag.piNetwork.effectiveMode)}
                   </div>
                 </div>
-                <div className="rounded-lg border border-white/10 bg-[#0B0D12] p-3.5">
-                  <div className="text-[#9AA3B5]">Pi App ID</div>
-                  <div className="mt-1 font-mono text-[#F1F3F7] truncate">
+                <div className="rounded-lg border border-subtle bg-surface-alt p-3.5">
+                  <div className="text-ink-muted">Pi App ID</div>
+                  <div className="mt-1 font-mono text-ink truncate">
                     {configDiag.piNetwork.appIdConfigured
                       ? configDiag.piNetwork.appId
                       : 'Not configured'}
                   </div>
                 </div>
-                <div className="rounded-lg border border-white/10 bg-[#0B0D12] p-3.5">
-                  <div className="text-[#9AA3B5]">Pi Server API Key</div>
+                <div className="rounded-lg border border-subtle bg-surface-alt p-3.5">
+                  <div className="text-ink-muted">Pi Server API Key</div>
                   <div className="mt-1">
                     <StatusText
                       tone={configDiag.piNetwork.serverApiKeyConfigured ? 'good' : 'warn'}
@@ -1145,8 +1144,8 @@ export function AdminDashboardPage({
                     </StatusText>
                   </div>
                 </div>
-                <div className="rounded-lg border border-white/10 bg-[#0B0D12] p-3.5">
-                  <div className="text-[#9AA3B5]">Mainnet Gate</div>
+                <div className="rounded-lg border border-subtle bg-surface-alt p-3.5">
+                  <div className="text-ink-muted">Mainnet Gate</div>
                   <div className="mt-1">
                     <StatusText
                       tone={configDiag.complianceGates.mainnetCommercialReady ? 'good' : 'neutral'}
@@ -1170,8 +1169,8 @@ export function AdminDashboardPage({
                 />
               )}
 
-              <div className="rounded-lg border border-white/10 bg-[#0B0D12] p-3.5 text-xs text-[#A3ACBE]">
-                <strong className="text-[#F1F3F7]">Deployment Architecture:</strong>{' '}
+              <div className="rounded-lg border border-subtle bg-surface-alt p-3.5 text-xs text-ink-2">
+                <strong className="text-ink">Deployment Architecture:</strong>{' '}
                 {configDiag.runtime.cloudflareWorkersNote}
               </div>
 
@@ -1188,7 +1187,7 @@ export function AdminDashboardPage({
 
               <div className="overflow-x-auto max-h-80 overflow-y-auto">
                 <table className="w-full text-left text-xs">
-                  <thead className="border-b border-white/10 text-[#9AA3B5]">
+                  <thead className="border-b border-subtle text-ink-muted">
                     <tr>
                       <th className="py-2 pr-3">Variable</th>
                       <th className="py-2 pr-3">Scope</th>
@@ -1197,22 +1196,22 @@ export function AdminDashboardPage({
                       <th className="py-2">Usage &amp; Validation</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-white/5">
+                  <tbody className="divide-y divide-subtle">
                     {configDiag.variables.map((v) => (
                       <tr key={v.name}>
-                        <td className="py-2.5 pr-3 font-mono text-[#F1F3F7] whitespace-nowrap">
+                        <td className="py-2.5 pr-3 font-mono text-ink whitespace-nowrap">
                           {v.name}
                         </td>
-                        <td className="py-2.5 pr-3 font-mono text-[11px] text-[#9AA3B5] whitespace-nowrap">
+                        <td className="py-2.5 pr-3 font-mono text-[11px] text-ink-muted whitespace-nowrap">
                           {v.scope}
                         </td>
                         <td className="py-2.5 pr-3 whitespace-nowrap">
                           <StatusText tone={statusTone(v.status)}>{v.status}</StatusText>
                         </td>
-                        <td className="py-2.5 pr-3 font-mono text-[11px] text-[#9AA3B5] whitespace-nowrap">
+                        <td className="py-2.5 pr-3 font-mono text-[11px] text-ink-muted whitespace-nowrap">
                           {v.source}
                         </td>
-                        <td className="py-2.5 text-[#D1D7E3]">{v.note}</td>
+                        <td className="py-2.5 text-ink-2">{v.note}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -1235,8 +1234,8 @@ export function AdminDashboardPage({
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="space-y-1">
                   <div className="flex items-center gap-2">
-                    <ShieldCheck className="h-4 w-4 text-[#D4AF37]" />
-                    <h2 className="font-display text-lg font-semibold text-[#F1F3F7]">
+                    <ShieldCheck className="h-4 w-4 text-accent" />
+                    <h2 className="font-display text-lg font-semibold text-ink">
                       Immutable Platform Audit Trail
                     </h2>
                   </div>
@@ -1261,11 +1260,11 @@ export function AdminDashboardPage({
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-4 items-end">
                 <div className="sm:col-span-2 relative">
                   <label className="block space-y-1.5">
-                    <span className="block text-xs font-medium text-[#A3ACBE]">
+                    <span className="block text-xs font-medium text-ink-2">
                       Search Logs
                     </span>
                     <div className="relative">
-                      <Search className="pointer-events-none absolute left-3 top-3.5 h-4 w-4 text-[#7E8799]" />
+                      <Search className="pointer-events-none absolute left-3 top-3.5 h-4 w-4 text-ink-muted" />
                       <input
                         placeholder="Search user ID, IP address, or change description..."
                         value={auditQuery}
@@ -1277,7 +1276,7 @@ export function AdminDashboardPage({
                             auditActionFilter
                           );
                         }}
-                        className="w-full min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] pl-9 pr-3 py-2 text-sm text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
+                        className="w-full min-h-[44px] rounded-md border border-strong bg-surface-alt pl-9 pr-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
                       />
                     </div>
                   </label>
@@ -1320,22 +1319,22 @@ export function AdminDashboardPage({
                 {auditLogs.map((log) => (
                   <div
                     key={String(log.id)}
-                    className="rounded-lg border border-white/10 bg-[#0B0D12] p-3.5 space-y-1.5 text-xs"
+                    className="rounded-lg border border-subtle bg-surface-alt p-3.5 space-y-1.5 text-xs"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono text-[#D4AF37]">{String(log.action)}</span>
-                      <span className="text-[11px] text-[#7E8799]">
+                      <span className="font-mono text-accent">{String(log.action)}</span>
+                      <span className="text-[11px] text-ink-muted">
                         {formatDateTime(log.created_at)}
                       </span>
                     </div>
-                    <div className="text-[#D1D7E3]">
+                    <div className="text-ink-2">
                       {String(log.nature_of_change || `${log.entity_type}:${log.entity_id}`)}
                     </div>
-                    <div className="flex flex-wrap gap-x-3 text-[11px] text-[#9AA3B5]">
+                    <div className="flex flex-wrap gap-x-3 text-[11px] text-ink-muted">
                       <span>{humanizeRole(log.actor_role)}</span>
                       <span>IP: {String(log.ip_address || '—')}</span>
                       {log.entry_hash && (
-                        <span className="font-mono text-emerald-300">
+                        <span className="font-mono text-good">
                           Hash: {String(log.entry_hash).slice(0, 10)}...
                         </span>
                       )}
@@ -1347,7 +1346,7 @@ export function AdminDashboardPage({
               {/* Desktop table */}
               <div className="hidden md:block overflow-x-auto max-h-96 overflow-y-auto">
                 <table className="w-full text-left text-xs">
-                  <thead className="border-b border-white/10 text-[#9AA3B5]">
+                  <thead className="border-b border-subtle text-ink-muted">
                     <tr>
                       <th className="py-2.5 pr-3">Timestamp</th>
                       <th className="py-2.5 pr-3">Actor</th>
@@ -1357,35 +1356,35 @@ export function AdminDashboardPage({
                       <th className="py-2.5">Hash Proof</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-white/5">
+                  <tbody className="divide-y divide-subtle">
                     {auditLogs.map((log) => (
                       <tr key={String(log.id)}>
-                        <td className="py-2.5 pr-3 font-mono text-[11px] text-[#7E8799] whitespace-nowrap">
+                        <td className="py-2.5 pr-3 font-mono text-[11px] text-ink-muted whitespace-nowrap">
                           {formatDateTime(log.created_at)}
                         </td>
                         <td className="py-2.5 pr-3 whitespace-nowrap">
-                          <div className="text-[#F1F3F7]">
+                          <div className="text-ink">
                             {humanizeRole(log.actor_role || 'SYSTEM')}
                           </div>
-                          <div className="font-mono text-[10px] text-[#7E8799]">
+                          <div className="font-mono text-[10px] text-ink-muted">
                             {String(log.actor_user_id || 'SYSTEM').slice(0, 16)}
                           </div>
                         </td>
-                        <td className="py-2.5 pr-3 font-mono text-[#9AA3B5] whitespace-nowrap">
+                        <td className="py-2.5 pr-3 font-mono text-ink-2 whitespace-nowrap">
                           {String(log.ip_address || '—')}
                         </td>
-                        <td className="py-2.5 pr-3 font-mono text-[#D4AF37] whitespace-nowrap">
+                        <td className="py-2.5 pr-3 font-mono text-accent whitespace-nowrap">
                           {String(log.action)}
                         </td>
-                        <td className="py-2.5 pr-3 text-[#D1D7E3]">
+                        <td className="py-2.5 pr-3 text-ink-2">
                           <div>
                             {String(log.nature_of_change || `${log.entity_type}:${log.entity_id}`)}
                           </div>
-                          <div className="font-mono text-[10px] text-[#7E8799]">
+                          <div className="font-mono text-[10px] text-ink-muted">
                             {String(log.entity_type)}:{String(log.entity_id).slice(0, 18)}
                           </div>
                         </td>
-                        <td className="py-2.5 font-mono text-[10px] text-emerald-300 whitespace-nowrap">
+                        <td className="py-2.5 font-mono text-[10px] text-good whitespace-nowrap">
                           {log.entry_hash ? `${String(log.entry_hash).slice(0, 12)}...` : '—'}
                         </td>
                       </tr>

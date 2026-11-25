@@ -12,10 +12,16 @@ import {
   UserRole,
 } from '../../../../packages/shared/src/types.ts';
 import {
+  consumeMfaRecoveryCodeAsync,
+  countRemainingRecoveryCodes,
+  decryptMfaSecretAsync,
+  encryptMfaSecretAsync,
   generateId,
+  generateMfaRecoveryCodes,
   generateOpaqueToken,
   generateQrSvgDataUrl,
   generateTotpSecret,
+  hashMfaRecoveryCodesAsync,
   hashPasswordAsync,
   hmacSha256HexAsync,
   isSafeHttpUrl,
@@ -23,7 +29,7 @@ import {
   timingSafeStringEqualAsync,
   validatePasswordStrength,
   verifyPasswordAsync,
-  verifyTotpCodeAsync,
+  verifyTotpCodeWithStepAsync,
 } from '../crypto.ts';
 import type { WorkerPiNetworkClient } from '../pi-client.ts';
 import {
@@ -41,9 +47,111 @@ import {
 import type { WorkerEnv, WorkerVariables } from '../types.ts';
 import { createWebAuthnRoutes } from './webauthn.ts';
 
+function parseSqliteUtcMs(ts: string | null | undefined): number {
+  if (!ts) return NaN;
+  if (ts.includes('T')) return new Date(ts).getTime();
+  return new Date(`${ts.replace(' ', 'T')}Z`).getTime();
+}
+
+function isLikelyRecoveryCode(value: string | undefined): boolean {
+  if (!value) return false;
+  const trimmed = value.trim();
+  if (/^\d{6}$/.test(trimmed)) return false;
+  const cleaned = trimmed.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  return cleaned.length === 8;
+}
+
+function encodeBase64UrlUtf8(input: string): string {
+  const bytes = new TextEncoder().encode(input);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function decodeBase64UrlUtf8(input: string): string | null {
+  try {
+    const padded = input.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((input.length + 3) % 4);
+    const binary = atob(padded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+async function createPiOauthMfaPendingTokenAsync(
+  payloadData: { userId: string; piUid: string; piUsername: string; piWalletAddress: string | null },
+  sessionSecret: string
+): Promise<string> {
+  const envelope = encodeBase64UrlUtf8(
+    JSON.stringify({
+      ...payloadData,
+      exp: Math.floor(Date.now() / 1000) + 300,
+      nonce: generateOpaqueToken(12),
+    })
+  );
+  const sig = await hmacSha256HexAsync(sessionSecret, `piomfa:${envelope}`);
+  return `${envelope}.${sig}`;
+}
+
+async function verifyPiOauthMfaPendingTokenAsync(
+  token: string,
+  sessionSecret: string
+): Promise<{
+  valid: boolean;
+  userId?: string;
+  piUid?: string;
+  piUsername?: string;
+  piWalletAddress?: string | null;
+}> {
+  const parts = token.split('.');
+  if (parts.length !== 2) return { valid: false };
+  const [envelope, sig] = parts;
+  if (!envelope || !sig) return { valid: false };
+  const expectedSig = await hmacSha256HexAsync(sessionSecret, `piomfa:${envelope}`);
+  if (!(await timingSafeStringEqualAsync(sig, expectedSig))) {
+    return { valid: false };
+  }
+  const rawJson = decodeBase64UrlUtf8(envelope);
+  if (!rawJson) return { valid: false };
+  try {
+    const data = JSON.parse(rawJson) as {
+      userId?: string;
+      piUid?: string;
+      piUsername?: string;
+      piWalletAddress?: string | null;
+      exp?: number;
+    };
+    if (
+      !data.userId ||
+      !data.piUid ||
+      !data.piUsername ||
+      typeof data.exp !== 'number' ||
+      data.exp < Math.floor(Date.now() / 1000)
+    ) {
+      return { valid: false };
+    }
+    return {
+      valid: true,
+      userId: data.userId,
+      piUid: data.piUid,
+      piUsername: data.piUsername,
+      piWalletAddress: data.piWalletAddress ?? null,
+    };
+  } catch {
+    return { valid: false };
+  }
+}
+
 const registerSchema = z.object({
   email: z.string().email().max(254),
   password: z.string().min(8).max(128),
+  confirmPassword: z.string().max(128).optional(),
   fullName: z.string().min(2).max(120),
   accountType: z.enum(['BUYER', 'MERCHANT']).default('BUYER'),
   businessName: z.string().min(2).max(150).optional(),
@@ -57,11 +165,15 @@ const registerSchema = z.object({
 const loginSchema = z.object({
   email: z.string().email(),
   password: z.string().min(1),
-  mfaCode: z.string().optional(),
+  mfaCode: z.string().max(32).optional(),
+  recoveryCode: z.string().max(32).optional(),
 });
 
 export function createAuthRoutes(
-  getPiClient: (c: { env: WorkerEnv; get: (k: 'runtimeConfig') => import('../config.ts').WorkerRuntimeConfig }) => WorkerPiNetworkClient
+  getPiClient: (c: {
+    env: WorkerEnv;
+    get: (k: 'runtimeConfig') => import('../config.ts').WorkerRuntimeConfig;
+  }) => WorkerPiNetworkClient
 ) {
   const app = new Hono<{ Bindings: WorkerEnv; Variables: WorkerVariables }>();
   const authLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, maxRequests: 40, keyPrefix: 'auth' });
@@ -76,6 +188,13 @@ export function createAuthRoutes(
     }
 
     const data = parsed.data;
+    if (data.confirmPassword !== undefined && data.confirmPassword !== data.password) {
+      return c.json(
+        { error: 'PASSWORD_MISMATCH', message: 'Passwords do not match.' },
+        400
+      );
+    }
+
     const pwCheck = validatePasswordStrength(data.password);
     if (!pwCheck.valid) {
       return c.json({ error: 'WEAK_PASSWORD', message: pwCheck.reason }, 400);
@@ -199,7 +318,12 @@ export function createAuthRoutes(
           emailVerified: false,
           mfaEnabled: false,
           mfaSetupRequired: role === UserRole.MERCHANT,
+          recoveryCodesRemaining: 0,
           hasPassword: true,
+          piUid: null,
+          piUsername: null,
+          piWalletAddress: null,
+          piLinkedAt: null,
           merchantId,
         },
         csrfToken,
@@ -244,6 +368,169 @@ export function createAuthRoutes(
     return c.json({ verified: true });
   });
 
+  app.post('/forgot-password', authLimiter, async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = z.object({ email: z.string().email().max(254) }).safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'VALIDATION_ERROR', message: 'Enter a valid email address.' }, 400);
+    }
+
+    const db = c.env.DB;
+    const cfg = c.get('runtimeConfig');
+    const ip = getClientIp(c.req.raw.headers);
+    const normalizedEmail = parsed.data.email.trim().toLowerCase();
+
+    const genericMessage =
+      'If an active account exists for that email, a password reset link or code has been prepared.';
+
+    if (isInternalPiOauthEmail(normalizedEmail)) {
+      return c.json({ requested: true, message: genericMessage });
+    }
+
+    const user = await db
+      .prepare('SELECT id, role, status FROM users WHERE email = ?')
+      .bind(normalizedEmail)
+      .first<{ id: string; role: string; status: string }>();
+
+    if (!user || user.status !== 'ACTIVE') {
+      return c.json({ requested: true, message: genericMessage });
+    }
+
+    const rawResetToken = generateOpaqueToken(24);
+    const tokenHash = await sha256HexAsync(rawResetToken);
+    const resetId = generateId('pwr');
+
+    const auditStmt = await buildAuditInsertStatement(db, {
+      actorUserId: user.id,
+      actorRole: user.role,
+      action: 'PASSWORD_RESET_REQUESTED',
+      entityType: 'user',
+      entityId: user.id,
+      natureOfChange: 'Generated single-use 30-minute password reset token',
+      ipAddress: ip,
+    });
+
+    await db.batch([
+      db
+        .prepare("UPDATE password_reset_tokens SET used_at = datetime('now') WHERE user_id = ? AND used_at IS NULL")
+        .bind(user.id),
+      db
+        .prepare(
+          `INSERT INTO password_reset_tokens (id, user_id, token_hash, expires_at)
+           VALUES (?, ?, ?, datetime('now', '+30 minutes'))`
+        )
+        .bind(resetId, user.id, tokenHash),
+      auditStmt.statement,
+    ]);
+
+    return c.json({
+      requested: true,
+      message: genericMessage,
+      resetTokenPreview: !cfg.isProduction ? rawResetToken : undefined,
+    });
+  });
+
+  app.post('/reset-password', authLimiter, async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = z
+      .object({
+        token: z.string().min(16).max(256),
+        newPassword: z.string().min(8).max(128),
+        confirmPassword: z.string().max(128).optional(),
+      })
+      .safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+    }
+
+    if (parsed.data.confirmPassword !== undefined && parsed.data.confirmPassword !== parsed.data.newPassword) {
+      return c.json({ error: 'PASSWORD_MISMATCH', message: 'Passwords do not match.' }, 400);
+    }
+
+    const pwCheck = validatePasswordStrength(parsed.data.newPassword);
+    if (!pwCheck.valid) {
+      return c.json({ error: 'WEAK_PASSWORD', message: pwCheck.reason }, 400);
+    }
+
+    const db = c.env.DB;
+    const tokenHash = await sha256HexAsync(parsed.data.token.trim());
+    const resetRow = await db
+      .prepare(
+        `SELECT pr.id, pr.user_id, pr.expires_at, pr.used_at, u.role, u.status
+         FROM password_reset_tokens pr
+         JOIN users u ON u.id = pr.user_id
+         WHERE pr.token_hash = ?`
+      )
+      .bind(tokenHash)
+      .first<{
+        id: string;
+        user_id: string;
+        expires_at: string;
+        used_at: string | null;
+        role: string;
+        status: string;
+      }>();
+
+    if (!resetRow || resetRow.used_at || parseSqliteUtcMs(resetRow.expires_at) <= Date.now()) {
+      return c.json(
+        {
+          error: 'INVALID_OR_EXPIRED_RESET_TOKEN',
+          message: 'This password reset token is invalid, expired, or has already been used.',
+        },
+        400
+      );
+    }
+
+    if (resetRow.status !== 'ACTIVE') {
+      return c.json({ error: 'ACCOUNT_DISABLED', message: 'Account is suspended or locked.' }, 403);
+    }
+
+    const newHash = await hashPasswordAsync(parsed.data.newPassword);
+    const ip = getClientIp(c.req.raw.headers);
+
+    const consumeRes = await db
+      .prepare(
+        "UPDATE password_reset_tokens SET used_at = datetime('now') WHERE id = ? AND used_at IS NULL"
+      )
+      .bind(resetRow.id)
+      .run();
+    if ((consumeRes.meta.changes || 0) === 0) {
+      return c.json(
+        {
+          error: 'INVALID_OR_EXPIRED_RESET_TOKEN',
+          message: 'This password reset token has already been used.',
+        },
+        400
+      );
+    }
+
+    const auditStmt = await buildAuditInsertStatement(db, {
+      actorUserId: resetRow.user_id,
+      actorRole: resetRow.role,
+      action: 'PASSWORD_RESET_COMPLETED',
+      entityType: 'user',
+      entityId: resetRow.user_id,
+      natureOfChange: 'Reset account password and revoked all existing sessions',
+      ipAddress: ip,
+    });
+
+    await db.batch([
+      db
+        .prepare(
+          "UPDATE users SET password_hash = ?, failed_login_attempts = 0, locked_until = NULL, updated_at = datetime('now') WHERE id = ?"
+        )
+        .bind(newHash, resetRow.user_id),
+      db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(resetRow.user_id),
+      auditStmt.statement,
+    ]);
+
+    clearSessionCookie(c);
+    return c.json({
+      reset: true,
+      message: 'Your password has been updated and older sessions have been signed out. Please sign in now.',
+    });
+  });
+
   app.post('/login', authLimiter, async (c) => {
     const body = await c.req.json().catch(() => null);
     const parsed = loginSchema.safeParse(body);
@@ -273,9 +560,12 @@ export function createAuthRoutes(
         email_verified: number;
         mfa_enabled: number;
         mfa_secret: string | null;
+        mfa_last_used_step: number | null;
+        mfa_recovery_codes_json: string | null;
         pi_uid: string | null;
         pi_username: string | null;
         pi_wallet_address: string | null;
+        pi_linked_at: string | null;
         status: string;
         failed_login_attempts: number;
         locked_until: string | null;
@@ -290,7 +580,7 @@ export function createAuthRoutes(
       return c.json({ error: 'ACCOUNT_DISABLED', message: 'Account is suspended or locked' }, 403);
     }
 
-    if (user.locked_until && new Date(user.locked_until).getTime() > Date.now()) {
+    if (user.locked_until && parseSqliteUtcMs(user.locked_until) > Date.now()) {
       return c.json(
         {
           error: 'ACCOUNT_TEMPORARILY_LOCKED',
@@ -324,12 +614,57 @@ export function createAuthRoutes(
       return c.json({ error: 'INVALID_CREDENTIALS', message: 'Invalid email or password' }, 401);
     }
 
+    let nextMfaLastStep = user.mfa_last_used_step;
+    let updatedRecoveryJson: string | null = null;
+    let remainingRecoveryCodes = countRemainingRecoveryCodes(user.mfa_recovery_codes_json);
+    let recoveryCodeUsed = false;
+
     if (user.mfa_enabled && user.mfa_secret) {
-      if (!parsed.data.mfaCode || !(await verifyTotpCodeAsync(user.mfa_secret, parsed.data.mfaCode))) {
-        return c.json(
-          { error: 'MFA_REQUIRED', message: 'Valid 6-digit authenticator MFA code required' },
-          401
+      const candidateRecovery =
+        parsed.data.recoveryCode?.trim() ||
+        (isLikelyRecoveryCode(parsed.data.mfaCode) ? parsed.data.mfaCode?.trim() : '');
+      const candidateTotp = !candidateRecovery ? parsed.data.mfaCode?.trim() || '' : '';
+
+      if (candidateRecovery) {
+        const recoveryRes = await consumeMfaRecoveryCodeAsync(
+          user.mfa_recovery_codes_json,
+          candidateRecovery
         );
+        if (!recoveryRes.valid || !recoveryRes.updatedJson) {
+          return c.json(
+            {
+              error: 'INVALID_RECOVERY_CODE',
+              message: 'Invalid or already used MFA recovery code.',
+            },
+            401
+          );
+        }
+        updatedRecoveryJson = recoveryRes.updatedJson;
+        remainingRecoveryCodes = recoveryRes.remaining;
+        recoveryCodeUsed = true;
+      } else {
+        const plainSecret = await decryptMfaSecretAsync(user.mfa_secret, c.env);
+        const stepCheck =
+          plainSecret && candidateTotp
+            ? await verifyTotpCodeWithStepAsync(plainSecret, candidateTotp, user.mfa_last_used_step)
+            : { valid: false, matchedStep: null };
+
+        if (stepCheck.replayed) {
+          return c.json(
+            {
+              error: 'MFA_CODE_REPLAYED',
+              message: 'This 6-digit authenticator code has already been used. Wait for the next code and try again.',
+            },
+            401
+          );
+        }
+        if (!stepCheck.valid || stepCheck.matchedStep === null) {
+          return c.json(
+            { error: 'MFA_REQUIRED', message: 'Valid 6-digit authenticator MFA code or recovery code required' },
+            401
+          );
+        }
+        nextMfaLastStep = stepCheck.matchedStep;
       }
     }
 
@@ -339,29 +674,64 @@ export function createAuthRoutes(
     const csrfToken = await generateSessionCsrfTokenAsync(sessionId, cfg.sessionSecret);
     const tokenHash = await sha256HexAsync(sessionToken);
 
+    const batchStatements: D1PreparedStatement[] = [];
+    if (updatedRecoveryJson !== null) {
+      batchStatements.push(
+        db
+          .prepare(
+            "UPDATE users SET failed_login_attempts = 0, locked_until = NULL, mfa_recovery_codes_json = ?, updated_at = datetime('now') WHERE id = ?"
+          )
+          .bind(updatedRecoveryJson, user.id)
+      );
+      const recoveryAudit = await buildAuditInsertStatement(db, {
+        actorUserId: user.id,
+        actorRole: user.role,
+        action: 'MFA_RECOVERY_CODE_USED',
+        entityType: 'user',
+        entityId: user.id,
+        metadata: { remainingRecoveryCodes },
+        ipAddress: ip,
+      });
+      batchStatements.push(recoveryAudit.statement);
+    } else if (nextMfaLastStep !== user.mfa_last_used_step && nextMfaLastStep !== null) {
+      batchStatements.push(
+        db
+          .prepare(
+            "UPDATE users SET failed_login_attempts = 0, locked_until = NULL, mfa_last_used_step = ?, updated_at = datetime('now') WHERE id = ?"
+          )
+          .bind(nextMfaLastStep, user.id)
+      );
+    } else {
+      batchStatements.push(
+        db
+          .prepare("UPDATE users SET failed_login_attempts = 0, locked_until = NULL, updated_at = datetime('now') WHERE id = ?")
+          .bind(user.id)
+      );
+    }
+
     const auditStmt = await buildAuditInsertStatement(db, {
       actorUserId: user.id,
       actorRole: user.role,
       action: 'LOGIN_SUCCEEDED',
       entityType: 'user',
       entityId: user.id,
-      natureOfChange: `Password authentication succeeded (${user.role})`,
+      natureOfChange: recoveryCodeUsed
+        ? `Password + 2FA recovery code authentication succeeded (${user.role})`
+        : `Password authentication succeeded (${user.role})`,
       ipAddress: ip,
     });
 
-    await db.batch([
-      db
-        .prepare("UPDATE users SET failed_login_attempts = 0, locked_until = NULL, updated_at = datetime('now') WHERE id = ?")
-        .bind(user.id),
+    batchStatements.push(
       db
         .prepare(
           `INSERT INTO sessions (id, user_id, token_hash, csrf_token, ip_address, user_agent, last_activity_at, expires_at)
            VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now', '+7 days'))`
         )
         .bind(sessionId, user.id, tokenHash, csrfToken, ip, c.req.header('user-agent') || null),
-      auditStmt.statement,
-    ]);
+      auditStmt.statement
+    );
 
+    await db.batch(batchStatements);
     setSessionCookie(c, sessionToken, cfg.isProduction);
 
     return c.json({
@@ -373,10 +743,12 @@ export function createAuthRoutes(
         emailVerified: Boolean(user.email_verified),
         mfaEnabled: Boolean(user.mfa_enabled),
         mfaSetupRequired: user.role === UserRole.MERCHANT && !user.mfa_enabled,
+        recoveryCodesRemaining: remainingRecoveryCodes,
         hasPassword: true,
         piUid: user.pi_uid,
         piUsername: user.pi_username,
         piWalletAddress: user.pi_wallet_address,
+        piLinkedAt: user.pi_linked_at ?? null,
         merchantId: user.merchant_id || undefined,
       },
       csrfToken,
@@ -385,7 +757,80 @@ export function createAuthRoutes(
   });
 
   app.post('/pi-oauth/start', authLimiter, async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const parsedBody = z
+      .object({
+        mode: z.enum(['signin', 'link']).default('signin'),
+        reauthPassword: z.string().min(1).max(128).optional(),
+        mfaCode: z.string().max(32).optional(),
+      })
+      .safeParse(body || {});
+    if (!parsedBody.success) {
+      return c.json({ error: 'VALIDATION_ERROR', details: parsedBody.error.flatten() }, 400);
+    }
+
+    const mode = parsedBody.data.mode;
     const cfg = c.get('runtimeConfig');
+    const db = c.env.DB;
+    let linkUserId = '';
+
+    if (mode === 'link') {
+      const auth = c.get('auth');
+      if (!auth) {
+        return c.json({ error: 'UNAUTHORIZED', message: 'Sign in before linking a Pi account.' }, 401);
+      }
+
+      const userRow = await db
+        .prepare('SELECT id, password_hash, mfa_enabled, mfa_secret FROM users WHERE id = ?')
+        .bind(auth.userId)
+        .first<{
+          id: string;
+          password_hash: string | null;
+          mfa_enabled: number;
+          mfa_secret: string | null;
+        }>();
+
+      if (!userRow) {
+        return c.json({ error: 'UNAUTHORIZED', message: 'User account not found.' }, 401);
+      }
+
+      let recentlyVerified = false;
+      if (auth.sessionId) {
+        const sess = await db
+          .prepare('SELECT created_at, webauthn_verified_at FROM sessions WHERE id = ?')
+          .bind(auth.sessionId)
+          .first<{ created_at: string; webauthn_verified_at: string | null }>();
+        const createdMs = parseSqliteUtcMs(sess?.created_at);
+        const stepUpMs = parseSqliteUtcMs(sess?.webauthn_verified_at);
+        recentlyVerified =
+          (Number.isFinite(createdMs) && Date.now() - createdMs <= 15 * 60 * 1000) ||
+          (Number.isFinite(stepUpMs) && Date.now() - stepUpMs <= 15 * 60 * 1000);
+      }
+
+      if (!recentlyVerified) {
+        let reauthOk = false;
+        if (parsedBody.data.reauthPassword && userRow.password_hash) {
+          reauthOk = await verifyPasswordAsync(parsedBody.data.reauthPassword, userRow.password_hash);
+        } else if (parsedBody.data.mfaCode && userRow.mfa_enabled && userRow.mfa_secret) {
+          const plain = await decryptMfaSecretAsync(userRow.mfa_secret, c.env);
+          if (plain) {
+            reauthOk = (await verifyTotpCodeWithStepAsync(plain, parsedBody.data.mfaCode)).valid;
+          }
+        }
+        if (!reauthOk) {
+          return c.json(
+            {
+              error: 'STEP_UP_VERIFICATION_REQUIRED',
+              message:
+                'Confirm your password, authenticator code, or biometric passkey before linking a Pi account.',
+            },
+            403
+          );
+        }
+      }
+      linkUserId = auth.userId;
+    }
+
     const piClient = getPiClient(c);
     const clientId =
       cfg.piOauthClientId ||
@@ -403,9 +848,13 @@ export function createAuthRoutes(
 
     const state = generateOpaqueToken(24);
     const issuedAt = Math.floor(Date.now() / 1000);
-    const sig = await hmacSha256HexAsync(cfg.cookieSecret, `${state}.${issuedAt}`);
+    const cookiePayload =
+      mode === 'link'
+        ? `${state}.${issuedAt}.link.${linkUserId}`
+        : `${state}.${issuedAt}`;
+    const sig = await hmacSha256HexAsync(cfg.cookieSecret, cookiePayload);
 
-    setCookie(c, 'ptc_pi_oauth_state', `${state}.${issuedAt}.${sig}`, {
+    setCookie(c, 'ptc_pi_oauth_state', `${cookiePayload}.${sig}`, {
       httpOnly: true,
       sameSite: 'Lax',
       secure: cfg.isProduction && isHttpsRequest(c.req.raw),
@@ -426,6 +875,7 @@ export function createAuthRoutes(
       authorizeUrl,
       state,
       redirectUri,
+      mode,
     });
   });
 
@@ -436,7 +886,13 @@ export function createAuthRoutes(
         z.object({
           accessToken: z.string().min(10).max(4096),
           state: z.string().min(16).max(256),
-          mfaCode: z.string().length(6).optional(),
+          mfaCode: z.string().min(6).max(32).optional(),
+          recoveryCode: z.string().min(6).max(32).optional(),
+        }),
+        z.object({
+          mfaChallengeToken: z.string().min(16).max(2048),
+          mfaCode: z.string().min(6).max(32).optional(),
+          recoveryCode: z.string().min(6).max(32).optional(),
         }),
         z.object({
           error: z.string().min(1).max(200),
@@ -450,123 +906,254 @@ export function createAuthRoutes(
     }
 
     const cfg = c.get('runtimeConfig');
-    const rawStateCookie = getCookie(c, 'ptc_pi_oauth_state');
-    deleteCookie(c, 'ptc_pi_oauth_state', {
-      path: '/',
-      httpOnly: true,
-      sameSite: 'Lax',
-      secure: cfg.isProduction && isHttpsRequest(c.req.raw),
-    });
-
-    const parts = rawStateCookie ? rawStateCookie.split('.') : [];
-    const cookieState = parts[0] || '';
-    const issuedAt = Number(parts[1]);
-    const sig = parts[2] || '';
-    const nowSec = Math.floor(Date.now() / 1000);
-    const incomingState = parsed.data.state || '';
-
-    const expectedSig =
-      cookieState && Number.isFinite(issuedAt)
-        ? await hmacSha256HexAsync(cfg.cookieSecret, `${cookieState}.${parts[1]}`)
-        : '';
-
-    const stateValid =
-      parts.length === 3 &&
-      Boolean(cookieState) &&
-      Boolean(incomingState) &&
-      Boolean(sig) &&
-      Number.isFinite(issuedAt) &&
-      issuedAt <= nowSec + 30 &&
-      nowSec - issuedAt <= 600 &&
-      (await timingSafeStringEqualAsync(sig, expectedSig)) &&
-      (await timingSafeStringEqualAsync(cookieState, incomingState));
-
-    if (!stateValid) {
-      return c.json(
-        {
-          error: 'INVALID_OAUTH_STATE',
-          message: 'Invalid or expired Pi sign-in state. Please try signing in again.',
-        },
-        403
-      );
-    }
-
     const db = c.env.DB;
     const ip = getClientIp(c.req.raw.headers);
-
-    // Prevent single-use OAuth state replay even across repeated HTTP Cookie submissions
-    const stateConsumeHash = await sha256HexAsync(cookieState);
-    const consumeRes = await db
-      .prepare(
-        `INSERT OR IGNORE INTO idempotency_keys (idempotency_key, scope, response_status, response_body_json)
-         VALUES (?, 'pi_oauth_state', 200, '{}')`
-      )
-      .bind(`pi_oauth_state:${stateConsumeHash}`)
-      .run();
-
-    if ((consumeRes.meta?.changes || 0) === 0) {
-      return c.json(
-        {
-          error: 'INVALID_OAUTH_STATE',
-          message: 'Pi sign-in state has already been used. Please initiate sign-in again.',
-        },
-        403
-      );
-    }
-
-    if ('error' in parsed.data) {
-      const safeError = parsed.data.error.replace(/[\r\n]/g, ' ').slice(0, 120);
-      const safeDesc = (parsed.data.errorDescription || '').replace(/[\r\n]/g, ' ').slice(0, 240);
-      await writeAuditLog(db, {
-        action: 'PI_OAUTH_PROVIDER_ERROR',
-        entityType: 'oauth',
-        entityId: stateConsumeHash.slice(0, 24),
-        natureOfChange: `Pi OAuth authorization returned error (${safeError})`,
-        metadata: { error: safeError, description: safeDesc || undefined },
-        ipAddress: ip,
-      });
-      return c.json(
-        {
-          error: 'PI_OAUTH_PROVIDER_ERROR',
-          stateValidated: true,
-          message: `Pi Network authorization was cancelled or denied (${safeDesc || safeError}).`,
-        },
-        400
-      );
-    }
-
     const piClient = getPiClient(c);
-    let piUser: { uid: string; username: string; wallet_address?: string };
-    try {
-      piUser = await piClient.verifyUserAccessToken(parsed.data.accessToken);
-    } catch (err) {
-      return c.json(
-        {
-          error: 'INVALID_PI_TOKEN',
-          message: err instanceof Error ? err.message : 'Unable to verify Pi access token',
-        },
-        401
-      );
-    }
 
-    const piUid = (piUser.uid || '').trim();
-    const piUsername = (piUser.username || '').trim();
-    const piWalletAddress = piUser.wallet_address?.trim() || null;
-    if (!piUid || !piUsername) {
-      return c.json(
-        {
-          error: 'INVALID_PI_PROFILE',
-          message: 'Pi Network did not return a valid Pioneer profile.',
-        },
-        401
-      );
+    let piUid = '';
+    let piUsername = '';
+    let piWalletAddress: string | null = null;
+    let challengeTokenToConsume: string | null = null;
+
+    if ('mfaChallengeToken' in parsed.data) {
+      const ticket = await verifyPiOauthMfaPendingTokenAsync(parsed.data.mfaChallengeToken, cfg.sessionSecret);
+      if (!ticket.valid || !ticket.userId || !ticket.piUid || !ticket.piUsername) {
+        return c.json(
+          {
+            error: 'INVALID_OAUTH_STATE',
+            message: 'Pi verification challenge expired or invalid. Please sign in with Pi again.',
+          },
+          401
+        );
+      }
+      piUid = ticket.piUid;
+      piUsername = ticket.piUsername;
+      piWalletAddress = ticket.piWalletAddress ?? null;
+      challengeTokenToConsume = parsed.data.mfaChallengeToken;
+    } else {
+      const rawStateCookie = getCookie(c, 'ptc_pi_oauth_state');
+      deleteCookie(c, 'ptc_pi_oauth_state', {
+        path: '/',
+        httpOnly: true,
+        sameSite: 'Lax',
+        secure: cfg.isProduction && isHttpsRequest(c.req.raw),
+      });
+
+      const parts = rawStateCookie ? rawStateCookie.split('.') : [];
+      const cookieState = parts[0] || '';
+      const issuedAt = Number(parts[1]);
+      let oauthMode: 'signin' | 'link' = 'signin';
+      let linkUserId = '';
+      let sig = '';
+      let signedBase = '';
+
+      if (parts.length === 3) {
+        sig = parts[2] || '';
+        signedBase = `${cookieState}.${parts[1]}`;
+      } else if (parts.length === 5 && parts[2] === 'link' && parts[3]) {
+        oauthMode = 'link';
+        linkUserId = parts[3];
+        sig = parts[4] || '';
+        signedBase = `${cookieState}.${parts[1]}.link.${linkUserId}`;
+      }
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const incomingState = parsed.data.state || '';
+
+      const expectedSig =
+        signedBase && Number.isFinite(issuedAt)
+          ? await hmacSha256HexAsync(cfg.cookieSecret, signedBase)
+          : '';
+
+      const stateValid =
+        Boolean(signedBase) &&
+        Boolean(cookieState) &&
+        Boolean(incomingState) &&
+        Boolean(sig) &&
+        Number.isFinite(issuedAt) &&
+        issuedAt <= nowSec + 30 &&
+        nowSec - issuedAt <= 600 &&
+        (await timingSafeStringEqualAsync(sig, expectedSig)) &&
+        (await timingSafeStringEqualAsync(cookieState, incomingState));
+
+      if (!stateValid) {
+        return c.json(
+          {
+            error: 'INVALID_OAUTH_STATE',
+            message: 'Invalid or expired Pi sign-in state. Please try signing in again.',
+          },
+          403
+        );
+      }
+
+      const stateConsumeHash = await sha256HexAsync(cookieState);
+      const consumeRes = await db
+        .prepare(
+          `INSERT OR IGNORE INTO idempotency_keys (idempotency_key, scope, response_status, response_body_json)
+           VALUES (?, 'pi_oauth_state', 200, '{}')`
+        )
+        .bind(`pi_oauth_state:${stateConsumeHash}`)
+        .run();
+
+      if ((consumeRes.meta?.changes || 0) === 0) {
+        return c.json(
+          {
+            error: 'INVALID_OAUTH_STATE',
+            message: 'Pi sign-in state has already been used. Please initiate sign-in again.',
+          },
+          403
+        );
+      }
+
+      if ('error' in parsed.data) {
+        const safeError = parsed.data.error.replace(/[\r\n]/g, ' ').slice(0, 120);
+        const safeDesc = (parsed.data.errorDescription || '').replace(/[\r\n]/g, ' ').slice(0, 240);
+        await writeAuditLog(db, {
+          action: 'PI_OAUTH_PROVIDER_ERROR',
+          entityType: 'oauth',
+          entityId: stateConsumeHash.slice(0, 24),
+          natureOfChange: `Pi OAuth authorization returned error (${safeError})`,
+          metadata: { error: safeError, description: safeDesc || undefined, mode: oauthMode },
+          ipAddress: ip,
+        });
+        return c.json(
+          {
+            error: 'PI_OAUTH_PROVIDER_ERROR',
+            stateValidated: true,
+            mode: oauthMode,
+            message: `Pi Network authorization was cancelled or denied (${safeDesc || safeError}).`,
+          },
+          400
+        );
+      }
+
+      let piUser: { uid: string; username: string; wallet_address?: string };
+      try {
+        piUser = await piClient.verifyUserAccessToken(parsed.data.accessToken);
+      } catch (err) {
+        return c.json(
+          {
+            error: 'INVALID_PI_TOKEN',
+            message: err instanceof Error ? err.message : 'Unable to verify Pi access token',
+          },
+          401
+        );
+      }
+
+      piUid = (piUser.uid || '').trim();
+      piUsername = (piUser.username || '').trim();
+      piWalletAddress = piUser.wallet_address?.trim() || null;
+      if (!piUid || !piUsername) {
+        return c.json(
+          {
+            error: 'INVALID_PI_PROFILE',
+            message: 'Pi Network did not return a valid Pioneer profile.',
+          },
+          401
+        );
+      }
+
+      if (oauthMode === 'link') {
+        const auth = c.get('auth');
+        if (!auth || auth.userId !== linkUserId) {
+          return c.json(
+            {
+              error: 'SESSION_MISMATCH',
+              message: 'Please remain signed into your account while linking your Pi identity.',
+            },
+            403
+          );
+        }
+
+        const conflict = await db
+          .prepare('SELECT id FROM users WHERE pi_uid = ? AND id != ?')
+          .bind(piUid, auth.userId)
+          .first<{ id: string }>();
+
+        if (conflict) {
+          return c.json(
+            {
+              error: 'PI_IDENTITY_ALREADY_LINKED',
+              message: 'This Pi Network identity is already linked to another account.',
+            },
+            409
+          );
+        }
+
+        const auditStmt = await buildAuditInsertStatement(db, {
+          actorUserId: auth.userId,
+          actorRole: auth.role,
+          action: 'PI_ACCOUNT_LINKED',
+          entityType: 'user',
+          entityId: auth.userId,
+          natureOfChange: `Linked Pi Network identity @${piUsername} via OAuth (${piClient.getMode()})`,
+          metadata: { piUid, piUsername, mode: piClient.getMode() },
+          ipAddress: ip,
+        });
+
+        await db.batch([
+          db
+            .prepare(
+              `UPDATE users
+               SET pi_uid = ?, pi_username = ?, pi_wallet_address = COALESCE(?, pi_wallet_address),
+                   pi_linked_at = COALESCE(pi_linked_at, datetime('now')), updated_at = datetime('now')
+               WHERE id = ?`
+            )
+            .bind(piUid, piUsername, piWalletAddress, auth.userId),
+          auditStmt.statement,
+        ]);
+
+        const updatedRow = await db
+          .prepare(
+            `SELECT u.id, u.email, u.full_name, u.role, u.email_verified, u.mfa_enabled, u.mfa_recovery_codes_json,
+                    u.pi_uid, u.pi_username, u.pi_wallet_address, u.pi_linked_at,
+                    (u.password_hash IS NOT NULL AND u.password_hash != '') as has_password,
+                    m.id as merchant_id, m.business_name, m.verification_status, m.plan_tier
+             FROM users u
+             LEFT JOIN merchants m ON m.user_id = u.id
+             WHERE u.id = ?`
+          )
+          .bind(auth.userId)
+          .first<Record<string, unknown>>();
+
+        return c.json({
+          linked: true,
+          mode: 'link',
+          csrfToken: auth.csrfToken,
+          idlePolicy: await getIdleSessionPolicy(db),
+          user: updatedRow
+            ? {
+                id: updatedRow.id,
+                email: normalizePublicEmail(updatedRow.email as string | null),
+                fullName: updatedRow.full_name,
+                role: updatedRow.role,
+                emailVerified: Boolean(updatedRow.email_verified),
+                mfaEnabled: Boolean(updatedRow.mfa_enabled),
+                mfaSetupRequired: updatedRow.role === UserRole.MERCHANT && !updatedRow.mfa_enabled,
+                recoveryCodesRemaining: countRemainingRecoveryCodes(
+                  updatedRow.mfa_recovery_codes_json as string | null | undefined
+                ),
+                hasPassword: Boolean(updatedRow.has_password),
+                piUid: updatedRow.pi_uid,
+                piUsername: updatedRow.pi_username,
+                piWalletAddress: updatedRow.pi_wallet_address ?? null,
+                piLinkedAt: updatedRow.pi_linked_at ?? null,
+                merchantId: updatedRow.merchant_id || undefined,
+                businessName: updatedRow.business_name || undefined,
+                merchantVerificationStatus: updatedRow.verification_status || undefined,
+                planTier: updatedRow.plan_tier || undefined,
+              }
+            : null,
+        });
+      }
     }
 
     const existing = await db
       .prepare(
         `SELECT u.id, u.email, u.full_name, u.role, u.status, u.email_verified, u.mfa_enabled, u.mfa_secret,
-                u.locked_until,
-                (u.password_hash IS NOT NULL AND u.password_hash != '') as has_password, u.pi_uid, u.pi_username, u.pi_wallet_address,
+                u.mfa_last_used_step, u.mfa_recovery_codes_json, u.locked_until,
+                (u.password_hash IS NOT NULL AND u.password_hash != '') as has_password,
+                u.pi_uid, u.pi_username, u.pi_wallet_address, u.pi_linked_at,
                 m.id as merchant_id, m.business_name, m.verification_status, m.plan_tier
          FROM users u
          LEFT JOIN merchants m ON m.user_id = u.id
@@ -582,11 +1169,14 @@ export function createAuthRoutes(
         email_verified: number;
         mfa_enabled: number;
         mfa_secret: string | null;
+        mfa_last_used_step: number | null;
+        mfa_recovery_codes_json: string | null;
         locked_until: string | null;
         has_password: number;
         pi_uid: string | null;
         pi_username: string | null;
         pi_wallet_address: string | null;
+        pi_linked_at: string | null;
         merchant_id: string | null;
         business_name: string | null;
         verification_status: string | null;
@@ -597,7 +1187,7 @@ export function createAuthRoutes(
       return c.json({ error: 'ACCOUNT_DISABLED', message: 'Account is suspended or locked' }, 403);
     }
 
-    if (existing && existing.locked_until && new Date(existing.locked_until).getTime() > Date.now()) {
+    if (existing && existing.locked_until && parseSqliteUtcMs(existing.locked_until) > Date.now()) {
       return c.json(
         {
           error: 'ACCOUNT_TEMPORARILY_LOCKED',
@@ -623,10 +1213,76 @@ export function createAuthRoutes(
       );
     }
 
+    let nextMfaStep = existing?.mfa_last_used_step ?? null;
+    let updatedRecoveryJson: string | null = null;
+    let remainingRecoveryCodes = existing
+      ? countRemainingRecoveryCodes(existing.mfa_recovery_codes_json)
+      : 0;
+
     if (existing && existing.mfa_enabled && existing.mfa_secret) {
-      if (!parsed.data.mfaCode || !(await verifyTotpCodeAsync(existing.mfa_secret, parsed.data.mfaCode))) {
+      const candidateRecovery =
+        parsed.data.recoveryCode?.trim() ||
+        (isLikelyRecoveryCode(parsed.data.mfaCode) ? parsed.data.mfaCode?.trim() : '');
+      const candidateTotp = !candidateRecovery ? parsed.data.mfaCode?.trim() || '' : '';
+
+      if (candidateRecovery) {
+        const res = await consumeMfaRecoveryCodeAsync(existing.mfa_recovery_codes_json, candidateRecovery);
+        if (!res.valid || !res.updatedJson) {
+          return c.json(
+            { error: 'INVALID_RECOVERY_CODE', message: 'Invalid or already used MFA recovery code.' },
+            401
+          );
+        }
+        updatedRecoveryJson = res.updatedJson;
+        remainingRecoveryCodes = res.remaining;
+      } else {
+        const plainSecret = await decryptMfaSecretAsync(existing.mfa_secret, c.env);
+        const stepCheck =
+          plainSecret && candidateTotp
+            ? await verifyTotpCodeWithStepAsync(plainSecret, candidateTotp, existing.mfa_last_used_step)
+            : { valid: false, matchedStep: null };
+        if (stepCheck.replayed) {
+          return c.json(
+            {
+              error: 'MFA_CODE_REPLAYED',
+              message: 'This 6-digit authenticator code has already been used. Wait for the next code and try again.',
+            },
+            401
+          );
+        }
+        if (!stepCheck.valid || stepCheck.matchedStep === null) {
+          const mfaChallengeToken = await createPiOauthMfaPendingTokenAsync(
+            { userId: existing.id, piUid, piUsername, piWalletAddress },
+            cfg.sessionSecret
+          );
+          return c.json(
+            {
+              error: 'MFA_REQUIRED',
+              message: 'Valid 6-digit authenticator MFA code or recovery code required',
+              mfaChallengeToken,
+            },
+            401
+          );
+        }
+        nextMfaStep = stepCheck.matchedStep;
+      }
+    }
+
+    if (challengeTokenToConsume) {
+      const chHash = await sha256HexAsync(challengeTokenToConsume);
+      const chConsume = await db
+        .prepare(
+          `INSERT OR IGNORE INTO idempotency_keys (idempotency_key, scope, response_status, response_body_json)
+           VALUES (?, 'pi_oauth_mfa_ticket', 200, '{}')`
+        )
+        .bind(`pi_oauth_mfa:${chHash}`)
+        .run();
+      if ((chConsume.meta?.changes || 0) === 0) {
         return c.json(
-          { error: 'MFA_REQUIRED', message: 'Valid 6-digit authenticator MFA code required' },
+          {
+            error: 'INVALID_OAUTH_STATE',
+            message: 'Pi verification challenge already used. Please sign in with Pi again.',
+          },
           401
         );
       }
@@ -653,17 +1309,33 @@ export function createAuthRoutes(
         db
           .prepare(
             `UPDATE users
-             SET pi_username = ?, pi_wallet_address = COALESCE(?, pi_wallet_address), updated_at = datetime('now')
+             SET pi_username = ?, pi_wallet_address = COALESCE(?, pi_wallet_address),
+                 pi_linked_at = COALESCE(pi_linked_at, datetime('now')),
+                 mfa_last_used_step = COALESCE(?, mfa_last_used_step),
+                 mfa_recovery_codes_json = COALESCE(?, mfa_recovery_codes_json),
+                 updated_at = datetime('now')
              WHERE id = ?`
           )
-          .bind(piUsername, piWalletAddress, userId)
+          .bind(piUsername, piWalletAddress, nextMfaStep, updatedRecoveryJson, userId)
       );
+      if (updatedRecoveryJson !== null) {
+        const recAudit = await buildAuditInsertStatement(db, {
+          actorUserId: userId,
+          actorRole: role,
+          action: 'MFA_RECOVERY_CODE_USED',
+          entityType: 'user',
+          entityId: userId,
+          metadata: { remainingRecoveryCodes },
+          ipAddress: ip,
+        });
+        statements.push(recAudit.statement);
+      }
     } else {
       statements.push(
         db
           .prepare(
-            `INSERT INTO users (id, email, password_hash, role, full_name, email_verified, pi_uid, pi_username, pi_wallet_address)
-             VALUES (?, ?, '', 'BUYER', ?, 0, ?, ?, ?)`
+            `INSERT INTO users (id, email, password_hash, role, full_name, email_verified, pi_uid, pi_username, pi_wallet_address, pi_linked_at)
+             VALUES (?, ?, '', 'BUYER', ?, 0, ?, ?, ?, datetime('now'))`
           )
           .bind(userId, formatInternalPiOauthEmail(piUid), fullName, piUid, piUsername, piWalletAddress),
         db
@@ -707,10 +1379,12 @@ export function createAuthRoutes(
         emailVerified,
         mfaEnabled,
         mfaSetupRequired: false,
+        recoveryCodesRemaining: remainingRecoveryCodes,
         hasPassword,
         piUid,
         piUsername,
         piWalletAddress: finalWalletAddress,
+        piLinkedAt: existing?.pi_linked_at || new Date().toISOString(),
         merchantId: existing?.merchant_id || undefined,
         businessName: existing?.business_name || undefined,
         merchantVerificationStatus: existing?.verification_status || undefined,
@@ -718,6 +1392,7 @@ export function createAuthRoutes(
       },
       csrfToken,
       isNewUser,
+      mode: 'signin',
       idlePolicy: await getIdleSessionPolicy(db),
     });
   });
@@ -775,7 +1450,8 @@ export function createAuthRoutes(
 
     const row = await db
       .prepare(
-        `SELECT u.id, u.email, u.full_name, u.role, u.email_verified, u.mfa_enabled, u.pi_uid, u.pi_username, u.pi_wallet_address,
+        `SELECT u.id, u.email, u.full_name, u.role, u.email_verified, u.mfa_enabled,
+                u.mfa_recovery_codes_json, u.pi_uid, u.pi_username, u.pi_wallet_address, u.pi_linked_at,
                 (u.password_hash IS NOT NULL AND u.password_hash != '') as has_password,
                 m.id as merchant_id, m.business_name, m.verification_status, m.plan_tier
          FROM users u
@@ -801,10 +1477,14 @@ export function createAuthRoutes(
         emailVerified: Boolean(row.email_verified),
         mfaEnabled: Boolean(row.mfa_enabled),
         mfaSetupRequired: row.role === UserRole.MERCHANT && !row.mfa_enabled,
+        recoveryCodesRemaining: countRemainingRecoveryCodes(
+          row.mfa_recovery_codes_json as string | null | undefined
+        ),
         hasPassword: Boolean(row.has_password),
         piUid: row.pi_uid,
         piUsername: row.pi_username,
         piWalletAddress: row.pi_wallet_address ?? null,
+        piLinkedAt: row.pi_linked_at ?? null,
         merchantId: row.merchant_id,
         businessName: row.business_name,
         merchantVerificationStatus: row.verification_status,
@@ -895,9 +1575,14 @@ export function createAuthRoutes(
       .object({
         currentPassword: z.string().min(1).optional(),
         newPassword: z.string().min(8).max(128),
+        confirmPassword: z.string().max(128).optional(),
       })
       .safeParse(body);
     if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+
+    if (parsed.data.confirmPassword !== undefined && parsed.data.confirmPassword !== parsed.data.newPassword) {
+      return c.json({ error: 'PASSWORD_MISMATCH', message: 'Passwords do not match.' }, 400);
+    }
 
     const pwCheck = validatePasswordStrength(parsed.data.newPassword);
     if (!pwCheck.valid) return c.json({ error: 'WEAK_PASSWORD', message: pwCheck.reason }, 400);
@@ -959,6 +1644,7 @@ export function createAuthRoutes(
     const db = c.env.DB;
     const auth = c.get('auth')!;
     const secret = generateTotpSecret();
+    const encryptedPending = await encryptMfaSecretAsync(secret, c.env);
     const accountLabel = auth.email || (auth.piUsername ? `@${auth.piUsername}` : auth.userId);
     const otpauthUrl = `otpauth://totp/PI%20TRADE%20CONNECT:${encodeURIComponent(accountLabel)}?secret=${secret}&issuer=PI%20TRADE%20CONNECT`;
     const qrCodeDataUrl = await generateQrSvgDataUrl(otpauthUrl);
@@ -969,16 +1655,18 @@ export function createAuthRoutes(
       action: 'MFA_SETUP_INITIATED',
       entityType: 'user',
       entityId: auth.userId,
-      natureOfChange: 'Generated new TOTP 2FA authenticator secret & QR provisioning URI',
+      natureOfChange: 'Generated staged encrypted TOTP 2FA authenticator secret & QR provisioning URI',
       ipAddress: getClientIp(c.req.raw.headers),
     });
 
     await db.batch([
-      db.prepare('UPDATE users SET mfa_secret = ? WHERE id = ?').bind(secret, auth.userId),
+      db
+        .prepare("UPDATE users SET mfa_pending_secret = ?, updated_at = datetime('now') WHERE id = ?")
+        .bind(encryptedPending, auth.userId),
       auditStmt.statement,
     ]);
 
-    return c.json({ secret, otpauthUrl, qrCodeDataUrl });
+    return c.json({ secret, otpauthUrl, qrCodeDataUrl, pendingConfirmation: true });
   });
 
   app.post('/mfa/enable', authLimiter, requireAuth, async (c) => {
@@ -989,13 +1677,41 @@ export function createAuthRoutes(
     const db = c.env.DB;
     const auth = c.get('auth')!;
     const user = await db
-      .prepare('SELECT mfa_secret FROM users WHERE id = ?')
+      .prepare('SELECT mfa_secret, mfa_pending_secret, mfa_last_used_step FROM users WHERE id = ?')
       .bind(auth.userId)
-      .first<{ mfa_secret: string | null }>();
+      .first<{
+        mfa_secret: string | null;
+        mfa_pending_secret: string | null;
+        mfa_last_used_step: number | null;
+      }>();
 
-    if (!user?.mfa_secret || !(await verifyTotpCodeAsync(user.mfa_secret, parsed.data.code))) {
+    const storedCandidate = user?.mfa_pending_secret || user?.mfa_secret;
+    const plainSecret = await decryptMfaSecretAsync(storedCandidate, c.env);
+    if (!plainSecret) {
+      return c.json(
+        { error: 'MFA_SETUP_NOT_STARTED', message: 'Generate a 2FA QR secret before verifying.' },
+        400
+      );
+    }
+
+    const stepRes = await verifyTotpCodeWithStepAsync(
+      plainSecret,
+      parsed.data.code,
+      user?.mfa_pending_secret ? null : user?.mfa_last_used_step
+    );
+    if (stepRes.replayed) {
+      return c.json(
+        { error: 'MFA_CODE_REPLAYED', message: 'That verification code was already used. Wait for the next code.' },
+        400
+      );
+    }
+    if (!stepRes.valid || stepRes.matchedStep === null) {
       return c.json({ error: 'INVALID_MFA_CODE', message: 'Invalid 6-digit MFA verification code' }, 400);
     }
+
+    const encryptedActive = await encryptMfaSecretAsync(plainSecret, c.env);
+    const recoveryCodes = generateMfaRecoveryCodes(10);
+    const hashedCodes = await hashMfaRecoveryCodesAsync(recoveryCodes);
 
     const auditStmt = await buildAuditInsertStatement(db, {
       actorUserId: auth.userId,
@@ -1003,16 +1719,127 @@ export function createAuthRoutes(
       action: 'MFA_ENABLED',
       entityType: 'user',
       entityId: auth.userId,
-      natureOfChange: 'Enabled mandatory TOTP Two-Factor Authentication on account',
+      natureOfChange: 'Enabled encrypted TOTP Two-Factor Authentication with single-use recovery codes',
       ipAddress: getClientIp(c.req.raw.headers),
     });
 
     await db.batch([
-      db.prepare("UPDATE users SET mfa_enabled = 1, updated_at = datetime('now') WHERE id = ?").bind(auth.userId),
+      db
+        .prepare(
+          `UPDATE users
+           SET mfa_enabled = 1, mfa_secret = ?, mfa_pending_secret = NULL,
+               mfa_last_used_step = ?, mfa_recovery_codes_json = ?, updated_at = datetime('now')
+           WHERE id = ?`
+        )
+        .bind(encryptedActive, stepRes.matchedStep, JSON.stringify(hashedCodes), auth.userId),
       auditStmt.statement,
     ]);
 
-    return c.json({ mfaEnabled: true, mfaSetupRequired: false });
+    return c.json({
+      mfaEnabled: true,
+      mfaSetupRequired: false,
+      recoveryCodes,
+      recoveryCodesRemaining: recoveryCodes.length,
+    });
+  });
+
+  app.post('/mfa/recovery-codes/regenerate', authLimiter, requireAuth, async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = z
+      .object({
+        currentPassword: z.string().min(1).optional(),
+        code: z.string().length(6).optional(),
+      })
+      .safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+    }
+
+    const db = c.env.DB;
+    const auth = c.get('auth')!;
+    const user = await db
+      .prepare('SELECT password_hash, mfa_enabled, mfa_secret, mfa_last_used_step FROM users WHERE id = ?')
+      .bind(auth.userId)
+      .first<{
+        password_hash: string | null;
+        mfa_enabled: number;
+        mfa_secret: string | null;
+        mfa_last_used_step: number | null;
+      }>();
+
+    if (!user || !user.mfa_enabled || !user.mfa_secret) {
+      return c.json(
+        { error: 'MFA_NOT_ENABLED', message: 'Enable 2FA before regenerating recovery codes.' },
+        400
+      );
+    }
+
+    let verified = false;
+    let nextStep: number | null = null;
+    if (parsed.data.code) {
+      const plain = await decryptMfaSecretAsync(user.mfa_secret, c.env);
+      const res = plain
+        ? await verifyTotpCodeWithStepAsync(plain, parsed.data.code, user.mfa_last_used_step)
+        : { valid: false, matchedStep: null };
+      if (res.replayed) {
+        return c.json({ error: 'MFA_CODE_REPLAYED', message: 'This 6-digit code was already used.' }, 401);
+      }
+      if (!res.valid || res.matchedStep === null) {
+        return c.json({ error: 'INVALID_MFA_CODE', message: 'Invalid 6-digit authenticator code.' }, 401);
+      }
+      verified = true;
+      nextStep = res.matchedStep;
+    } else if (parsed.data.currentPassword && user.password_hash) {
+      if (!(await verifyPasswordAsync(parsed.data.currentPassword, user.password_hash))) {
+        return c.json({ error: 'INVALID_CURRENT_PASSWORD', message: 'Current password is incorrect.' }, 401);
+      }
+      verified = true;
+    } else if (auth.sessionId) {
+      const sess = await db
+        .prepare('SELECT webauthn_verified_at FROM sessions WHERE id = ?')
+        .bind(auth.sessionId)
+        .first<{ webauthn_verified_at: string | null }>();
+      const stepUpMs = parseSqliteUtcMs(sess?.webauthn_verified_at);
+      verified = Number.isFinite(stepUpMs) && Date.now() - stepUpMs <= 15 * 60 * 1000;
+    }
+
+    if (!verified) {
+      return c.json(
+        {
+          error: 'STEP_UP_VERIFICATION_REQUIRED',
+          message: 'Confirm your current password, active 6-digit authenticator code, or biometric passkey to regenerate recovery codes.',
+        },
+        403
+      );
+    }
+
+    const recoveryCodes = generateMfaRecoveryCodes(10);
+    const hashedCodes = await hashMfaRecoveryCodesAsync(recoveryCodes);
+
+    const auditStmt = await buildAuditInsertStatement(db, {
+      actorUserId: auth.userId,
+      actorRole: auth.role,
+      action: 'MFA_RECOVERY_CODES_REGENERATED',
+      entityType: 'user',
+      entityId: auth.userId,
+      natureOfChange: 'Regenerated 10 single-use 2FA recovery codes (invalidated prior batch)',
+      ipAddress: getClientIp(c.req.raw.headers),
+    });
+
+    await db.batch([
+      db
+        .prepare(
+          `UPDATE users
+           SET mfa_recovery_codes_json = ?,
+               mfa_last_used_step = COALESCE(?, mfa_last_used_step),
+               updated_at = datetime('now')
+           WHERE id = ?`
+        )
+        .bind(JSON.stringify(hashedCodes), nextStep, auth.userId),
+      auditStmt.statement,
+    ]);
+
+    return c.json({ recoveryCodes, recoveryCodesRemaining: recoveryCodes.length });
   });
 
   app.post('/mfa/disable', authLimiter, requireAuth, async (c) => {
@@ -1032,16 +1859,25 @@ export function createAuthRoutes(
     const parsed = z
       .object({
         currentPassword: z.string().min(1).optional(),
-        code: z.string().length(6).optional(),
+        code: z.string().min(6).max(32).optional(),
+        recoveryCode: z.string().min(6).max(32).optional(),
       })
       .safeParse(body);
     if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
 
     const db = c.env.DB;
     const user = await db
-      .prepare('SELECT password_hash, mfa_enabled, mfa_secret FROM users WHERE id = ?')
+      .prepare(
+        'SELECT password_hash, mfa_enabled, mfa_secret, mfa_last_used_step, mfa_recovery_codes_json FROM users WHERE id = ?'
+      )
       .bind(auth.userId)
-      .first<{ password_hash: string | null; mfa_enabled: number; mfa_secret: string | null }>();
+      .first<{
+        password_hash: string | null;
+        mfa_enabled: number;
+        mfa_secret: string | null;
+        mfa_last_used_step: number | null;
+        mfa_recovery_codes_json: string | null;
+      }>();
 
     if (!user) {
       return c.json({ error: 'UNAUTHORIZED', message: 'User account not found.' }, 401);
@@ -1061,10 +1897,8 @@ export function createAuthRoutes(
           .prepare('SELECT webauthn_verified_at FROM sessions WHERE id = ?')
           .bind(auth.sessionId)
           .first<{ webauthn_verified_at: string | null }>();
-        if (sess?.webauthn_verified_at) {
-          const verifiedMs = new Date(`${sess.webauthn_verified_at.replace(' ', 'T')}Z`).getTime();
-          stepUpVerified = Number.isFinite(verifiedMs) && Date.now() - verifiedMs <= 15 * 60 * 1000;
-        }
+        const verifiedMs = parseSqliteUtcMs(sess?.webauthn_verified_at);
+        stepUpVerified = Number.isFinite(verifiedMs) && Date.now() - verifiedMs <= 15 * 60 * 1000;
       }
       if (!stepUpVerified) {
         return c.json(
@@ -1078,11 +1912,37 @@ export function createAuthRoutes(
     }
 
     if (user.mfa_enabled && user.mfa_secret) {
-      if (!parsed.data.code || !(await verifyTotpCodeAsync(user.mfa_secret, parsed.data.code))) {
-        return c.json(
-          { error: 'INVALID_MFA_CODE', message: 'Valid 6-digit MFA code required to disable MFA.' },
-          400
-        );
+      const candidateRecovery =
+        parsed.data.recoveryCode?.trim() ||
+        (isLikelyRecoveryCode(parsed.data.code) ? parsed.data.code?.trim() : '');
+      const candidateTotp = !candidateRecovery ? parsed.data.code?.trim() || '' : '';
+
+      if (candidateRecovery) {
+        const recRes = await consumeMfaRecoveryCodeAsync(user.mfa_recovery_codes_json, candidateRecovery);
+        if (!recRes.valid) {
+          return c.json(
+            { error: 'INVALID_RECOVERY_CODE', message: 'Invalid or already used MFA recovery code.' },
+            400
+          );
+        }
+      } else {
+        const plainSecret = await decryptMfaSecretAsync(user.mfa_secret, c.env);
+        const stepCheck =
+          plainSecret && candidateTotp
+            ? await verifyTotpCodeWithStepAsync(plainSecret, candidateTotp, user.mfa_last_used_step)
+            : { valid: false, matchedStep: null };
+        if (stepCheck.replayed) {
+          return c.json(
+            { error: 'MFA_CODE_REPLAYED', message: 'This 6-digit code was already used. Wait for the next code.' },
+            400
+          );
+        }
+        if (!stepCheck.valid) {
+          return c.json(
+            { error: 'INVALID_MFA_CODE', message: 'Valid 6-digit MFA code or recovery code required to disable MFA.' },
+            400
+          );
+        }
       }
     }
 
@@ -1098,12 +1958,17 @@ export function createAuthRoutes(
 
     await db.batch([
       db
-        .prepare("UPDATE users SET mfa_enabled = 0, mfa_secret = NULL, updated_at = datetime('now') WHERE id = ?")
+        .prepare(
+          `UPDATE users
+           SET mfa_enabled = 0, mfa_secret = NULL, mfa_pending_secret = NULL,
+               mfa_last_used_step = NULL, mfa_recovery_codes_json = NULL, updated_at = datetime('now')
+           WHERE id = ?`
+        )
         .bind(auth.userId),
       auditStmt.statement,
     ]);
 
-    return c.json({ mfaEnabled: false });
+    return c.json({ mfaEnabled: false, recoveryCodesRemaining: 0 });
   });
 
   app.post('/pi-verify', requireAuth, async (c) => {
@@ -1148,7 +2013,8 @@ export function createAuthRoutes(
         db
           .prepare(
             `UPDATE users
-             SET pi_uid = ?, pi_username = ?, pi_wallet_address = COALESCE(?, pi_wallet_address), updated_at = datetime('now')
+             SET pi_uid = ?, pi_username = ?, pi_wallet_address = COALESCE(?, pi_wallet_address),
+                 pi_linked_at = COALESCE(pi_linked_at, datetime('now')), updated_at = datetime('now')
              WHERE id = ?`
           )
           .bind(piUser.uid, piUser.username, walletAddress, auth.userId),
@@ -1171,6 +2037,139 @@ export function createAuthRoutes(
         400
       );
     }
+  });
+
+  app.post('/pi-unlink', authLimiter, requireAuth, async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const parsed = z
+      .object({
+        currentPassword: z.string().min(1).optional(),
+        mfaCode: z.string().max(32).optional(),
+        recoveryCode: z.string().max(32).optional(),
+      })
+      .safeParse(body || {});
+    if (!parsed.success) {
+      return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+    }
+
+    const db = c.env.DB;
+    const auth = c.get('auth')!;
+    const user = await db
+      .prepare(
+        'SELECT id, role, password_hash, mfa_enabled, mfa_secret, mfa_last_used_step, mfa_recovery_codes_json, pi_uid, pi_username FROM users WHERE id = ?'
+      )
+      .bind(auth.userId)
+      .first<{
+        id: string;
+        role: string;
+        password_hash: string | null;
+        mfa_enabled: number;
+        mfa_secret: string | null;
+        mfa_last_used_step: number | null;
+        mfa_recovery_codes_json: string | null;
+        pi_uid: string | null;
+        pi_username: string | null;
+      }>();
+
+    if (!user) {
+      return c.json({ error: 'UNAUTHORIZED', message: 'User account not found.' }, 401);
+    }
+    if (!user.pi_uid) {
+      return c.json({ error: 'PI_NOT_LINKED', message: 'No Pi account is currently linked.' }, 400);
+    }
+
+    const passkeyRow = await db
+      .prepare('SELECT COUNT(*) as c FROM webauthn_credentials WHERE user_id = ?')
+      .bind(auth.userId)
+      .first<{ c: number }>();
+    const hasPassword = Boolean(user.password_hash);
+    const hasPasskey = Number(passkeyRow?.c || 0) > 0;
+    if (!hasPassword && !hasPasskey) {
+      return c.json(
+        {
+          error: 'CANNOT_UNLINK_LAST_AUTH_METHOD',
+          message:
+            'Set an account password or register a biometric passkey before unlinking your Pi identity so you are never locked out.',
+        },
+        400
+      );
+    }
+
+    let reauthOk = false;
+    let nextStep: number | null = null;
+    let updatedRecoveryJson: string | null = null;
+
+    if (parsed.data.currentPassword && user.password_hash) {
+      if (!(await verifyPasswordAsync(parsed.data.currentPassword, user.password_hash))) {
+        return c.json({ error: 'INVALID_CURRENT_PASSWORD', message: 'Current password is incorrect.' }, 401);
+      }
+      reauthOk = true;
+    } else if ((parsed.data.mfaCode || parsed.data.recoveryCode) && user.mfa_enabled && user.mfa_secret) {
+      const candidateRecovery =
+        parsed.data.recoveryCode?.trim() ||
+        (isLikelyRecoveryCode(parsed.data.mfaCode) ? parsed.data.mfaCode?.trim() : '');
+      if (candidateRecovery) {
+        const rec = await consumeMfaRecoveryCodeAsync(user.mfa_recovery_codes_json, candidateRecovery);
+        if (!rec.valid || !rec.updatedJson) {
+          return c.json({ error: 'INVALID_RECOVERY_CODE', message: 'Invalid or used recovery code.' }, 401);
+        }
+        updatedRecoveryJson = rec.updatedJson;
+        reauthOk = true;
+      } else if (parsed.data.mfaCode) {
+        const plain = await decryptMfaSecretAsync(user.mfa_secret, c.env);
+        const res = plain
+          ? await verifyTotpCodeWithStepAsync(plain, parsed.data.mfaCode, user.mfa_last_used_step)
+          : { valid: false, matchedStep: null };
+        if (!res.valid || res.matchedStep === null) {
+          return c.json({ error: 'INVALID_MFA_CODE', message: 'Invalid 6-digit authenticator code.' }, 401);
+        }
+        nextStep = res.matchedStep;
+        reauthOk = true;
+      }
+    } else if (auth.sessionId) {
+      const sess = await db
+        .prepare('SELECT webauthn_verified_at FROM sessions WHERE id = ?')
+        .bind(auth.sessionId)
+        .first<{ webauthn_verified_at: string | null }>();
+      const stepUpMs = parseSqliteUtcMs(sess?.webauthn_verified_at);
+      reauthOk = Number.isFinite(stepUpMs) && Date.now() - stepUpMs <= 15 * 60 * 1000;
+    }
+
+    if (!reauthOk) {
+      return c.json(
+        {
+          error: 'STEP_UP_VERIFICATION_REQUIRED',
+          message: 'Confirm your password, authenticator code, or biometric passkey to unlink your Pi identity.',
+        },
+        403
+      );
+    }
+
+    const auditStmt = await buildAuditInsertStatement(db, {
+      actorUserId: auth.userId,
+      actorRole: auth.role,
+      action: 'PI_ACCOUNT_UNLINKED',
+      entityType: 'user',
+      entityId: auth.userId,
+      natureOfChange: `Unlinked Pi Network identity ${user.pi_username ? `@${user.pi_username}` : user.pi_uid}`,
+      ipAddress: getClientIp(c.req.raw.headers),
+    });
+
+    await db.batch([
+      db
+        .prepare(
+          `UPDATE users
+           SET pi_uid = NULL, pi_username = NULL, pi_wallet_address = NULL, pi_linked_at = NULL,
+               mfa_last_used_step = COALESCE(?, mfa_last_used_step),
+               mfa_recovery_codes_json = COALESCE(?, mfa_recovery_codes_json),
+               updated_at = datetime('now')
+           WHERE id = ?`
+        )
+        .bind(nextStep, updatedRecoveryJson, auth.userId),
+      auditStmt.statement,
+    ]);
+
+    return c.json({ unlinked: true });
   });
 
   return app;

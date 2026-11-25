@@ -22,7 +22,8 @@
     "packages/shared/src/**/*.ts",
     "tests/integration/worker-d1.test.ts",
     "tests/integration/ai-assistant.test.ts",
-    "tests/security/testnet-completion-regression.test.ts"
+    "tests/security/testnet-completion-regression.test.ts",
+    "tests/security/auth-recovery-and-passkey-regression.test.ts"
   ],
   "exclude": ["dist", "node_modules", "SOURCE-CODE", "DOCUMENTATION"]
 }

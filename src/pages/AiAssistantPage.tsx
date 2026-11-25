@@ -140,12 +140,12 @@ export function AiAssistantPage({
           setMobileHistoryOpen(false);
         }}
       >
-        <BookOpen className="h-4 w-4 text-[#D4AF37]" />
+        <BookOpen className="h-4 w-4 text-accent" />
         Verified Knowledge ({status?.knowledgeCategoriesCount ?? 10})
       </Button>
 
-      <div className="space-y-2 border-t border-white/10 pt-3">
-        <div className="flex items-center justify-between text-xs font-medium text-[#9AA3B5]">
+      <div className="space-y-2 border-t border-subtle pt-3">
+        <div className="flex items-center justify-between text-xs font-medium text-ink-muted">
           <span className="inline-flex items-center gap-1.5">
             <History className="h-3.5 w-3.5" />
             Conversation History
@@ -154,7 +154,7 @@ export function AiAssistantPage({
         </div>
 
         {!user ? (
-          <div className="rounded-lg border border-white/10 bg-[#0B0D12] p-3 text-xs text-[#9AA3B5] space-y-2">
+          <div className="rounded-lg border border-subtle bg-surface-alt p-3 text-xs text-ink-muted space-y-2">
             <p>
               Your active session messages stay available while you browse. Sign in to save permanent conversation history across devices.
             </p>
@@ -163,7 +163,7 @@ export function AiAssistantPage({
             </Button>
           </div>
         ) : conversations.length === 0 ? (
-          <p className="text-xs text-[#7E8799] py-2">
+          <p className="text-xs text-ink-muted py-2">
             No saved conversations yet. Start asking a question on the right.
           </p>
         ) : (
@@ -175,8 +175,8 @@ export function AiAssistantPage({
                   key={conv.id}
                   className={`flex items-center gap-1 rounded-md border transition-colors ${
                     active
-                      ? 'border-[#D4AF37]/45 bg-[#D4AF37]/10 text-[#F1F3F7]'
-                      : 'border-white/5 bg-[#0B0D12] text-[#A3ACBE] hover:border-white/15 hover:text-[#F1F3F7]'
+                      ? 'border-accent bg-accent-soft text-ink'
+                      : 'border-subtle bg-surface-alt text-ink-2 hover:border-strong hover:text-ink'
                   }`}
                 >
                   <button
@@ -185,7 +185,7 @@ export function AiAssistantPage({
                     className="min-h-[40px] flex-1 px-2.5 py-2 text-left text-xs truncate cursor-pointer"
                   >
                     <div className="font-medium truncate">{conv.title}</div>
-                    <div className="text-[10px] text-[#7E8799] truncate">
+                    <div className="text-[10px] text-ink-muted truncate">
                       {formatDateTime(conv.updated_at)}
                     </div>
                   </button>
@@ -193,7 +193,7 @@ export function AiAssistantPage({
                     type="button"
                     aria-label={`Delete conversation ${conv.title}`}
                     onClick={() => setDeleteTarget(conv)}
-                    className="p-2 text-[#7E8799] hover:text-red-300 cursor-pointer shrink-0"
+                    className="p-2 text-ink-muted hover:text-bad cursor-pointer shrink-0"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>
@@ -235,7 +235,7 @@ export function AiAssistantPage({
               size="sm"
               onClick={() => setKnowledgeModalOpen(true)}
             >
-              <BookOpen className="h-3.5 w-3.5 text-[#D4AF37]" />
+              <BookOpen className="h-3.5 w-3.5 text-accent" />
               Browse Docs
             </Button>
             <Button type="button" size="sm" onClick={handleStartNewConversation}>
@@ -270,22 +270,22 @@ export function AiAssistantPage({
         <section className="lg:col-span-9">
           <Card className="flex flex-col min-h-[540px] max-h-[78vh] p-0 overflow-hidden">
             {/* Workspace Status Strip */}
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-[#0B0D12]/60 px-4 sm:px-5 py-3">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-subtle bg-surface-alt px-4 sm:px-5 py-3">
               <div className="flex flex-wrap items-center gap-3 text-xs">
-                <span className="inline-flex items-center gap-1.5 font-medium text-[#D4AF37]">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-accent">
                   <ShieldCheck className="h-4 w-4" />
                   Read-Only Assistant
                 </span>
-                <span className="text-[#7E8799]">·</span>
-                <span className="text-[#9AA3B5]">
+                <span className="text-ink-muted">·</span>
+                <span className="text-ink-muted">
                   Role Scope:{' '}
-                  <strong className="text-[#F1F3F7]">
+                  <strong className="text-ink">
                     {humanizeRole(user?.role || 'GUEST')}
                   </strong>
                 </span>
                 {status && (
                   <>
-                    <span className="text-[#7E8799]">·</span>
+                    <span className="text-ink-muted">·</span>
                     <StatusText tone={status.configured ? 'good' : 'warn'}>
                       {status.configured
                         ? `${status.provider} (${status.model})`
@@ -328,7 +328,7 @@ export function AiAssistantPage({
                 e.preventDefault();
                 void handleSend();
               }}
-              className="border-t border-white/10 bg-[#0B0D12]/80 p-3 sm:p-4 space-y-2"
+              className="border-t border-subtle bg-surface-alt p-3 sm:p-4 space-y-2"
             >
               <div className="flex items-end gap-2">
                 <textarea
@@ -343,7 +343,7 @@ export function AiAssistantPage({
                       void handleSend();
                     }
                   }}
-                  className="flex-1 min-h-[44px] max-h-32 resize-y rounded-md border border-white/15 bg-[#121620] px-3 py-2.5 text-sm text-[#F1F3F7] placeholder:text-[#667085] focus:border-[#D4AF37] focus:outline-none"
+                  className="flex-1 min-h-[44px] max-h-32 resize-y rounded-md border border-strong bg-surface px-3 py-2.5 text-sm text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
                 />
                 <Button
                   type="submit"
@@ -354,7 +354,7 @@ export function AiAssistantPage({
                   <span className="hidden sm:inline">Ask AI</span>
                 </Button>
               </div>
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#7E8799]">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-ink-muted">
                 <span>
                   Read-only guidance — TRADE CONNECT AI never modifies orders, refunds, or Pi balances.
                 </span>
@@ -362,7 +362,7 @@ export function AiAssistantPage({
                   <button
                     type="button"
                     onClick={handleStartNewConversation}
-                    className="text-[#A3ACBE] hover:text-[#D4AF37] cursor-pointer"
+                    className="text-ink-2 hover:text-accent cursor-pointer"
                   >
                     Start new conversation
                   </button>
@@ -394,7 +394,7 @@ export function AiAssistantPage({
         <div className="space-y-4">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <div className="sm:col-span-2 relative">
-              <Search className="pointer-events-none absolute left-3 top-3.5 h-4 w-4 text-[#7E8799]" />
+              <Search className="pointer-events-none absolute left-3 top-3.5 h-4 w-4 text-ink-muted" />
               <input
                 aria-label="Search verified knowledge articles"
                 placeholder="Search buyer steps, webhooks, 2FA, fees, Pi Testnet..."
@@ -403,7 +403,7 @@ export function AiAssistantPage({
                   setKbQuery(e.target.value);
                   void loadKnowledgeArticles(selectedKbCat, e.target.value);
                 }}
-                className="w-full min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] pl-9 pr-3 py-2 text-sm text-[#F1F3F7] focus:border-[#D4AF37] focus:outline-none"
+                className="w-full min-h-[44px] rounded-md border border-strong bg-surface-alt pl-9 pr-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
               />
             </div>
             <select
@@ -413,7 +413,7 @@ export function AiAssistantPage({
                 setSelectedKbCat(e.target.value);
                 void loadKnowledgeArticles(e.target.value, kbQuery);
               }}
-              className="min-h-[44px] rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 text-xs text-[#F1F3F7]"
+              className="min-h-[44px] rounded-md border border-strong bg-surface-alt px-3 py-2 text-xs text-ink"
             >
               <option value="all">All Knowledge Topics ({categories.length})</option>
               {categories.map((cat) => (
@@ -440,16 +440,16 @@ export function AiAssistantPage({
               {kbArticles.map((art) => (
                 <div
                   key={art.id}
-                  className="rounded-lg border border-white/10 bg-[#0B0D12] p-4 space-y-2"
+                  className="rounded-lg border border-subtle bg-surface-alt p-4 space-y-2"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-[11px] font-medium text-[#D4AF37]">
+                    <span className="text-[11px] font-semibold text-accent">
                       {art.categoryLabel}
                     </span>
-                    <span className="font-mono text-[10px] text-[#7E8799]">{art.sourceDoc}</span>
+                    <span className="font-mono text-[10px] text-ink-muted">{art.sourceDoc}</span>
                   </div>
-                  <h3 className="font-display text-sm font-semibold text-[#F1F3F7]">{art.title}</h3>
-                  <p className="text-xs text-[#A3ACBE]">{art.summary}</p>
+                  <h3 className="font-display text-sm font-semibold text-ink">{art.title}</h3>
+                  <p className="text-xs text-ink-2">{art.summary}</p>
                   <div className="flex flex-wrap items-center gap-2 pt-1">
                     <Button
                       type="button"
@@ -487,7 +487,7 @@ export function AiAssistantPage({
       >
         {selectedArticle && (
           <div className="space-y-4">
-            <div className="rounded-lg border border-white/10 bg-[#0B0D12] p-4 text-sm leading-relaxed text-[#D1D7E3] whitespace-pre-line">
+            <div className="rounded-lg border border-subtle bg-surface-alt p-4 text-sm leading-relaxed text-ink whitespace-pre-line">
               {selectedArticle.content}
             </div>
             <div className="flex justify-end gap-2">

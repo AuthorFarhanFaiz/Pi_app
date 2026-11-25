@@ -5,6 +5,7 @@ import { normalizePublicEmail, UserRole } from '../../../../packages/shared/src/
 import { buildConfigDiagnostics } from '../config.ts';
 import {
   AUTHORIZED_SUPER_ADMIN_EMAIL,
+  decryptMfaSecretAsync,
   generateId,
   verifyPasswordAsync,
   verifyTotpCodeAsync,
@@ -29,6 +30,7 @@ function parseSqliteUtcMs(ts: string | null | undefined): number {
 async function requireSuperAdminGovernance(
   db: D1Database,
   auth: AuthenticatedContext,
+  env: WorkerEnv,
   options: { requireStepUp: boolean; mfaCode?: string; reauthPassword?: string }
 ): Promise<{ ok: true } | { ok: false; status: 401 | 403; error: string; message: string }> {
   const user = await db
@@ -83,7 +85,8 @@ async function requireSuperAdminGovernance(
 
   const mfaCode = options.mfaCode?.trim();
   if (mfaCode) {
-    const validTotp = await verifyTotpCodeAsync(user.mfa_secret, mfaCode);
+    const plainSecret = await decryptMfaSecretAsync(user.mfa_secret, env);
+    const validTotp = plainSecret ? await verifyTotpCodeAsync(plainSecret, mfaCode) : false;
     if (!validTotp) {
       return {
         ok: false,
@@ -485,7 +488,7 @@ export function createAdminRoutes(
   app.get('/users', async (c) => {
     const db = c.env.DB;
     const auth = c.get('auth')!;
-    const govCheck = await requireSuperAdminGovernance(db, auth, { requireStepUp: false });
+    const govCheck = await requireSuperAdminGovernance(db, auth, c.env, { requireStepUp: false });
     if (!govCheck.ok) {
       return c.json({ error: govCheck.error, message: govCheck.message }, govCheck.status);
     }
@@ -516,7 +519,7 @@ export function createAdminRoutes(
     const db = c.env.DB;
     const auth = c.get('auth')!;
 
-    const govCheck = await requireSuperAdminGovernance(db, auth, {
+    const govCheck = await requireSuperAdminGovernance(db, auth, c.env, {
       requireStepUp: true,
       mfaCode: typeof rawBody.mfaCode === 'string' ? rawBody.mfaCode : undefined,
       reauthPassword: typeof rawBody.reauthPassword === 'string' ? rawBody.reauthPassword : undefined,
@@ -621,7 +624,7 @@ export function createAdminRoutes(
     const db = c.env.DB;
     const auth = c.get('auth')!;
 
-    const govCheck = await requireSuperAdminGovernance(db, auth, {
+    const govCheck = await requireSuperAdminGovernance(db, auth, c.env, {
       requireStepUp: true,
       mfaCode: typeof rawBody.mfaCode === 'string' ? rawBody.mfaCode : undefined,
       reauthPassword: typeof rawBody.reauthPassword === 'string' ? rawBody.reauthPassword : undefined,

@@ -1,9 +1,17 @@
 # TRADE CONNECT PI — Design System Specification
 
-## 1. Aesthetic Direction
-TRADE CONNECT PI uses an institutional financial-grade dark theme balanced for high legibility on desktop and mobile Pi Browser screens:
-- **Canvas & Surfaces**: Deep Midnight Slate (`#0B0D12`), Elevated Card Surface (`#121620`), Subtle 1px Hairlines (`rgba(255,255,255,0.10)`).
-- **Accent**: Refined Gold (`#D4AF37`, hover `#E5C158`) reserved strictly for primary actions, active tabs, and Pi payment amounts.
+## 1. Aesthetic Direction (Dual Light Paper & Dark Obsidian)
+TRADE CONNECT PI uses an institutional financial-grade dual theme (`src/index.css`, `src/lib/theme.tsx`) tuned for high legibility on desktop browsers and mobile Pi Browser screens:
+- **Light Paper (Default, `:root`)**:
+  - Canvas (`bg-canvas`): `#F7F6F2` | Elevated Surface (`bg-surface`): `#FFFFFF` | Secondary Surface (`bg-surface-alt`): `#EFECE4`
+  - Primary Ink (`text-ink`): `#12151C` | Secondary Ink (`text-ink-2`): `#4B5563` | Muted Ink (`text-ink-muted`): `#6B7280`
+  - Subtle Borders (`border-subtle` / `border-strong`): `rgba(18,21,28,0.09)` / `rgba(18,21,28,0.16)`
+  - Accessible Brand Gold (`text-accent`): `#8A5E0B` (`bg-accent-fill`: `#D4AF37` paired with dark `#0B0D12` button text)
+- **Dark Obsidian (`.dark`)**:
+  - Canvas (`bg-canvas`): `#0B0D12` | Elevated Surface (`bg-surface`): `#121620` | Secondary Surface (`bg-surface-alt`): `#192030`
+  - Primary Ink (`text-ink`): `#F1F3F7` | Secondary Ink (`text-ink-2`): `#9AA3B5` | Muted Ink (`text-ink-muted`): `#768198`
+  - Brand Gold (`text-accent`): `#D4AF37` (hover `#E5C158`)
+- **Theme Persistence**: Controlled via `ThemeProvider` / `ThemeToggle` (`localStorage` key `ptc_theme`, OS `prefers-color-scheme: dark` fallback when unset, otherwise Light Paper default) with an early boot script in `index.html` preventing first-paint flash.
 - **Typography**:
   - Headings: `Outfit` (`font-display`)
   - Body Copy: `Plus Jakarta Sans` (`font-sans`)

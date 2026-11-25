@@ -228,26 +228,26 @@ export function QrScannerModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
       onClick={onClose}
     >
       <div
         role="dialog"
         aria-modal="true"
         aria-labelledby="qr-scanner-modal-title"
-        className="w-full max-w-lg rounded-lg border border-white/15 bg-[#121620] p-6 shadow-2xl space-y-4"
+        className="w-full max-w-lg rounded-lg border border-strong bg-surface p-6 shadow-2xl space-y-4"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-start justify-between gap-4 border-b border-white/10 pb-3">
+        <div className="flex items-start justify-between gap-4 border-b border-subtle pb-3">
           <div className="space-y-1">
-            <div className="flex items-center gap-2 text-[#D4AF37]">
+            <div className="flex items-center gap-2 text-accent">
               <QrCode className="h-4 w-4 shrink-0" />
               <span className="font-mono text-[11px] uppercase tracking-wider">Pi QR Code Search</span>
             </div>
-            <h2 id="qr-scanner-modal-title" className="font-display text-lg font-semibold text-[#F1F3F7]">
+            <h2 id="qr-scanner-modal-title" className="font-display text-lg font-semibold text-ink">
               Scan Pi Wallet or Payment Request QR
             </h2>
-            <p className="text-xs text-[#9AA3B5]">
+            <p className="text-xs text-ink-muted">
               Point your camera at a physical Pi wallet address or payment request QR code, or upload a QR image to filter transactions.
             </p>
           </div>
@@ -255,13 +255,13 @@ export function QrScannerModal({
             type="button"
             aria-label="Close QR scanner"
             onClick={onClose}
-            className="rounded-md p-1.5 text-[#9AA3B5] hover:bg-white/5 hover:text-[#F1F3F7] cursor-pointer"
+            className="rounded-md p-1.5 text-ink-muted hover:bg-surface-hover hover:text-ink cursor-pointer"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="relative overflow-hidden rounded-md border border-white/10 bg-[#0B0D12]">
+        <div className="relative overflow-hidden rounded-md border border-subtle bg-surface-alt">
           <video
             ref={videoRef}
             playsInline
@@ -270,13 +270,13 @@ export function QrScannerModal({
           />
           {cameraStatus === 'active' && (
             <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-              <div className="h-36 w-36 rounded-md border-2 border-[#D4AF37]/80 shadow-[0_0_0_9999px_rgba(11,13,18,0.45)]" />
+              <div className="h-36 w-36 rounded-md border-2 border-accent/80 shadow-[0_0_0_9999px_rgba(11,13,18,0.45)]" />
             </div>
           )}
           {cameraStatus !== 'active' && (
             <div className="flex h-44 flex-col items-center justify-center gap-2 px-6 text-center">
-              <Camera className="h-7 w-7 text-[#7E8799]" />
-              <div className="text-xs text-[#A3ACBE]">
+              <Camera className="h-7 w-7 text-ink-muted" />
+              <div className="text-xs text-ink-2">
                 {cameraStatus === 'starting' ? 'Initializing camera scanner...' : 'Camera scanner offline'}
               </div>
             </div>
@@ -285,14 +285,14 @@ export function QrScannerModal({
         </div>
 
         {cameraError && (
-          <div className="rounded-md border border-amber-500/35 bg-amber-500/10 p-3 text-xs text-amber-200">
+          <div className="rounded-md border border-warn-border bg-warn-soft p-3 text-xs text-warn">
             {cameraError}
           </div>
         )}
 
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between rounded-md border border-white/10 bg-[#0B0D12] p-3">
-          <div className="text-xs text-[#A3ACBE]">Have a screenshot or QR image file?</div>
-          <label className="inline-flex items-center justify-center gap-2 rounded-md border border-[#D4AF37]/40 bg-[#D4AF37]/10 px-3.5 py-2 text-xs font-semibold text-[#D4AF37] hover:bg-[#D4AF37] hover:text-[#0B0D12] transition-colors whitespace-nowrap shrink-0 cursor-pointer">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between rounded-md border border-subtle bg-surface-alt p-3">
+          <div className="text-xs text-ink-2">Have a screenshot or QR image file?</div>
+          <label className="inline-flex items-center justify-center gap-2 rounded-md border border-accent/40 bg-accent-soft px-3.5 py-2 text-xs font-semibold text-accent hover:bg-accent-fill hover:text-[#0B0D12] transition-colors whitespace-nowrap shrink-0 cursor-pointer">
             <Upload className="h-3.5 w-3.5 shrink-0" />
             <span>Upload QR Image</span>
             <input
@@ -305,7 +305,7 @@ export function QrScannerModal({
         </div>
 
         <form onSubmit={handleManualSubmit} className="space-y-2">
-          <label className="block text-[11px] font-medium text-[#9AA3B5]">
+          <label className="block text-[11px] font-medium text-ink-muted">
             Or paste a Pi URI / wallet address / payment request payload
           </label>
           <div className="flex gap-2">
@@ -314,12 +314,12 @@ export function QrScannerModal({
               value={manualPayload}
               onChange={(e) => setManualPayload(e.target.value)}
               placeholder="pi://pay?recipient=GB7... or txid"
-              className="flex-1 rounded-md border border-white/15 bg-[#0B0D12] px-3 py-2 font-mono text-xs text-[#F1F3F7] placeholder:text-[#7E8799] focus:border-[#D4AF37] focus:outline-none"
+              className="flex-1 min-h-[42px] rounded-md border border-strong bg-surface-alt px-3 py-2 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
             />
             <button
               type="submit"
               disabled={!manualPayload.trim()}
-              className="rounded-md bg-[#D4AF37] px-4 py-2 text-xs font-semibold text-[#0B0D12] hover:bg-[#E5C158] whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              className="rounded-md bg-accent-fill px-4 py-2 text-xs font-semibold text-[#0B0D12] hover:bg-accent-fill-hover whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >
               Apply Code
             </button>

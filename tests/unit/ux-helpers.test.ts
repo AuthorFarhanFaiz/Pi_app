@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { ApiError } from '../../src/lib/api.ts';
-import { formatUserError } from '../../src/lib/errors.ts';
+import { formatUserError, formatWebAuthnBrowserError } from '../../src/lib/errors.ts';
 import {
   formatDateTime,
   formatInteger,
@@ -11,8 +11,29 @@ import {
   humanizeStatus,
 } from '../../src/lib/format.ts';
 import { parsePathToRoute, routeToPath } from '../../src/lib/router.ts';
+import {
+  applyThemeToDocument,
+  getInitialTheme,
+  THEME_STORAGE_KEY,
+} from '../../src/lib/theme.tsx';
 
-describe('UX Formatting, Error Translation & Friendly Route Aliases', () => {
+const originalWindow = (globalThis as { window?: unknown }).window;
+const originalDocument = (globalThis as { document?: unknown }).document;
+
+afterEach(() => {
+  if (originalWindow === undefined) {
+    delete (globalThis as { window?: unknown }).window;
+  } else {
+    (globalThis as { window?: unknown }).window = originalWindow;
+  }
+  if (originalDocument === undefined) {
+    delete (globalThis as { document?: unknown }).document;
+  } else {
+    (globalThis as { document?: unknown }).document = originalDocument;
+  }
+});
+
+describe('UX Formatting, Error Translation, Theme & Friendly Route Aliases', () => {
   it('formats Pi amounts cleanly with locale grouping and 2-4 decimals', () => {
     expect(formatPi(0)).toBe('0.00 Pi');
     expect(formatPi(12.5)).toContain('12.50 Pi');
@@ -39,7 +60,7 @@ describe('UX Formatting, Error Translation & Friendly Route Aliases', () => {
     expect(humanizeNetworkMode('testnet_live')).toBe('Pi Testnet (Live Portal)');
   });
 
-  it('translates known API error codes to helpful user guidance', () => {
+  it('translates known API error codes and browser WebAuthn exceptions to helpful user guidance', () => {
     const authErr = new ApiError('INVALID_CREDENTIALS', { status: 401, code: 'INVALID_CREDENTIALS' });
     expect(formatUserError(authErr)).toContain('email or password');
 
@@ -47,6 +68,54 @@ describe('UX Formatting, Error Translation & Friendly Route Aliases', () => {
     expect(formatUserError(stepUpErr)).toContain('100 Pi');
 
     expect(formatUserError(new Error('Failed to fetch'))).toContain('Network connection interrupted');
+
+    expect(formatWebAuthnBrowserError({ name: 'NotAllowedError' })).toContain('cancelled or timed out');
+    expect(formatWebAuthnBrowserError({ name: 'NotSupportedError' })).toContain('does not support WebAuthn');
+    expect(formatWebAuthnBrowserError({ name: 'SecurityError' })).toContain('testnet.pi-trade-connect.site');
+    expect(formatWebAuthnBrowserError({ name: 'InvalidStateError' })).toContain('already has a matching passkey');
+  });
+
+  it('resolves initial theme (Light Paper default) and toggles document root class cleanly', () => {
+    expect(THEME_STORAGE_KEY).toBe('ptc_theme');
+    expect(getInitialTheme()).toBe('light');
+
+    const storageMap = new Map<string, string>();
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (k: string) => storageMap.get(k) ?? null,
+      },
+      matchMedia: () => ({ matches: false }),
+    };
+    expect(getInitialTheme()).toBe('light');
+
+    storageMap.set(THEME_STORAGE_KEY, 'dark');
+    expect(getInitialTheme()).toBe('dark');
+
+    storageMap.clear();
+    (globalThis as { window?: unknown }).window = {
+      localStorage: { getItem: () => null },
+      matchMedia: () => ({ matches: true }),
+    };
+    expect(getInitialTheme()).toBe('dark');
+
+    const classSet = new Set<string>();
+    const docStyle = { colorScheme: '' };
+    (globalThis as { document?: unknown }).document = {
+      documentElement: {
+        classList: {
+          add: (c: string) => classSet.add(c),
+          remove: (c: string) => classSet.delete(c),
+        },
+        style: docStyle,
+      },
+    };
+    applyThemeToDocument('dark');
+    expect(classSet.has('dark')).toBe(true);
+    expect(docStyle.colorScheme).toBe('dark');
+
+    applyThemeToDocument('light');
+    expect(classSet.has('dark')).toBe(false);
+    expect(docStyle.colorScheme).toBe('light');
   });
 
   it('supports friendly shopper, merchant, and category query routes', () => {

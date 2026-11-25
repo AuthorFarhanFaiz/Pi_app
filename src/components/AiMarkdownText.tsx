@@ -1,108 +1,103 @@
-import type { ReactNode } from 'react';
+import React from 'react';
 
-/**
- * Renders lightweight markdown-style replies (headings, bullet lists, numbered steps,
- * inline **bold**, and `code`) into pure React JSX without any innerHTML injection.
- */
-function renderInlineSegments(text: string, keyPrefix: string): ReactNode[] {
-  const parts = text.split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
-  return parts.map((part, idx) => {
-    const key = `${keyPrefix}-${idx}`;
-    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
-      return (
-        <strong key={key} className="font-semibold text-[#F1F3F7]">
-          {part.slice(2, -2)}
+interface AiMarkdownTextProps {
+  text: string;
+}
+
+function renderInlineFormatting(line: string, keyPrefix: string): React.ReactNode[] {
+  const parts: React.ReactNode[] = [];
+  const tokenRegex = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let idx = 0;
+
+  while ((match = tokenRegex.exec(line)) !== null) {
+    if (match.index > lastIndex) {
+      parts.push(line.slice(lastIndex, match.index));
+    }
+    const token = match[0];
+    if (token.startsWith('**') && token.endsWith('**')) {
+      parts.push(
+        <strong key={`${keyPrefix}-b-${idx}`} className="font-semibold text-ink">
+          {token.slice(2, -2)}
         </strong>
       );
-    }
-    if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
-      return (
+    } else if (token.startsWith('`') && token.endsWith('`')) {
+      parts.push(
         <code
-          key={key}
-          className="rounded border border-white/10 bg-[#0B0D12] px-1.5 py-0.5 font-mono text-[12px] text-[#D4AF37]"
+          key={`${keyPrefix}-c-${idx}`}
+          className="rounded border border-subtle bg-surface-alt px-1.5 py-0.5 font-mono text-[11px] text-accent"
         >
-          {part.slice(1, -1)}
+          {token.slice(1, -1)}
         </code>
       );
     }
-    return <span key={key}>{part}</span>;
-  });
+    idx += 1;
+    lastIndex = match.index + token.length;
+  }
+
+  if (lastIndex < line.length) {
+    parts.push(line.slice(lastIndex));
+  }
+
+  return parts;
 }
 
-export function AiMarkdownText({ content }: { content: string }) {
-  const lines = content.split(/\r?\n/);
-  const blocks: ReactNode[] = [];
-  let listItems: Array<{ ordered: boolean; text: string }> = [];
+export function AiMarkdownText({ text }: AiMarkdownTextProps) {
+  const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
+  const blocks: React.ReactNode[] = [];
+  let listItems: string[] = [];
 
   const flushList = (keyBase: string) => {
     if (listItems.length === 0) return;
-    const isOrdered = listItems[0].ordered;
-    if (isOrdered) {
-      blocks.push(
-        <ol key={`${keyBase}-ol`} className="list-decimal pl-5 space-y-1.5 text-sm text-[#D1D7E3]">
-          {listItems.map((item, idx) => (
-            <li key={`${keyBase}-li-${idx}`} className="leading-relaxed">
-              {renderInlineSegments(item.text, `${keyBase}-oli-${idx}`)}
-            </li>
-          ))}
-        </ol>
-      );
-    } else {
-      blocks.push(
-        <ul key={`${keyBase}-ul`} className="list-disc pl-5 space-y-1.5 text-sm text-[#D1D7E3]">
-          {listItems.map((item, idx) => (
-            <li key={`${keyBase}-li-${idx}`} className="leading-relaxed">
-              {renderInlineSegments(item.text, `${keyBase}-uli-${idx}`)}
-            </li>
-          ))}
-        </ul>
-      );
-    }
+    blocks.push(
+      <ul key={`ul-${keyBase}`} className="list-disc pl-5 space-y-1 text-ink-2">
+        {listItems.map((item, idx) => (
+          <li key={`li-${keyBase}-${idx}`} className="leading-relaxed">
+            {renderInlineFormatting(item, `${keyBase}-${idx}`)}
+          </li>
+        ))}
+      </ul>
+    );
     listItems = [];
   };
 
-  lines.forEach((rawLine, index) => {
-    const line = rawLine.trim();
-    if (!line) {
-      flushList(`blk-${index}`);
+  lines.forEach((rawLine, lineIdx) => {
+    const line = rawLine.trimEnd();
+    const trimmed = line.trim();
+
+    if (/^[-*•]\s+/.test(trimmed) || /^\d+\.\s+/.test(trimmed)) {
+      const cleaned = trimmed.replace(/^([-*•]|\d+\.)\s+/, '');
+      listItems.push(cleaned);
       return;
     }
 
-    const bulletMatch = line.match(/^[-*•]\s+(.+)$/);
-    const orderedMatch = line.match(/^\d+[.)]\s+(.+)$/);
-    const headingMatch = line.match(/^#{1,3}\s+(.+)$/);
+    flushList(String(lineIdx));
 
+    if (!trimmed) {
+      blocks.push(<div key={`sp-${lineIdx}`} className="h-1.5" />);
+      return;
+    }
+
+    const headingMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
     if (headingMatch) {
-      flushList(`blk-${index}`);
+      const headingText = headingMatch[2];
       blocks.push(
-        <div key={`h-${index}`} className="font-display text-sm font-semibold text-[#F1F3F7] pt-1">
-          {renderInlineSegments(headingMatch[1], `hd-${index}`)}
+        <div key={`h-${lineIdx}`} className="font-display text-sm font-semibold text-accent pt-1">
+          {renderInlineFormatting(headingText, `h-${lineIdx}`)}
         </div>
       );
       return;
     }
 
-    if (bulletMatch) {
-      if (listItems.length > 0 && listItems[0].ordered) flushList(`blk-${index}`);
-      listItems.push({ ordered: false, text: bulletMatch[1] });
-      return;
-    }
-
-    if (orderedMatch) {
-      if (listItems.length > 0 && !listItems[0].ordered) flushList(`blk-${index}`);
-      listItems.push({ ordered: true, text: orderedMatch[1] });
-      return;
-    }
-
-    flushList(`blk-${index}`);
     blocks.push(
-      <p key={`p-${index}`} className="text-sm leading-relaxed text-[#D1D7E3]">
-        {renderInlineSegments(line, `pseg-${index}`)}
+      <p key={`p-${lineIdx}`} className="leading-relaxed text-ink">
+        {renderInlineFormatting(trimmed, `p-${lineIdx}`)}
       </p>
     );
   });
 
   flushList('end');
 
-  return <div className="space-y-2.5">{blocks}</div>;
+  return <div className="space-y-1.5 text-sm break-words">{blocks}</div>;
 }
