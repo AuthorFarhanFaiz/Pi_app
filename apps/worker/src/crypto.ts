@@ -581,17 +581,50 @@ export function isPlaceholderSecretValue(value: string | undefined | null): bool
   );
 }
 
+export function isMissingSchemaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /no such (?:column|table):/i.test(msg);
+}
+
 async function getEncryptionKeyCandidatesAsync(
   env: Record<string, unknown>
 ): Promise<{ primary: Uint8Array; fallbacks: Uint8Array[] }> {
   const str = (k: string) => (typeof env[k] === 'string' ? (env[k] as string).trim() : '');
+  const processNodeEnv =
+    typeof globalThis !== 'undefined' &&
+    typeof (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NODE_ENV === 'string'
+      ? (globalThis as { process?: { env?: Record<string, string | undefined> } }).process!.env!.NODE_ENV!.trim().toLowerCase()
+      : '';
+  const envEnvironment = str('ENVIRONMENT').toLowerCase() || str('NODE_ENV').toLowerCase() || processNodeEnv;
+  const isProductionCrypto = envEnvironment ? envEnvironment === 'production' : true;
+
   const dedicated = str('CREDENTIAL_ENCRYPTION_KEY');
-  const hasDedicated = Boolean(dedicated && !isPlaceholderSecretValue(dedicated));
+  const hasValidDedicated = Boolean(
+    dedicated && dedicated.length >= 16 && !isPlaceholderSecretValue(dedicated)
+  );
 
   const legacyList = str('CREDENTIAL_ENCRYPTION_LEGACY_KEYS')
     .split(',')
     .map((k) => k.trim())
     .filter((k) => Boolean(k) && !isPlaceholderSecretValue(k));
+
+  const deriveDedicated = (raw: string) => sha256BytesAsync(`ptc:cred-enc:v1:${raw}`);
+  const deriveLegacy = (raw: string) => sha256BytesAsync(raw);
+
+  if (isProductionCrypto) {
+    if (!hasValidDedicated) {
+      throw new Error(
+        'CREDENTIAL_ENCRYPTION_KEY_REQUIRED: CREDENTIAL_ENCRYPTION_KEY (minimum 16 characters) must be configured in production.'
+      );
+    }
+    const primary = await deriveDedicated(dedicated);
+    const fallbacks: Uint8Array[] = [];
+    for (const lk of legacyList) {
+      fallbacks.push(await deriveDedicated(lk));
+      fallbacks.push(await deriveLegacy(lk));
+    }
+    return { primary, fallbacks };
+  }
 
   const legacySecretFallbacks = [
     str('WEBHOOK_SIGNING_SECRET'),
@@ -600,10 +633,7 @@ async function getEncryptionKeyCandidatesAsync(
     'ptc-dev-webhook-cipher-key',
   ].filter((v) => Boolean(v) && !isPlaceholderSecretValue(v));
 
-  const deriveDedicated = (raw: string) => sha256BytesAsync(`ptc:cred-enc:v1:${raw}`);
-  const deriveLegacy = (raw: string) => sha256BytesAsync(raw);
-
-  const primary = hasDedicated
+  const primary = hasValidDedicated
     ? await deriveDedicated(dedicated)
     : await deriveLegacy(legacySecretFallbacks[0] || 'ptc-dev-webhook-cipher-key');
 

@@ -9,6 +9,7 @@ import {
   resolveEffectivePiMode,
   type WorkerRuntimeConfig,
 } from './config.ts';
+import { isMissingSchemaError } from './crypto.ts';
 import { WorkerPiNetworkClient } from './pi-client.ts';
 import {
   applyNoStoreHeaders,
@@ -56,6 +57,7 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
   app.use(
     '*',
     secureHeaders({
+      crossOriginOpenerPolicy: 'same-origin-allow-popups',
       referrerPolicy: 'strict-origin-when-cross-origin',
       permissionsPolicy: {
         camera: ['self'],
@@ -247,16 +249,38 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
 
   app.onError((err, c) => {
     const cfg = c.get('runtimeConfig');
+    const requestId = c.get('requestId');
     logStructured('error', 'unhandled_worker_error', {
-      requestId: c.get('requestId'),
+      requestId,
       path: c.req.path,
       method: c.req.method,
       message: err.message,
     });
+    if (isMissingSchemaError(err)) {
+      return c.json(
+        {
+          error: 'DATABASE_MIGRATION_REQUIRED',
+          requestId,
+          message:
+            'Database schema update (migration 0011) is pending on this environment. Run Cloudflare D1 migrations to restore full functionality.',
+        },
+        503
+      );
+    }
+    if (err.message.includes('CREDENTIAL_ENCRYPTION_KEY_REQUIRED')) {
+      return c.json(
+        {
+          error: 'SECURITY_CONFIGURATION_INCOMPLETE',
+          requestId,
+          message: 'Server credential encryption configuration is incomplete.',
+        },
+        503
+      );
+    }
     return c.json(
       {
         error: 'INTERNAL_SERVER_ERROR',
-        requestId: c.get('requestId'),
+        requestId,
         message: cfg?.isProduction ? 'An unexpected error occurred' : err.message,
       },
       500

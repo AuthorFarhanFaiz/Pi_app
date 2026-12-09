@@ -14,6 +14,7 @@ export interface RuntimeConfig {
   cookieSecret: string;
   webhookSigningSecret: string;
   credentialEncryptionKeyConfigured: boolean;
+  securitySecretsReady: boolean;
   allowedOrigins: string[];
   webauthnOrigin: string | null;
   webauthnRpId: string | null;
@@ -198,6 +199,11 @@ export function loadRuntimeConfig(env: Record<string, string | undefined> = proc
 
   const piApiBaseUrl = (env.PI_API_BASE_URL?.trim() || OFFICIAL_PI_API_BASE_URL).replace(/\/+$/, '');
 
+  const hasValidSecret = (raw: string) => Boolean(raw && raw.length >= 32 && !isPlaceholderSecretValue(raw));
+  const rawSecretSet = [rawSession, rawCookie, rawWebhook, rawCredKey];
+  const securitySecretsReady =
+    !isProduction || (rawSecretSet.every(hasValidSecret) && new Set(rawSecretSet).size === 4);
+
   return {
     nodeEnv,
     isProduction,
@@ -208,6 +214,7 @@ export function loadRuntimeConfig(env: Record<string, string | undefined> = proc
     cookieSecret,
     webhookSigningSecret,
     credentialEncryptionKeyConfigured: Boolean(rawCredKey && !isPlaceholderSecretValue(rawCredKey)),
+    securitySecretsReady,
     allowedOrigins: Array.from(originSet),
     webauthnOrigin,
     webauthnRpId,

@@ -18,6 +18,7 @@ import {
   generateId,
   generateOpaqueToken,
   hmacSha256HexAsync,
+  isMissingSchemaError,
   sha256HexAsync,
   timingSafeStringEqualAsync,
   uint8ArrayToBase64,
@@ -28,11 +29,18 @@ import {
   createRateLimiter,
   generateSessionCsrfTokenAsync,
   getClientIp,
+  logStructured,
   requireAuth,
   setSessionCookie,
   writeAuditLog,
 } from '../security.ts';
 import type { WorkerEnv, WorkerVariables } from '../types.ts';
+
+function parseSqliteUtcMs(ts: string | null | undefined): number {
+  if (!ts) return NaN;
+  if (ts.includes('T')) return new Date(ts).getTime();
+  return new Date(`${ts.replace(' ', 'T')}Z`).getTime();
+}
 
 function safeParseTransports(raw: string | null | undefined): AuthenticatorTransport[] {
   if (!raw) return [];
@@ -228,6 +236,13 @@ export function createWebAuthnRoutes() {
 
   app.post('/register/options', webauthnLimiter, requireAuth, async (c) => {
     try {
+      const cfg = c.get('runtimeConfig');
+      if (cfg.isProduction && !cfg.securitySecretsReady) {
+        return c.json(
+          { error: 'SECURITY_CONFIGURATION_INCOMPLETE', message: 'Server security secrets are incomplete.' },
+          503
+        );
+      }
       const db = c.env.DB;
       const auth = c.get('auth')!;
       const existingRes = await db
@@ -504,6 +519,12 @@ export function createWebAuthnRoutes() {
 
     const db = c.env.DB;
     const cfg = c.get('runtimeConfig');
+    if (cfg.isProduction && !cfg.securitySecretsReady) {
+      return c.json(
+        { error: 'SECURITY_CONFIGURATION_INCOMPLETE', message: 'Server security secrets are incomplete.' },
+        503
+      );
+    }
     const ip = getClientIp(c.req.raw.headers);
 
     type CredJoinRow = {
@@ -530,7 +551,50 @@ export function createWebAuthnRoutes() {
       merchant_id: string | null;
     };
 
+    const fetchCredRow = async (
+      whereSql: string,
+      params: unknown[]
+    ): Promise<{ row: CredJoinRow | null; pre0011: boolean }> => {
+      try {
+        const row = await db
+          .prepare(
+            `SELECT wc.*, u.email, u.full_name, u.role, u.status, u.locked_until, u.email_verified,
+                    u.mfa_enabled, u.mfa_secret, u.mfa_last_used_step, u.mfa_recovery_codes_json,
+                    u.pi_uid, u.pi_username, u.pi_wallet_address, (u.password_hash IS NOT NULL AND u.password_hash != '') as has_password,
+                    m.id as merchant_id
+             FROM webauthn_credentials wc
+             JOIN users u ON u.id = wc.user_id
+             LEFT JOIN merchants m ON m.user_id = u.id
+             WHERE ${whereSql}`
+          )
+          .bind(...params)
+          .first<CredJoinRow>();
+        return { row: row ?? null, pre0011: false };
+      } catch (err) {
+        if (!isMissingSchemaError(err)) throw err;
+        logStructured('warn', 'd1_pre_0011_fallback', { route: 'webauthn_login_verify', message: err instanceof Error ? err.message : String(err) });
+        const row = await db
+          .prepare(
+            `SELECT wc.*, u.email, u.full_name, u.role, u.status, u.locked_until, u.email_verified,
+                    u.mfa_enabled, u.mfa_secret,
+                    u.pi_uid, u.pi_username, u.pi_wallet_address, (u.password_hash IS NOT NULL AND u.password_hash != '') as has_password,
+                    m.id as merchant_id
+             FROM webauthn_credentials wc
+             JOIN users u ON u.id = wc.user_id
+             LEFT JOIN merchants m ON m.user_id = u.id
+             WHERE ${whereSql}`
+          )
+          .bind(...params)
+          .first<Omit<CredJoinRow, 'mfa_last_used_step' | 'mfa_recovery_codes_json'>>();
+        return {
+          row: row ? { ...row, mfa_last_used_step: null, mfa_recovery_codes_json: null } : null,
+          pre0011: true,
+        };
+      }
+    };
+
     let credRow: CredJoinRow | null = null;
+    let pre0011Schema = false;
     let newCounterToSave: number | null = null;
 
     if (parsed.data.mfaChallengeToken) {
@@ -558,19 +622,9 @@ export function createWebAuthnRoutes() {
         );
       }
 
-      credRow = await db
-        .prepare(
-          `SELECT wc.*, u.email, u.full_name, u.role, u.status, u.locked_until, u.email_verified,
-                  u.mfa_enabled, u.mfa_secret, u.mfa_last_used_step, u.mfa_recovery_codes_json,
-                  u.pi_uid, u.pi_username, u.pi_wallet_address, (u.password_hash IS NOT NULL AND u.password_hash != '') as has_password,
-                  m.id as merchant_id
-           FROM webauthn_credentials wc
-           JOIN users u ON u.id = wc.user_id
-           LEFT JOIN merchants m ON m.user_id = u.id
-           WHERE wc.id = ? AND wc.user_id = ?`
-        )
-        .bind(mfaTicket.credId, mfaTicket.userId)
-        .first<CredJoinRow>();
+      const fetched = await fetchCredRow('wc.id = ? AND wc.user_id = ?', [mfaTicket.credId, mfaTicket.userId]);
+      credRow = fetched.row;
+      pre0011Schema = fetched.pre0011;
 
       if (!credRow || credRow.status !== 'ACTIVE') {
         return c.json({ error: 'INVALID_WEBAUTHN_CREDENTIAL', message: 'Biometric passkey not recognized.' }, 401);
@@ -607,25 +661,15 @@ export function createWebAuthnRoutes() {
       }
       await db.prepare('DELETE FROM webauthn_challenges WHERE id = ?').bind(chal.id).run();
 
-      credRow = await db
-        .prepare(
-          `SELECT wc.*, u.email, u.full_name, u.role, u.status, u.locked_until, u.email_verified,
-                  u.mfa_enabled, u.mfa_secret, u.mfa_last_used_step, u.mfa_recovery_codes_json,
-                  u.pi_uid, u.pi_username, u.pi_wallet_address, (u.password_hash IS NOT NULL AND u.password_hash != '') as has_password,
-                  m.id as merchant_id
-           FROM webauthn_credentials wc
-           JOIN users u ON u.id = wc.user_id
-           LEFT JOIN merchants m ON m.user_id = u.id
-           WHERE wc.credential_id = ?`
-        )
-        .bind(incomingCredId)
-        .first<CredJoinRow>();
+      const fetchedByCred = await fetchCredRow('wc.credential_id = ?', [incomingCredId]);
+      credRow = fetchedByCred.row;
+      pre0011Schema = pre0011Schema || fetchedByCred.pre0011;
 
       if (!credRow || credRow.status !== 'ACTIVE' || (chal.user_id && chal.user_id !== credRow.user_id)) {
         return c.json({ error: 'INVALID_WEBAUTHN_CREDENTIAL', message: 'No matching active passkey found on this account.' }, 401);
       }
 
-      if (credRow.locked_until && new Date(credRow.locked_until).getTime() > Date.now()) {
+      if (credRow.locked_until && parseSqliteUtcMs(credRow.locked_until) > Date.now()) {
         return c.json(
           {
             error: 'ACCOUNT_TEMPORARILY_LOCKED',
@@ -670,7 +714,7 @@ export function createWebAuthnRoutes() {
       }
     }
 
-    if (credRow.locked_until && new Date(credRow.locked_until).getTime() > Date.now()) {
+    if (credRow.locked_until && parseSqliteUtcMs(credRow.locked_until) > Date.now()) {
       return c.json(
         {
           error: 'ACCOUNT_TEMPORARILY_LOCKED',
@@ -742,37 +786,12 @@ export function createWebAuthnRoutes() {
       const csrfToken = await generateSessionCsrfTokenAsync(sessionId, cfg.sessionSecret);
       const tokenHash = await sha256HexAsync(sessionToken);
 
-      const statements: D1PreparedStatement[] = [];
-      if (newCounterToSave !== null) {
-        statements.push(
-          db
-            .prepare("UPDATE webauthn_credentials SET counter = ?, last_used_at = datetime('now') WHERE id = ?")
-            .bind(newCounterToSave, credRow.id)
-        );
-      }
-      if (updatedMfaStep !== null) {
-        statements.push(
-          db
-            .prepare("UPDATE users SET mfa_last_used_step = ?, updated_at = datetime('now') WHERE id = ?")
-            .bind(updatedMfaStep, credRow.user_id)
-        );
-      }
-      if (updatedRecoveryJson !== null) {
-        statements.push(
-          db
-            .prepare("UPDATE users SET mfa_recovery_codes_json = ?, updated_at = datetime('now') WHERE id = ?")
-            .bind(updatedRecoveryJson, credRow.user_id)
-        );
-      }
-
-      statements.push(
-        db
-          .prepare(
-            `INSERT INTO sessions (id, user_id, token_hash, csrf_token, ip_address, user_agent, webauthn_verified_at, last_activity_at, expires_at)
-             VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'), datetime('now', '+7 days'))`
-          )
-          .bind(sessionId, credRow.user_id, tokenHash, csrfToken, ip, c.req.header('user-agent') || null)
-      );
+      const sessionStmt = db
+        .prepare(
+          `INSERT INTO sessions (id, user_id, token_hash, csrf_token, ip_address, user_agent, webauthn_verified_at, last_activity_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'), datetime('now', '+7 days'))`
+        )
+        .bind(sessionId, credRow.user_id, tokenHash, csrfToken, ip, c.req.header('user-agent') || null);
 
       const auditStmt = await buildAuditInsertStatement(db, {
         actorUserId: credRow.user_id,
@@ -784,9 +803,42 @@ export function createWebAuthnRoutes() {
         metadata: { credentialId: credRow.id, recoveryCodeUsed: updatedRecoveryJson !== null },
         ipAddress: ip,
       });
-      statements.push(auditStmt.statement);
 
-      await db.batch(statements);
+      const buildBatch = (useLegacySchema: boolean): D1PreparedStatement[] => {
+        const stmts: D1PreparedStatement[] = [];
+        if (newCounterToSave !== null) {
+          stmts.push(
+            db
+              .prepare("UPDATE webauthn_credentials SET counter = ?, last_used_at = datetime('now') WHERE id = ?")
+              .bind(newCounterToSave, credRow!.id)
+          );
+        }
+        if (!useLegacySchema) {
+          if (updatedMfaStep !== null) {
+            stmts.push(
+              db
+                .prepare("UPDATE users SET mfa_last_used_step = ?, updated_at = datetime('now') WHERE id = ?")
+                .bind(updatedMfaStep, credRow!.user_id)
+            );
+          }
+          if (updatedRecoveryJson !== null) {
+            stmts.push(
+              db
+                .prepare("UPDATE users SET mfa_recovery_codes_json = ?, updated_at = datetime('now') WHERE id = ?")
+                .bind(updatedRecoveryJson, credRow!.user_id)
+            );
+          }
+        }
+        stmts.push(sessionStmt, auditStmt.statement);
+        return stmts;
+      };
+
+      try {
+        await db.batch(buildBatch(pre0011Schema));
+      } catch (batchErr) {
+        if (!isMissingSchemaError(batchErr)) throw batchErr;
+        await db.batch(buildBatch(true));
+      }
       setSessionCookie(c, sessionToken, cfg.isProduction);
 
       return c.json({

@@ -25,6 +25,12 @@ import { normalizePublicEmail, UserRole } from '../../../../packages/shared/src/
 import { createRateLimiter, generateSessionCsrfToken, requireAuth, writeAuditLog } from '../middleware/security.ts';
 import { loadRuntimeConfig } from '../config/env.ts';
 
+function parseSqliteUtcMs(ts: string | null | undefined): number {
+  if (!ts) return NaN;
+  if (ts.includes('T')) return new Date(ts).getTime();
+  return new Date(`${ts.replace(' ', 'T')}Z`).getTime();
+}
+
 function safeParseTransports(raw: string | null | undefined): AuthenticatorTransport[] {
   if (!raw) return [];
   try {
@@ -147,7 +153,7 @@ export function createWebAuthnRouter(db: Database.Database): Router {
         .prepare('SELECT webauthn_verified_at FROM sessions WHERE id = ?')
         .get(req.auth!.sessionId) as { webauthn_verified_at: string | null } | undefined;
       if (sess?.webauthn_verified_at) {
-        const verifiedMs = new Date(`${sess.webauthn_verified_at.replace(' ', 'T')}Z`).getTime();
+        const verifiedMs = parseSqliteUtcMs(sess.webauthn_verified_at);
         const validUntilMs = verifiedMs + 15 * 60 * 1000;
         if (Number.isFinite(verifiedMs) && validUntilMs > Date.now()) {
           stepUpActive = true;
@@ -515,7 +521,7 @@ export function createWebAuthnRouter(db: Database.Database): Router {
         return res.status(401).json({ error: 'INVALID_WEBAUTHN_CREDENTIAL', message: 'No matching active passkey found on this account.' });
       }
 
-      if (credRow.locked_until && new Date(credRow.locked_until).getTime() > Date.now()) {
+      if (credRow.locked_until && parseSqliteUtcMs(credRow.locked_until) > Date.now()) {
         return res.status(429).json({
           error: 'ACCOUNT_TEMPORARILY_LOCKED',
           message: 'Too many failed attempts. Please wait 15 minutes before trying again.',
@@ -551,7 +557,7 @@ export function createWebAuthnRouter(db: Database.Database): Router {
       }
     }
 
-    if (credRow.locked_until && new Date(credRow.locked_until).getTime() > Date.now()) {
+    if (credRow.locked_until && parseSqliteUtcMs(credRow.locked_until) > Date.now()) {
       return res.status(429).json({
         error: 'ACCOUNT_TEMPORARILY_LOCKED',
         message: 'Too many failed attempts. Please wait 15 minutes before trying again.',

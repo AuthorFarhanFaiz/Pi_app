@@ -127,6 +127,8 @@ export function AuthRegisterPage({
   const [biometricBusy, setBiometricBusy] = useState(false);
   const [passkeyMfaToken, setPasskeyMfaToken] = useState('');
   const [passkeyMfaCode, setPasskeyMfaCode] = useState('');
+  const [piSdkMfaToken, setPiSdkMfaToken] = useState('');
+  const [piSdkMfaCode, setPiSdkMfaCode] = useState('');
 
   // Signed-in account management state
   const [webauthnCreds, setWebauthnCreds] = useState<
@@ -317,17 +319,20 @@ export function AuthRegisterPage({
         requested: boolean;
         message: string;
         resetTokenPreview?: string;
+        emailDeliveryConfigured?: boolean;
       }>('/api/v1/auth/forgot-password', {
         method: 'POST',
         body: JSON.stringify({ email: forgotEmail.trim() }),
       });
-      setForgotSentMsg(
-        res.resetTokenPreview
-          ? `${res.message} Sandbox preview reset code populated below.`
-          : res.message
-      );
       if (res.resetTokenPreview) {
+        setForgotSentMsg(`${res.message} Sandbox preview reset code populated below.`);
         setResetTokenInput(res.resetTokenPreview);
+      } else if (res.emailDeliveryConfigured === false) {
+        setForgotSentMsg(
+          `${res.message} Note: outbound SMTP email delivery is not configured on this Testnet server, so reset emails are not dispatched automatically.`
+        );
+      } else {
+        setForgotSentMsg(res.message);
       }
     } catch (err) {
       setError(formatUserError(err));
@@ -381,13 +386,13 @@ export function AuthRegisterPage({
     try {
       const cfg = publicConfig ?? (await fetchPublicPiConfig());
 
-      // Inside Pi Browser WebView, verify natively via Pi.authenticate
+      // Inside Pi Browser WebView, authenticate natively via Pi.authenticate and create a real session
       const pi = getWindowPi();
       if (pi && typeof pi.authenticate === 'function') {
         setBusy(true);
         try {
           ensurePiSdkInitialized(cfg);
-          const authRes = await pi.authenticate(['username']);
+          const authRes = await pi.authenticate(['username', 'wallet_address']);
           if (!authRes?.accessToken) {
             throw new Error('Pi Network authentication did not return an access token.');
           }
@@ -409,16 +414,34 @@ export function AuthRegisterPage({
               method: 'POST',
               body: JSON.stringify({ accessToken: authRes.accessToken }),
             }
-          ).catch(async () => {
-            // Fall back to standard OAuth callback start flow when sdk-login route is absent
-            return null;
-          });
+          );
           if (verified?.user) {
             setCsrfToken(verified.csrfToken);
             onAuthChange(verified.user);
-            onNavigate('listings');
+            if (verified.user.role === 'ADMIN' || verified.user.role === 'SUPER_ADMIN') {
+              onNavigate('admin');
+            } else if (verified.user.role === 'MERCHANT') {
+              onNavigate('merchant-dashboard');
+            } else {
+              onNavigate('listings');
+            }
             return;
           }
+        } catch (sdkErr) {
+          if (
+            mode === 'signin' &&
+            sdkErr instanceof ApiError &&
+            sdkErr.code === 'MFA_REQUIRED' &&
+            typeof sdkErr.payload?.mfaChallengeToken === 'string'
+          ) {
+            setPiSdkMfaToken(sdkErr.payload.mfaChallengeToken);
+            setPiSdkMfaCode('');
+            setMessage(
+              'Pi Network identity verified. Enter your 6-digit authenticator code or 8-character recovery code to finish signing in.'
+            );
+            return;
+          }
+          throw sdkErr;
         } finally {
           setBusy(false);
         }
@@ -544,6 +567,42 @@ export function AuthRegisterPage({
       setError(formatUserError(err));
     } finally {
       setBiometricBusy(false);
+    }
+  };
+
+  const handleCompletePiSdkMfa = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setBusy(true);
+    try {
+      const cleaned = piSdkMfaCode.trim();
+      const isSixDigits = /^\d{6}$/.test(cleaned);
+      const verified = await apiRequest<{ user: AuthUser; csrfToken: string }>(
+        '/api/v1/auth/pi-sdk-login',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            mfaChallengeToken: piSdkMfaToken,
+            mfaCode: isSixDigits ? cleaned : undefined,
+            recoveryCode: !isSixDigits ? cleaned : undefined,
+          }),
+        }
+      );
+      setCsrfToken(verified.csrfToken);
+      onAuthChange(verified.user);
+      setPiSdkMfaToken('');
+      setPiSdkMfaCode('');
+      if (verified.user.role === 'ADMIN' || verified.user.role === 'SUPER_ADMIN') {
+        onNavigate('admin');
+      } else if (verified.user.role === 'MERCHANT') {
+        onNavigate('merchant-dashboard');
+      } else {
+        onNavigate('listings');
+      }
+    } catch (err) {
+      setError(formatUserError(err));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -1724,6 +1783,51 @@ export function AuthRegisterPage({
                 <span className="font-mono text-accent">username · wallet_address</span>
               </div>
             </div>
+            {!hasPiBrowser &&
+              publicConfig &&
+              !publicConfig.piOauthConfigured &&
+              !publicConfig.piOauthClientId &&
+              !publicConfig.sandboxHarnessActive && (
+                <AlertBanner
+                  variant="info"
+                  message="Standard browser Pi OAuth is waiting for PI_OAUTH_CLIENT_ID to be set in the Pi Developer Portal. Sign in with Email & Password, Passkey, or open inside Pi Browser."
+                />
+              )}
+            {piSdkMfaToken && (
+              <form
+                onSubmit={handleCompletePiSdkMfa}
+                className="space-y-3 rounded-md border border-accent/40 bg-accent-soft p-4"
+              >
+                <div className="text-xs font-semibold text-ink">
+                  Complete Pi Browser Sign-In (2FA Required)
+                </div>
+                <InputField
+                  label="6-Digit Authenticator Code or 8-Char Recovery Code"
+                  required
+                  maxLength={16}
+                  placeholder="123456 or ABCD-EFGH"
+                  value={piSdkMfaCode}
+                  onChange={(e) => setPiSdkMfaCode(e.target.value)}
+                  className="font-mono"
+                />
+                <div className="flex gap-2">
+                  <Button type="submit" size="sm" disabled={busy}>
+                    {busy ? 'Verifying...' : 'Complete Pi Sign-In'}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => {
+                      setPiSdkMfaToken('');
+                      setPiSdkMfaCode('');
+                    }}
+                  >
+                    Cancel
+                  </Button>
+                </div>
+              </form>
+            )}
             <Button
               type="button"
               onClick={() => void handlePiOAuthRedirect('signin')}
@@ -1731,7 +1835,13 @@ export function AuthRegisterPage({
               className="w-full"
               size="lg"
             >
-              {busy ? 'Redirecting to Pi...' : 'Continue with Pi Network'}
+              {busy
+                ? hasPiBrowser
+                  ? 'Connecting Pi Browser...'
+                  : 'Redirecting to Pi...'
+                : hasPiBrowser
+                  ? 'Sign In via Pi Browser'
+                  : 'Continue with Pi Network'}
             </Button>
             <p className="text-[11px] leading-relaxed text-ink-muted">
               Already registered with Email &amp; Password? Sign in first and use Account Settings &rarr; Connected Pi Identity to link both login methods.
@@ -1890,8 +2000,11 @@ export function PiOAuthCallbackPage({
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
   const [mfaChallengeToken, setMfaChallengeToken] = useState('');
+  const [mfaViaSdk, setMfaViaSdk] = useState(false);
   const [mfaInput, setMfaInput] = useState('');
   const [mfaBusy, setMfaBusy] = useState(false);
+  const [canRetryInPiBrowser, setCanRetryInPiBrowser] = useState(false);
+  const [sdkRetryBusy, setSdkRetryBusy] = useState(false);
 
   useEffect(() => {
     const hashRaw = typeof window !== 'undefined' ? window.location.hash.replace(/^#/, '') : '';
@@ -1921,6 +2034,7 @@ export function PiOAuthCallbackPage({
 
     if (!accessToken || !state) {
       setStatus('error');
+      setCanRetryInPiBrowser(Boolean(getWindowPi()));
       setErrorMsg('Missing Pi authorization token or security state. Start Pi Sign-In again.');
       return;
     }
@@ -1961,14 +2075,66 @@ export function PiOAuthCallbackPage({
           err.code === 'MFA_REQUIRED' &&
           typeof err.payload?.mfaChallengeToken === 'string'
         ) {
+          setMfaViaSdk(false);
           setMfaChallengeToken(err.payload.mfaChallengeToken);
           setStatus('mfa');
           return;
         }
         setStatus('error');
+        if (err instanceof ApiError && err.code === 'INVALID_OAUTH_STATE' && Boolean(getWindowPi())) {
+          setCanRetryInPiBrowser(true);
+          setErrorMsg(
+            'Your browser OAuth state cookie was not present inside Pi Browser (expected when Chrome hands off to Pi Browser). Tap "Complete Sign-In Directly in Pi Browser" below to finish signing in.'
+          );
+          return;
+        }
         setErrorMsg(formatUserError(err, 'Pi Sign-In verification failed.'));
       });
   }, [currentUser?.role, onAuthChange, onNavigate]);
+
+  const handleCompleteInPiBrowser = async () => {
+    setErrorMsg('');
+    setSdkRetryBusy(true);
+    try {
+      const cfg = await fetchPublicPiConfig();
+      const pi = ensurePiSdkInitialized(cfg);
+      const authRes = await pi.authenticate(['username', 'wallet_address']);
+      if (!authRes?.accessToken) {
+        throw new Error('Pi Browser authentication did not return an access token.');
+      }
+      const res = await apiRequest<{ user?: AuthUser; csrfToken?: string }>(
+        '/api/v1/auth/pi-sdk-login',
+        {
+          method: 'POST',
+          body: JSON.stringify({ accessToken: authRes.accessToken }),
+        }
+      );
+      if (res.csrfToken) setCsrfToken(res.csrfToken);
+      if (res.user) onAuthChange(res.user);
+      setStatus('success');
+      setSuccessMsg(`Signed in via Pi Browser${res.user?.piUsername ? ` as @${res.user.piUsername}` : ''}.`);
+      setTimeout(() => {
+        const role = res.user?.role || currentUser?.role;
+        if (role === 'ADMIN' || role === 'SUPER_ADMIN') onNavigate('admin');
+        else if (role === 'MERCHANT') onNavigate('merchant-dashboard');
+        else onNavigate('listings');
+      }, 500);
+    } catch (err) {
+      if (
+        err instanceof ApiError &&
+        err.code === 'MFA_REQUIRED' &&
+        typeof err.payload?.mfaChallengeToken === 'string'
+      ) {
+        setMfaViaSdk(true);
+        setMfaChallengeToken(err.payload.mfaChallengeToken);
+        setStatus('mfa');
+        return;
+      }
+      setErrorMsg(formatUserError(err, 'Unable to complete direct Pi Browser sign-in.'));
+    } finally {
+      setSdkRetryBusy(false);
+    }
+  };
 
   const handleMfaSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1977,8 +2143,9 @@ export function PiOAuthCallbackPage({
     try {
       const cleaned = mfaInput.trim();
       const isSixDigits = /^\d{6}$/.test(cleaned);
+      const endpoint = mfaViaSdk ? '/api/v1/auth/pi-sdk-login' : '/api/v1/auth/pi-oauth/callback';
       const res = await apiRequest<{ user: AuthUser; csrfToken: string }>(
-        '/api/v1/auth/pi-oauth/callback',
+        endpoint,
         {
           method: 'POST',
           body: JSON.stringify({
@@ -2054,8 +2221,17 @@ export function PiOAuthCallbackPage({
         {status === 'error' && (
           <>
             <AlertBanner variant="error" title="Pi Sign-In Could Not Complete" message={errorMsg} />
-            <div className="flex justify-center gap-3 pt-2">
-              <Button type="button" onClick={() => onNavigate('register', 'login')}>
+            <div className="flex flex-wrap justify-center gap-3 pt-2">
+              {canRetryInPiBrowser && (
+                <Button
+                  type="button"
+                  disabled={sdkRetryBusy}
+                  onClick={() => void handleCompleteInPiBrowser()}
+                >
+                  {sdkRetryBusy ? 'Connecting Pi Browser...' : 'Complete Sign-In Directly in Pi Browser'}
+                </Button>
+              )}
+              <Button type="button" variant={canRetryInPiBrowser ? 'secondary' : 'primary'} onClick={() => onNavigate('register', 'login')}>
                 Back to Sign In
               </Button>
               <Button type="button" variant="secondary" onClick={() => onNavigate('home')}>

@@ -13,6 +13,8 @@ const ERROR_GUIDANCE: Record<string, string> = {
     'Password must be at least 8 characters and include uppercase, lowercase, and a number.',
   ACCOUNT_LOCKED:
     'This account is temporarily locked after multiple unsuccessful attempts. Wait a few minutes or reset your password.',
+  ACCOUNT_TEMPORARILY_LOCKED:
+    'Too many failed sign-in attempts on this account. Wait 15 minutes before retrying or reset your password.',
   INVALID_OR_EXPIRED_RESET_TOKEN:
     'That password reset token is invalid or has expired. Request a new password reset code to continue.',
   MFA_CODE_REQUIRED:
@@ -43,6 +45,12 @@ const ERROR_GUIDANCE: Record<string, string> = {
     'Some required fields appear incomplete or invalid. Check the highlighted inputs and try again.',
   WEBAUTHN_STEP_UP_REQUIRED:
     'Orders of 100 Pi or more require biometric or hardware passkey confirmation before proceeding.',
+  WEBAUTHN_STEP_UP_ERROR:
+    'Could not complete passkey confirmation for this order. Please retry biometric verification.',
+  WEBAUTHN_AUTH_FAILED:
+    'Passkey verification failed on the server. Confirm you are on the domain where the passkey was created or sign in with Email + Password.',
+  WEBAUTHN_AUTH_ERROR:
+    'Unable to complete passkey authentication right now. Use Email + Password sign-in or retry shortly.',
   INVALID_WEBAUTHN_RESPONSE:
     'The browser did not return a complete passkey credential. If this browser or WebView restricts passkeys (such as some versions of Pi Browser), use Email + Password or open this page in Chrome/Safari.',
   WEBAUTHN_OPTIONS_ERROR:
@@ -63,6 +71,14 @@ const ERROR_GUIDANCE: Record<string, string> = {
     'This Pi account is already linked to another TRADE CONNECT PI user. Accounts cannot be merged automatically.',
   PI_OAUTH_NOT_CONFIGURED:
     'Pi OAuth Client ID is not configured on this deployment yet. Use Email + Password sign-in or open in Pi Browser SDK.',
+  PI_OAUTH_PROVIDER_ERROR:
+    'Pi Network authorization was cancelled or declined by the provider. You can retry Pi Sign-In or use Email + Password.',
+  PRIVILEGED_AUTH_REQUIRED:
+    'Merchant and Administrator accounts must sign in with Email, Password, and Two-Factor Authentication rather than one-tap Pi Sign-In.',
+  DATABASE_MIGRATION_REQUIRED:
+    'The Testnet database requires pending schema migrations to be applied before this feature can run. Please retry once migrations are applied.',
+  SECURITY_CONFIGURATION_INCOMPLETE:
+    'Server security secrets are not fully configured in this environment yet. Contact the deployment administrator.',
   INVALID_OAUTH_STATE:
     'The Pi Sign-In state expired or did not match. Start a fresh Pi Sign-In request.',
   HIGH_VALUE_PAYMENT_BLOCKED:

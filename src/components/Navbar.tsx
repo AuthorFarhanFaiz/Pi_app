@@ -17,7 +17,6 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
   const isMerchant = user?.role === 'MERCHANT';
 
   const primaryNav: Array<{ id: PageRoute; label: string }> = [
-    { id: 'explore', label: 'Explore' },
     { id: 'listings', label: 'Marketplace' },
     { id: 'ai', label: 'AI Assistant' },
     { id: 'woocommerce', label: 'WooCommerce' },

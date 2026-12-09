@@ -41,6 +41,7 @@ import { PrivacyMask, PrivacyModeToggle } from '../lib/privacy';
 import { ErrorBoundary } from '../components/ErrorBoundary';
 import { GuidanceBanner } from '../components/GuidanceBanner';
 import { QrScannerModal } from '../components/QrScannerModal';
+import { merchantElectronicsImg, merchantServicesImg } from '../assets/images';
 import {
   AlertBanner,
   Button,
@@ -162,7 +163,7 @@ function sanitizeImageUrl(rawUrl: unknown, fallback: string): string {
   if (typeof rawUrl !== 'string') return fallback;
   const trimmed = rawUrl.trim();
   if (!trimmed) return fallback;
-  if (trimmed.startsWith('/src/assets/')) return trimmed;
+  if (trimmed.startsWith('/src/assets/') || trimmed.startsWith('/assets/')) return trimmed;
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
@@ -584,9 +585,7 @@ export function ListingsAndMatchingPage({
             <div className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3">
               {displayedListings.map((item) => {
                 const fallbackImg =
-                  item.listingType === 'SERVICE'
-                    ? '/src/assets/images/merchant_store_services_1795186622111.jpg'
-                    : '/src/assets/images/merchant_store_electronics_1795186621175.jpg';
+                  item.listingType === 'SERVICE' ? merchantServicesImg : merchantElectronicsImg;
                 const ratingDisplay =
                   item.reputation_avg_x100 && Number(item.reputation_avg_x100) > 0
                     ? `${(Number(item.reputation_avg_x100) / 100).toFixed(1)}/5`
@@ -879,9 +878,7 @@ export function ListingsAndMatchingPage({
               <img
                 src={sanitizeImageUrl(
                   inspectItem.image_url,
-                  inspectItem.listingType === 'SERVICE'
-                    ? '/src/assets/images/merchant_store_services_1795186622111.jpg'
-                    : '/src/assets/images/merchant_store_electronics_1795186621175.jpg'
+                  inspectItem.listingType === 'SERVICE' ? merchantServicesImg : merchantElectronicsImg
                 )}
                 alt={inspectItem.title}
                 referrerPolicy="no-referrer"

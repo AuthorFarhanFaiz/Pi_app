@@ -10,7 +10,7 @@ PI TRADE CONNECT deploys completely on Cloudflare edge infrastructure without ex
 
 1. **Frontend (`dist/` + `public/validation-key.txt`)** — Served from **Cloudflare Workers Static Assets** (`[assets]` in `wrangler.toml`) with `run_worker_first = ["/api/*", "/downloads/*"]`.
 2. **Backend API (`apps/worker/src/index.ts`)** — Runs on **Cloudflare Workers** using **TypeScript + Hono** with Web Crypto (`PBKDF2-SHA256`, `AES-256-GCM`, `HMAC-SHA256`, `TOTP`), `@simplewebauthn/server`, and `decimal.js`.
-3. **Database (`DB` binding)** — **Cloudflare D1** relational SQL database (`database/d1/migrations/0001..0010_*.sql`) storing monetary values in exact integer stroops with immutable `audit_logs` triggers.
+3. **Database (`DB` binding)** — **Cloudflare D1** relational SQL database (`database/d1/migrations/0001..0011_*.sql`) storing monetary values in exact integer stroops with immutable `audit_logs` triggers.
 4. **Edge Cache & Rate Limiting (`KV_STORE` binding, optional)** — **Cloudflare KV** for distributed edge rate limiting and 60s catalog/metrics caching (with clean in-isolate fallback when unbound).
 5. **Object Storage (`STORAGE_BUCKET` binding, optional)** — **Cloudflare R2** for `/downloads/PI-TRADE-CONNECT-COMPLETE.zip` and `/downloads/PI-TRADE-CONNECT-WOOCOMMERCE-PLUGIN.zip`.
 6. **Scheduled Maintenance (`[triggers] crons`)** — **Cloudflare Cron Triggers** (`*/15 * * * *`) expire stale `PENDING` payments, purge expired sessions/WebAuthn challenges, and retry failed outbound webhooks.
@@ -28,7 +28,8 @@ npx wrangler d1 create pi-trade-connect-db
 ```
 Copy the returned `database_id` into `wrangler.toml` under `[[d1_databases]]`.
 
-### Step 2: Apply Versioned D1 Migrations
+### Step 2: Apply Versioned D1 Migrations (`0001..0011`)
+**Mandatory on existing and fresh Testnet deployments** so `users` has `mfa_pending_secret`, `mfa_last_used_step`, `mfa_recovery_codes_json`, `pi_linked_at`, `password_reset_tokens`, and non-negative inventory checks:
 ```bash
 npx wrangler d1 migrations apply pi-trade-connect-db --remote
 ```
@@ -51,22 +52,20 @@ npx wrangler r2 object put pi-trade-connect-storage/PI-TRADE-CONNECT-WOOCOMMERCE
 ```
 Uncomment the matching `[[kv_namespaces]]` and `[[r2_buckets]]` blocks in `wrangler.toml`.
 
-### Step 4: Configure Encrypted Worker Secrets
-Generate independent 64-hex CSPRNG keys locally and push them directly to Cloudflare Secrets (never in `wrangler.toml` or git):
+### Step 4: Configure Independent Encrypted Worker Secrets
+Production fails closed (`HTTP 503 SECURITY_CONFIGURATION_INCOMPLETE`) unless all four independent secrets are provisioned via Wrangler Secrets (never committed to `wrangler.toml` or git):
 ```bash
 npx wrangler secret put SESSION_SECRET
 npx wrangler secret put COOKIE_SECRET
 npx wrangler secret put WEBHOOK_SIGNING_SECRET
 npx wrangler secret put CREDENTIAL_ENCRYPTION_KEY
 ```
-When activating real Pi Testnet (`PI_NETWORK_MODE = "testnet_live"`):
-1. Set `PI_APP_ID = "<your-pi-app-slug>"` in `wrangler.toml` `[vars]`.
-2. Update `PI_NETWORK_MODE = "testnet_live"` in `wrangler.toml` `[vars]`.
-3. Push your Pi Developer Portal Server API Key and Pi OAuth Client ID:
-   ```bash
-   npx wrangler secret put PI_API_KEY
-   npx wrangler secret put PI_OAUTH_CLIENT_ID
-   ```
+Configure Pi Network Testnet Portal credentials (`accounts.pinet.com` OAuth scopes `username wallet_address`, callback `<APP_URL>/signin/callback`, plus `POST /api/v1/auth/pi-sdk-login` inside Pi Browser):
+```bash
+npx wrangler secret put PI_API_KEY
+npx wrangler secret put PI_OAUTH_CLIENT_ID
+```
+Set `PI_APP_ID = "<your-pi-app-slug>"` in `wrangler.toml [vars]`. Keep `PI_NETWORK_MODE = "testnet_sandbox"` (or `"testnet_live"` for live Testnet payments), `ENABLE_HIGH_VALUE_PAYMENTS = "false"`, and `ENABLE_CUSTODIAL_A2U_PAYOUTS = "false"`.
 
 ### Step 5: Build & Deploy
 ```bash
@@ -74,6 +73,7 @@ npm ci
 npm run lint
 npm test
 npm run security:scan
+npm run env:check
 npm run build
 npx wrangler deploy
 ```

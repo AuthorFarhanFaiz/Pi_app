@@ -431,14 +431,44 @@ export function isPlaceholderSecretValue(value: string | undefined | null): bool
   );
 }
 
+export function isMissingSchemaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /no such (?:column|table):/i.test(msg);
+}
+
 function getEncryptionKeyCandidates(): { primary: Buffer; fallbacks: Buffer[] } {
-  const dedicated = process.env.CREDENTIAL_ENCRYPTION_KEY?.trim();
-  const hasDedicated = Boolean(dedicated && !isPlaceholderSecretValue(dedicated));
+  const nodeEnv = (process.env.NODE_ENV || 'development').trim().toLowerCase();
+  const isProductionCrypto = nodeEnv === 'production';
+
+  const dedicated = process.env.CREDENTIAL_ENCRYPTION_KEY?.trim() || '';
+  const hasValidDedicated = Boolean(
+    dedicated && dedicated.length >= 16 && !isPlaceholderSecretValue(dedicated)
+  );
 
   const legacyList = (process.env.CREDENTIAL_ENCRYPTION_LEGACY_KEYS || '')
     .split(',')
     .map((k) => k.trim())
     .filter((k) => Boolean(k) && !isPlaceholderSecretValue(k));
+
+  const deriveDedicated = (raw: string) =>
+    crypto.createHash('sha256').update(`ptc:cred-enc:v1:${raw}`, 'utf8').digest();
+  const deriveLegacy = (raw: string) =>
+    crypto.createHash('sha256').update(raw, 'utf8').digest();
+
+  if (isProductionCrypto) {
+    if (!hasValidDedicated) {
+      throw new Error(
+        'CREDENTIAL_ENCRYPTION_KEY_REQUIRED: CREDENTIAL_ENCRYPTION_KEY (minimum 16 characters) must be configured in production.'
+      );
+    }
+    const primary = deriveDedicated(dedicated);
+    const fallbacks: Buffer[] = [];
+    for (const lk of legacyList) {
+      fallbacks.push(deriveDedicated(lk));
+      fallbacks.push(deriveLegacy(lk));
+    }
+    return { primary, fallbacks };
+  }
 
   const legacySecretFallbacks = [
     process.env.WEBHOOK_SIGNING_SECRET,
@@ -449,13 +479,8 @@ function getEncryptionKeyCandidates(): { primary: Buffer; fallbacks: Buffer[] } 
     .map((v) => v?.trim() || '')
     .filter((v) => Boolean(v) && !isPlaceholderSecretValue(v));
 
-  const deriveDedicated = (raw: string) =>
-    crypto.createHash('sha256').update(`ptc:cred-enc:v1:${raw}`, 'utf8').digest();
-  const deriveLegacy = (raw: string) =>
-    crypto.createHash('sha256').update(raw, 'utf8').digest();
-
-  const primary = hasDedicated
-    ? deriveDedicated(dedicated!)
+  const primary = hasValidDedicated
+    ? deriveDedicated(dedicated)
     : deriveLegacy(legacySecretFallbacks[0] || 'ptc-dev-webhook-cipher-key');
 
   const fallbacks: Buffer[] = [];

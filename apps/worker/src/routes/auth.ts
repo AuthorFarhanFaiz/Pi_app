@@ -24,6 +24,7 @@ import {
   hashMfaRecoveryCodesAsync,
   hashPasswordAsync,
   hmacSha256HexAsync,
+  isMissingSchemaError,
   isSafeHttpUrl,
   sha256HexAsync,
   timingSafeStringEqualAsync,
@@ -40,6 +41,7 @@ import {
   getClientIp,
   getIdleSessionPolicy,
   isHttpsRequest,
+  logStructured,
   requireAuth,
   setSessionCookie,
   writeAuditLog,
@@ -169,6 +171,115 @@ const loginSchema = z.object({
   recoveryCode: z.string().max(32).optional(),
 });
 
+interface PiAuthUserRow {
+  id: string;
+  email: string | null;
+  full_name: string;
+  role: UserRole;
+  status: string;
+  email_verified: number;
+  mfa_enabled: number;
+  mfa_secret: string | null;
+  mfa_last_used_step: number | null;
+  mfa_recovery_codes_json: string | null;
+  locked_until: string | null;
+  has_password: number;
+  pi_uid: string | null;
+  pi_username: string | null;
+  pi_wallet_address: string | null;
+  pi_linked_at: string | null;
+  merchant_id: string | null;
+  business_name: string | null;
+  verification_status: string | null;
+  plan_tier: string | null;
+}
+
+async function fetchPiAuthUserByUidWithFallback(
+  db: D1Database,
+  piUid: string
+): Promise<{ row: PiAuthUserRow | null; pre0011: boolean }> {
+  try {
+    const row = await db
+      .prepare(
+        `SELECT u.id, u.email, u.full_name, u.role, u.status, u.email_verified, u.mfa_enabled, u.mfa_secret,
+                u.mfa_last_used_step, u.mfa_recovery_codes_json, u.locked_until,
+                (u.password_hash IS NOT NULL AND u.password_hash != '') as has_password,
+                u.pi_uid, u.pi_username, u.pi_wallet_address, u.pi_linked_at,
+                m.id as merchant_id, m.business_name, m.verification_status, m.plan_tier
+         FROM users u
+         LEFT JOIN merchants m ON m.user_id = u.id
+         WHERE u.pi_uid = ?`
+      )
+      .bind(piUid)
+      .first<PiAuthUserRow>();
+    return { row: row ?? null, pre0011: false };
+  } catch (err) {
+    if (!isMissingSchemaError(err)) throw err;
+    logStructured('warn', 'd1_pre_0011_fallback', { route: 'fetchPiAuthUserByUid', message: err instanceof Error ? err.message : String(err) });
+    const row = await db
+      .prepare(
+        `SELECT u.id, u.email, u.full_name, u.role, u.status, u.email_verified, u.mfa_enabled, u.mfa_secret,
+                u.locked_until,
+                (u.password_hash IS NOT NULL AND u.password_hash != '') as has_password,
+                u.pi_uid, u.pi_username, u.pi_wallet_address,
+                m.id as merchant_id, m.business_name, m.verification_status, m.plan_tier
+         FROM users u
+         LEFT JOIN merchants m ON m.user_id = u.id
+         WHERE u.pi_uid = ?`
+      )
+      .bind(piUid)
+      .first<Omit<PiAuthUserRow, 'mfa_last_used_step' | 'mfa_recovery_codes_json' | 'pi_linked_at'>>();
+    return {
+      row: row
+        ? {
+            ...row,
+            mfa_last_used_step: null,
+            mfa_recovery_codes_json: null,
+            pi_linked_at: null,
+          }
+        : null,
+      pre0011: true,
+    };
+  }
+}
+
+async function fetchAuthProfileByIdWithFallback(
+  db: D1Database,
+  userId: string
+): Promise<Record<string, unknown> | null> {
+  try {
+    const row = await db
+      .prepare(
+        `SELECT u.id, u.email, u.full_name, u.role, u.email_verified, u.mfa_enabled,
+                u.mfa_recovery_codes_json, u.pi_uid, u.pi_username, u.pi_wallet_address, u.pi_linked_at,
+                (u.password_hash IS NOT NULL AND u.password_hash != '') as has_password,
+                m.id as merchant_id, m.business_name, m.verification_status, m.plan_tier
+         FROM users u
+         LEFT JOIN merchants m ON m.user_id = u.id
+         WHERE u.id = ?`
+      )
+      .bind(userId)
+      .first<Record<string, unknown>>();
+    return row ?? null;
+  } catch (err) {
+    if (!isMissingSchemaError(err)) throw err;
+    logStructured('warn', 'd1_pre_0011_fallback', { route: 'fetchAuthProfileById', message: err instanceof Error ? err.message : String(err) });
+    const row = await db
+      .prepare(
+        `SELECT u.id, u.email, u.full_name, u.role, u.email_verified, u.mfa_enabled,
+                u.pi_uid, u.pi_username, u.pi_wallet_address,
+                (u.password_hash IS NOT NULL AND u.password_hash != '') as has_password,
+                m.id as merchant_id, m.business_name, m.verification_status, m.plan_tier
+         FROM users u
+         LEFT JOIN merchants m ON m.user_id = u.id
+         WHERE u.id = ?`
+      )
+      .bind(userId)
+      .first<Record<string, unknown>>();
+    return row ? { ...row, mfa_recovery_codes_json: null, pi_linked_at: null } : null;
+  }
+}
+
 export function createAuthRoutes(
   getPiClient: (c: {
     env: WorkerEnv;
@@ -198,6 +309,17 @@ export function createAuthRoutes(
     const pwCheck = validatePasswordStrength(data.password);
     if (!pwCheck.valid) {
       return c.json({ error: 'WEAK_PASSWORD', message: pwCheck.reason }, 400);
+    }
+
+    const cfg = c.get('runtimeConfig');
+    if (cfg.isProduction && !cfg.securitySecretsReady) {
+      return c.json(
+        {
+          error: 'SECURITY_CONFIGURATION_INCOMPLETE',
+          message: 'Server security secrets are not fully configured in production.',
+        },
+        503
+      );
     }
 
     const db = c.env.DB;
@@ -278,7 +400,6 @@ export function createAuthRoutes(
       );
     }
 
-    const cfg = c.get('runtimeConfig');
     const sessionToken = generateOpaqueToken(32);
     const sessionId = generateId('ses');
     const csrfToken = await generateSessionCsrfTokenAsync(sessionId, cfg.sessionSecret);
@@ -384,7 +505,7 @@ export function createAuthRoutes(
       'If an active account exists for that email, a password reset link or code has been prepared.';
 
     if (isInternalPiOauthEmail(normalizedEmail)) {
-      return c.json({ requested: true, message: genericMessage });
+      return c.json({ requested: true, emailDeliveryConfigured: false, message: genericMessage });
     }
 
     const user = await db
@@ -393,7 +514,7 @@ export function createAuthRoutes(
       .first<{ id: string; role: string; status: string }>();
 
     if (!user || user.status !== 'ACTIVE') {
-      return c.json({ requested: true, message: genericMessage });
+      return c.json({ requested: true, emailDeliveryConfigured: false, message: genericMessage });
     }
 
     const rawResetToken = generateOpaqueToken(24);
@@ -410,21 +531,35 @@ export function createAuthRoutes(
       ipAddress: ip,
     });
 
-    await db.batch([
-      db
-        .prepare("UPDATE password_reset_tokens SET used_at = datetime('now') WHERE user_id = ? AND used_at IS NULL")
-        .bind(user.id),
-      db
-        .prepare(
-          `INSERT INTO password_reset_tokens (id, user_id, token_hash, expires_at)
-           VALUES (?, ?, ?, datetime('now', '+30 minutes'))`
-        )
-        .bind(resetId, user.id, tokenHash),
-      auditStmt.statement,
-    ]);
+    try {
+      await db.batch([
+        db
+          .prepare("UPDATE password_reset_tokens SET used_at = datetime('now') WHERE user_id = ? AND used_at IS NULL")
+          .bind(user.id),
+        db
+          .prepare(
+            `INSERT INTO password_reset_tokens (id, user_id, token_hash, expires_at)
+             VALUES (?, ?, ?, datetime('now', '+30 minutes'))`
+          )
+          .bind(resetId, user.id, tokenHash),
+        auditStmt.statement,
+      ]);
+    } catch (err) {
+      if (isMissingSchemaError(err)) {
+        return c.json(
+          {
+            error: 'DATABASE_MIGRATION_REQUIRED',
+            message: 'Password reset requires database migration 0011_auth_2fa_recovery.sql on D1.',
+          },
+          503
+        );
+      }
+      throw err;
+    }
 
     return c.json({
       requested: true,
+      emailDeliveryConfigured: false,
       message: genericMessage,
       resetTokenPreview: !cfg.isProduction ? rawResetToken : undefined,
     });
@@ -436,14 +571,14 @@ export function createAuthRoutes(
       .object({
         token: z.string().min(16).max(256),
         newPassword: z.string().min(8).max(128),
-        confirmPassword: z.string().max(128).optional(),
+        confirmPassword: z.string().min(8).max(128),
       })
       .safeParse(body);
     if (!parsed.success) {
       return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
     }
 
-    if (parsed.data.confirmPassword !== undefined && parsed.data.confirmPassword !== parsed.data.newPassword) {
+    if (parsed.data.confirmPassword !== parsed.data.newPassword) {
       return c.json({ error: 'PASSWORD_MISMATCH', message: 'Passwords do not match.' }, 400);
     }
 
@@ -454,22 +589,43 @@ export function createAuthRoutes(
 
     const db = c.env.DB;
     const tokenHash = await sha256HexAsync(parsed.data.token.trim());
-    const resetRow = await db
-      .prepare(
-        `SELECT pr.id, pr.user_id, pr.expires_at, pr.used_at, u.role, u.status
-         FROM password_reset_tokens pr
-         JOIN users u ON u.id = pr.user_id
-         WHERE pr.token_hash = ?`
-      )
-      .bind(tokenHash)
-      .first<{
-        id: string;
-        user_id: string;
-        expires_at: string;
-        used_at: string | null;
-        role: string;
-        status: string;
-      }>();
+    let resetRow: {
+      id: string;
+      user_id: string;
+      expires_at: string;
+      used_at: string | null;
+      role: string;
+      status: string;
+    } | null = null;
+    try {
+      resetRow = await db
+        .prepare(
+          `SELECT pr.id, pr.user_id, pr.expires_at, pr.used_at, u.role, u.status
+           FROM password_reset_tokens pr
+           JOIN users u ON u.id = pr.user_id
+           WHERE pr.token_hash = ?`
+        )
+        .bind(tokenHash)
+        .first<{
+          id: string;
+          user_id: string;
+          expires_at: string;
+          used_at: string | null;
+          role: string;
+          status: string;
+        }>();
+    } catch (err) {
+      if (isMissingSchemaError(err)) {
+        return c.json(
+          {
+            error: 'DATABASE_MIGRATION_REQUIRED',
+            message: 'Password reset requires database migration 0011_auth_2fa_recovery.sql on D1.',
+          },
+          503
+        );
+      }
+      throw err;
+    }
 
     if (!resetRow || resetRow.used_at || parseSqliteUtcMs(resetRow.expires_at) <= Date.now()) {
       return c.json(
@@ -535,6 +691,17 @@ export function createAuthRoutes(
     const body = await c.req.json().catch(() => null);
     const parsed = loginSchema.safeParse(body);
     if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
+
+    const cfg = c.get('runtimeConfig');
+    if (cfg.isProduction && !cfg.securitySecretsReady) {
+      return c.json(
+        {
+          error: 'SECURITY_CONFIGURATION_INCOMPLETE',
+          message: 'Server security secrets are not fully configured in production.',
+        },
+        503
+      );
+    }
 
     const db = c.env.DB;
     const ip = getClientIp(c.req.raw.headers);
@@ -668,11 +835,29 @@ export function createAuthRoutes(
       }
     }
 
-    const cfg = c.get('runtimeConfig');
     const sessionToken = generateOpaqueToken(32);
     const sessionId = generateId('ses');
     const csrfToken = await generateSessionCsrfTokenAsync(sessionId, cfg.sessionSecret);
     const tokenHash = await sha256HexAsync(sessionToken);
+
+    const sessionInsertStmt = db
+      .prepare(
+        `INSERT INTO sessions (id, user_id, token_hash, csrf_token, ip_address, user_agent, last_activity_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now', '+7 days'))`
+      )
+      .bind(sessionId, user.id, tokenHash, csrfToken, ip, c.req.header('user-agent') || null);
+
+    const auditStmt = await buildAuditInsertStatement(db, {
+      actorUserId: user.id,
+      actorRole: user.role,
+      action: 'LOGIN_SUCCEEDED',
+      entityType: 'user',
+      entityId: user.id,
+      natureOfChange: recoveryCodeUsed
+        ? `Password + 2FA recovery code authentication succeeded (${user.role})`
+        : `Password authentication succeeded (${user.role})`,
+      ipAddress: ip,
+    });
 
     const batchStatements: D1PreparedStatement[] = [];
     if (updatedRecoveryJson !== null) {
@@ -693,7 +878,7 @@ export function createAuthRoutes(
         ipAddress: ip,
       });
       batchStatements.push(recoveryAudit.statement);
-    } else if (nextMfaLastStep !== user.mfa_last_used_step && nextMfaLastStep !== null) {
+    } else if (nextMfaLastStep !== (user.mfa_last_used_step ?? null) && nextMfaLastStep !== null) {
       batchStatements.push(
         db
           .prepare(
@@ -708,30 +893,25 @@ export function createAuthRoutes(
           .bind(user.id)
       );
     }
+    batchStatements.push(sessionInsertStmt, auditStmt.statement);
 
-    const auditStmt = await buildAuditInsertStatement(db, {
-      actorUserId: user.id,
-      actorRole: user.role,
-      action: 'LOGIN_SUCCEEDED',
-      entityType: 'user',
-      entityId: user.id,
-      natureOfChange: recoveryCodeUsed
-        ? `Password + 2FA recovery code authentication succeeded (${user.role})`
-        : `Password authentication succeeded (${user.role})`,
-      ipAddress: ip,
-    });
-
-    batchStatements.push(
-      db
-        .prepare(
-          `INSERT INTO sessions (id, user_id, token_hash, csrf_token, ip_address, user_agent, last_activity_at, expires_at)
-           VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now', '+7 days'))`
-        )
-        .bind(sessionId, user.id, tokenHash, csrfToken, ip, c.req.header('user-agent') || null),
-      auditStmt.statement
-    );
-
-    await db.batch(batchStatements);
+    try {
+      await db.batch(batchStatements);
+    } catch (err) {
+      if (!isMissingSchemaError(err)) throw err;
+      logStructured('warn', 'd1_pre_0011_fallback', {
+        route: 'login',
+        userId: user.id,
+        message: err instanceof Error ? err.message : String(err),
+      });
+      await db.batch([
+        db
+          .prepare("UPDATE users SET failed_login_attempts = 0, locked_until = NULL, updated_at = datetime('now') WHERE id = ?")
+          .bind(user.id),
+        sessionInsertStmt,
+        auditStmt.statement,
+      ]);
+    }
     setSessionCookie(c, sessionToken, cfg.isProduction);
 
     return c.json({
@@ -771,6 +951,15 @@ export function createAuthRoutes(
 
     const mode = parsedBody.data.mode;
     const cfg = c.get('runtimeConfig');
+    if (cfg.isProduction && !cfg.securitySecretsReady) {
+      return c.json(
+        {
+          error: 'SECURITY_CONFIGURATION_INCOMPLETE',
+          message: 'Server security secrets are not fully configured in production.',
+        },
+        503
+      );
+    }
     const db = c.env.DB;
     let linkUserId = '';
 
@@ -906,6 +1095,15 @@ export function createAuthRoutes(
     }
 
     const cfg = c.get('runtimeConfig');
+    if (cfg.isProduction && !cfg.securitySecretsReady) {
+      return c.json(
+        {
+          error: 'SECURITY_CONFIGURATION_INCOMPLETE',
+          message: 'Server security secrets are not fully configured in production.',
+        },
+        503
+      );
+    }
     const db = c.env.DB;
     const ip = getClientIp(c.req.raw.headers);
     const piClient = getPiClient(c);
@@ -1091,30 +1289,34 @@ export function createAuthRoutes(
           ipAddress: ip,
         });
 
-        await db.batch([
-          db
-            .prepare(
-              `UPDATE users
-               SET pi_uid = ?, pi_username = ?, pi_wallet_address = COALESCE(?, pi_wallet_address),
-                   pi_linked_at = COALESCE(pi_linked_at, datetime('now')), updated_at = datetime('now')
-               WHERE id = ?`
-            )
-            .bind(piUid, piUsername, piWalletAddress, auth.userId),
-          auditStmt.statement,
-        ]);
+        try {
+          await db.batch([
+            db
+              .prepare(
+                `UPDATE users
+                 SET pi_uid = ?, pi_username = ?, pi_wallet_address = COALESCE(?, pi_wallet_address),
+                     pi_linked_at = COALESCE(pi_linked_at, datetime('now')), updated_at = datetime('now')
+                 WHERE id = ?`
+              )
+              .bind(piUid, piUsername, piWalletAddress, auth.userId),
+            auditStmt.statement,
+          ]);
+        } catch (err) {
+          if (!isMissingSchemaError(err)) throw err;
+          await db.batch([
+            db
+              .prepare(
+                `UPDATE users
+                 SET pi_uid = ?, pi_username = ?, pi_wallet_address = COALESCE(?, pi_wallet_address),
+                     updated_at = datetime('now')
+                 WHERE id = ?`
+              )
+              .bind(piUid, piUsername, piWalletAddress, auth.userId),
+            auditStmt.statement,
+          ]);
+        }
 
-        const updatedRow = await db
-          .prepare(
-            `SELECT u.id, u.email, u.full_name, u.role, u.email_verified, u.mfa_enabled, u.mfa_recovery_codes_json,
-                    u.pi_uid, u.pi_username, u.pi_wallet_address, u.pi_linked_at,
-                    (u.password_hash IS NOT NULL AND u.password_hash != '') as has_password,
-                    m.id as merchant_id, m.business_name, m.verification_status, m.plan_tier
-             FROM users u
-             LEFT JOIN merchants m ON m.user_id = u.id
-             WHERE u.id = ?`
-          )
-          .bind(auth.userId)
-          .first<Record<string, unknown>>();
+        const updatedRow = await fetchAuthProfileByIdWithFallback(db, auth.userId);
 
         return c.json({
           linked: true,
@@ -1148,40 +1350,7 @@ export function createAuthRoutes(
       }
     }
 
-    const existing = await db
-      .prepare(
-        `SELECT u.id, u.email, u.full_name, u.role, u.status, u.email_verified, u.mfa_enabled, u.mfa_secret,
-                u.mfa_last_used_step, u.mfa_recovery_codes_json, u.locked_until,
-                (u.password_hash IS NOT NULL AND u.password_hash != '') as has_password,
-                u.pi_uid, u.pi_username, u.pi_wallet_address, u.pi_linked_at,
-                m.id as merchant_id, m.business_name, m.verification_status, m.plan_tier
-         FROM users u
-         LEFT JOIN merchants m ON m.user_id = u.id
-         WHERE u.pi_uid = ?`
-      )
-      .bind(piUid)
-      .first<{
-        id: string;
-        email: string | null;
-        full_name: string;
-        role: UserRole;
-        status: string;
-        email_verified: number;
-        mfa_enabled: number;
-        mfa_secret: string | null;
-        mfa_last_used_step: number | null;
-        mfa_recovery_codes_json: string | null;
-        locked_until: string | null;
-        has_password: number;
-        pi_uid: string | null;
-        pi_username: string | null;
-        pi_wallet_address: string | null;
-        pi_linked_at: string | null;
-        merchant_id: string | null;
-        business_name: string | null;
-        verification_status: string | null;
-        plan_tier: string | null;
-      }>();
+    const { row: existing, pre0011 } = await fetchPiAuthUserByUidWithFallback(db, piUid);
 
     if (existing && existing.status !== 'ACTIVE') {
       return c.json({ error: 'ACCOUNT_DISABLED', message: 'Account is suspended or locked' }, 403);
@@ -1303,55 +1472,12 @@ export function createAuthRoutes(
     const csrfToken = await generateSessionCsrfTokenAsync(sessionId, cfg.sessionSecret);
     const tokenHash = await sha256HexAsync(sessionToken);
 
-    const statements: D1PreparedStatement[] = [];
-    if (existing) {
-      statements.push(
-        db
-          .prepare(
-            `UPDATE users
-             SET pi_username = ?, pi_wallet_address = COALESCE(?, pi_wallet_address),
-                 pi_linked_at = COALESCE(pi_linked_at, datetime('now')),
-                 mfa_last_used_step = COALESCE(?, mfa_last_used_step),
-                 mfa_recovery_codes_json = COALESCE(?, mfa_recovery_codes_json),
-                 updated_at = datetime('now')
-             WHERE id = ?`
-          )
-          .bind(piUsername, piWalletAddress, nextMfaStep, updatedRecoveryJson, userId)
-      );
-      if (updatedRecoveryJson !== null) {
-        const recAudit = await buildAuditInsertStatement(db, {
-          actorUserId: userId,
-          actorRole: role,
-          action: 'MFA_RECOVERY_CODE_USED',
-          entityType: 'user',
-          entityId: userId,
-          metadata: { remainingRecoveryCodes },
-          ipAddress: ip,
-        });
-        statements.push(recAudit.statement);
-      }
-    } else {
-      statements.push(
-        db
-          .prepare(
-            `INSERT INTO users (id, email, password_hash, role, full_name, email_verified, pi_uid, pi_username, pi_wallet_address, pi_linked_at)
-             VALUES (?, ?, '', 'BUYER', ?, 0, ?, ?, ?, datetime('now'))`
-          )
-          .bind(userId, formatInternalPiOauthEmail(piUid), fullName, piUid, piUsername, piWalletAddress),
-        db
-          .prepare(`INSERT INTO buyer_profiles (id, user_id, default_region) VALUES (?, ?, 'GLOBAL')`)
-          .bind(generateId('buy'), userId)
-      );
-    }
-
-    statements.push(
-      db
-        .prepare(
-          `INSERT INTO sessions (id, user_id, token_hash, csrf_token, ip_address, user_agent, last_activity_at, expires_at)
-           VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now', '+7 days'))`
-        )
-        .bind(sessionId, userId, tokenHash, csrfToken, ip, c.req.header('user-agent') || null)
-    );
+    const sessionStmt = db
+      .prepare(
+        `INSERT INTO sessions (id, user_id, token_hash, csrf_token, ip_address, user_agent, last_activity_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now', '+7 days'))`
+      )
+      .bind(sessionId, userId, tokenHash, csrfToken, ip, c.req.header('user-agent') || null);
 
     const auditStmt = await buildAuditInsertStatement(db, {
       actorUserId: userId,
@@ -1365,9 +1491,84 @@ export function createAuthRoutes(
       metadata: { piUid, piUsername, isNewUser, mode: piClient.getMode() },
       ipAddress: ip,
     });
-    statements.push(auditStmt.statement);
 
-    await db.batch(statements);
+    const buildSignInStatements = async (useLegacySchema: boolean): Promise<D1PreparedStatement[]> => {
+      const stmts: D1PreparedStatement[] = [];
+      if (existing) {
+        if (useLegacySchema) {
+          stmts.push(
+            db
+              .prepare(
+                `UPDATE users
+                 SET pi_username = ?, pi_wallet_address = COALESCE(?, pi_wallet_address),
+                     updated_at = datetime('now')
+                 WHERE id = ?`
+              )
+              .bind(piUsername, piWalletAddress, userId)
+          );
+        } else {
+          stmts.push(
+            db
+              .prepare(
+                `UPDATE users
+                 SET pi_username = ?, pi_wallet_address = COALESCE(?, pi_wallet_address),
+                     pi_linked_at = COALESCE(pi_linked_at, datetime('now')),
+                     mfa_last_used_step = COALESCE(?, mfa_last_used_step),
+                     mfa_recovery_codes_json = COALESCE(?, mfa_recovery_codes_json),
+                     updated_at = datetime('now')
+                 WHERE id = ?`
+              )
+              .bind(piUsername, piWalletAddress, nextMfaStep, updatedRecoveryJson, userId)
+          );
+          if (updatedRecoveryJson !== null) {
+            const recAudit = await buildAuditInsertStatement(db, {
+              actorUserId: userId,
+              actorRole: role,
+              action: 'MFA_RECOVERY_CODE_USED',
+              entityType: 'user',
+              entityId: userId,
+              metadata: { remainingRecoveryCodes },
+              ipAddress: ip,
+            });
+            stmts.push(recAudit.statement);
+          }
+        }
+      } else {
+        if (useLegacySchema) {
+          stmts.push(
+            db
+              .prepare(
+                `INSERT INTO users (id, email, password_hash, role, full_name, email_verified, pi_uid, pi_username, pi_wallet_address)
+                 VALUES (?, ?, '', 'BUYER', ?, 0, ?, ?, ?)`
+              )
+              .bind(userId, formatInternalPiOauthEmail(piUid), fullName, piUid, piUsername, piWalletAddress)
+          );
+        } else {
+          stmts.push(
+            db
+              .prepare(
+                `INSERT INTO users (id, email, password_hash, role, full_name, email_verified, pi_uid, pi_username, pi_wallet_address, pi_linked_at)
+                 VALUES (?, ?, '', 'BUYER', ?, 0, ?, ?, ?, datetime('now'))`
+              )
+              .bind(userId, formatInternalPiOauthEmail(piUid), fullName, piUid, piUsername, piWalletAddress)
+          );
+        }
+        stmts.push(
+          db
+            .prepare(`INSERT INTO buyer_profiles (id, user_id, default_region) VALUES (?, ?, 'GLOBAL')`)
+            .bind(generateId('buy'), userId)
+        );
+      }
+      stmts.push(sessionStmt, auditStmt.statement);
+      return stmts;
+    };
+
+    try {
+      await db.batch(await buildSignInStatements(pre0011));
+    } catch (err) {
+      if (!isMissingSchemaError(err)) throw err;
+      await db.batch(await buildSignInStatements(true));
+    }
     setSessionCookie(c, sessionToken, cfg.isProduction);
 
     return c.json({
@@ -1393,6 +1594,337 @@ export function createAuthRoutes(
       csrfToken,
       isNewUser,
       mode: 'signin',
+      idlePolicy: await getIdleSessionPolicy(db),
+    });
+  });
+
+  app.post('/pi-sdk-login', authLimiter, async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = z
+      .union([
+        z.object({
+          accessToken: z.string().min(10).max(4096),
+          mfaCode: z.string().min(6).max(32).optional(),
+          recoveryCode: z.string().min(6).max(32).optional(),
+        }),
+        z.object({
+          mfaChallengeToken: z.string().min(16).max(2048),
+          mfaCode: z.string().min(6).max(32).optional(),
+          recoveryCode: z.string().min(6).max(32).optional(),
+        }),
+      ])
+      .safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+    }
+
+    const cfg = c.get('runtimeConfig');
+    if (cfg.isProduction && !cfg.securitySecretsReady) {
+      return c.json(
+        {
+          error: 'SECURITY_CONFIGURATION_INCOMPLETE',
+          message: 'Server security secrets are not fully configured in production.',
+        },
+        503
+      );
+    }
+    const db = c.env.DB;
+    const ip = getClientIp(c.req.raw.headers);
+    const piClient = getPiClient(c);
+
+    let piUid = '';
+    let piUsername = '';
+    let piWalletAddress: string | null = null;
+    let challengeTokenToConsume: string | null = null;
+
+    if ('mfaChallengeToken' in parsed.data) {
+      const ticket = await verifyPiOauthMfaPendingTokenAsync(parsed.data.mfaChallengeToken, cfg.sessionSecret);
+      if (!ticket.valid || !ticket.userId || !ticket.piUid || !ticket.piUsername) {
+        return c.json(
+          {
+            error: 'INVALID_OAUTH_STATE',
+            message: 'Pi verification challenge expired or invalid. Please tap Sign in with Pi Browser again.',
+          },
+          401
+        );
+      }
+      piUid = ticket.piUid;
+      piUsername = ticket.piUsername;
+      piWalletAddress = ticket.piWalletAddress ?? null;
+      challengeTokenToConsume = parsed.data.mfaChallengeToken;
+    } else {
+      let piUser: { uid: string; username: string; wallet_address?: string };
+      try {
+        piUser = await piClient.verifyUserAccessToken(parsed.data.accessToken);
+      } catch (err) {
+        return c.json(
+          {
+            error: 'INVALID_PI_TOKEN',
+            message: err instanceof Error ? err.message : 'Unable to verify Pi access token',
+          },
+          401
+        );
+      }
+
+      piUid = (piUser.uid || '').trim();
+      piUsername = (piUser.username || '').trim();
+      piWalletAddress = piUser.wallet_address?.trim() || null;
+      if (!piUid || !piUsername) {
+        return c.json(
+          {
+            error: 'INVALID_PI_PROFILE',
+            message: 'Pi Network did not return a valid Pioneer profile.',
+          },
+          401
+        );
+      }
+    }
+
+    const { row: existing, pre0011 } = await fetchPiAuthUserByUidWithFallback(db, piUid);
+
+    if (existing && existing.status !== 'ACTIVE') {
+      return c.json({ error: 'ACCOUNT_DISABLED', message: 'Account is suspended or locked' }, 403);
+    }
+
+    if (existing && existing.locked_until && parseSqliteUtcMs(existing.locked_until) > Date.now()) {
+      return c.json(
+        {
+          error: 'ACCOUNT_TEMPORARILY_LOCKED',
+          message: 'Too many failed attempts. Please wait 15 minutes before trying again.',
+        },
+        429
+      );
+    }
+
+    if (
+      existing &&
+      (existing.role === UserRole.SUPER_ADMIN ||
+        existing.role === UserRole.MERCHANT ||
+        (existing.role === UserRole.ADMIN && normalizePublicEmail(existing.email) !== null))
+    ) {
+      return c.json(
+        {
+          error: 'PRIVILEGED_AUTH_REQUIRED',
+          message:
+            'Merchant, Admin, and Super Admin accounts must sign in using their email, password, and 2FA credentials.',
+        },
+        403
+      );
+    }
+
+    let nextMfaStep = existing?.mfa_last_used_step ?? null;
+    let updatedRecoveryJson: string | null = null;
+    let remainingRecoveryCodes = existing
+      ? countRemainingRecoveryCodes(existing.mfa_recovery_codes_json)
+      : 0;
+
+    if (existing && existing.mfa_enabled && existing.mfa_secret) {
+      const candidateRecovery =
+        parsed.data.recoveryCode?.trim() ||
+        (isLikelyRecoveryCode(parsed.data.mfaCode) ? parsed.data.mfaCode?.trim() : '');
+      const candidateTotp = !candidateRecovery ? parsed.data.mfaCode?.trim() || '' : '';
+
+      if (candidateRecovery) {
+        const res = await consumeMfaRecoveryCodeAsync(existing.mfa_recovery_codes_json, candidateRecovery);
+        if (!res.valid || !res.updatedJson) {
+          return c.json(
+            { error: 'INVALID_RECOVERY_CODE', message: 'Invalid or already used MFA recovery code.' },
+            401
+          );
+        }
+        updatedRecoveryJson = res.updatedJson;
+        remainingRecoveryCodes = res.remaining;
+      } else {
+        const plainSecret = await decryptMfaSecretAsync(existing.mfa_secret, c.env);
+        const stepCheck =
+          plainSecret && candidateTotp
+            ? await verifyTotpCodeWithStepAsync(plainSecret, candidateTotp, existing.mfa_last_used_step)
+            : { valid: false, matchedStep: null };
+        if (stepCheck.replayed) {
+          return c.json(
+            {
+              error: 'MFA_CODE_REPLAYED',
+              message: 'This 6-digit authenticator code has already been used. Wait for the next code and try again.',
+            },
+            401
+          );
+        }
+        if (!stepCheck.valid || stepCheck.matchedStep === null) {
+          const mfaChallengeToken = await createPiOauthMfaPendingTokenAsync(
+            { userId: existing.id, piUid, piUsername, piWalletAddress },
+            cfg.sessionSecret
+          );
+          return c.json(
+            {
+              error: 'MFA_REQUIRED',
+              message: 'Valid 6-digit authenticator MFA code or recovery code required',
+              mfaChallengeToken,
+            },
+            401
+          );
+        }
+        nextMfaStep = stepCheck.matchedStep;
+      }
+    }
+
+    if (challengeTokenToConsume) {
+      const chHash = await sha256HexAsync(challengeTokenToConsume);
+      const chConsume = await db
+        .prepare(
+          `INSERT OR IGNORE INTO idempotency_keys (idempotency_key, scope, response_status, response_body_json)
+           VALUES (?, 'pi_sdk_mfa_ticket', 200, '{}')`
+        )
+        .bind(`pi_sdk_mfa:${chHash}`)
+        .run();
+      if ((chConsume.meta?.changes || 0) === 0) {
+        return c.json(
+          {
+            error: 'INVALID_OAUTH_STATE',
+            message: 'Pi verification challenge already used. Please tap Sign in with Pi Browser again.',
+          },
+          401
+        );
+      }
+    }
+
+    const isNewUser = !existing;
+    const userId = existing ? existing.id : generateId('usr');
+    const role: UserRole = existing ? existing.role : UserRole.BUYER;
+    const fullName = existing ? existing.full_name : `@${piUsername}`;
+    const email = existing ? normalizePublicEmail(existing.email) : null;
+    const emailVerified = existing ? Boolean(existing.email_verified) : false;
+    const mfaEnabled = existing ? Boolean(existing.mfa_enabled) : false;
+    const hasPassword = existing ? Boolean(existing.has_password) : false;
+    const finalWalletAddress = piWalletAddress ?? existing?.pi_wallet_address ?? null;
+
+    const sessionToken = generateOpaqueToken(32);
+    const sessionId = generateId('ses');
+    const csrfToken = await generateSessionCsrfTokenAsync(sessionId, cfg.sessionSecret);
+    const tokenHash = await sha256HexAsync(sessionToken);
+
+    const sessionStmt = db
+      .prepare(
+        `INSERT INTO sessions (id, user_id, token_hash, csrf_token, ip_address, user_agent, last_activity_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now', '+7 days'))`
+      )
+      .bind(sessionId, userId, tokenHash, csrfToken, ip, c.req.header('user-agent') || null);
+
+    const auditStmt = await buildAuditInsertStatement(db, {
+      actorUserId: userId,
+      actorRole: role,
+      action: 'PI_SDK_LOGIN_SUCCEEDED',
+      entityType: 'user',
+      entityId: userId,
+      natureOfChange: isNewUser
+        ? `Provisioned Pi Browser SDK buyer account (@${piUsername}) via ${piClient.getMode()}`
+        : `Authenticated existing ${role} via Pi Browser SDK (@${piUsername})`,
+      metadata: { piUid, piUsername, isNewUser, mode: piClient.getMode() },
+      ipAddress: ip,
+    });
+
+    const buildSdkStatements = async (useLegacySchema: boolean): Promise<D1PreparedStatement[]> => {
+      const stmts: D1PreparedStatement[] = [];
+      if (existing) {
+        if (useLegacySchema) {
+          stmts.push(
+            db
+              .prepare(
+                `UPDATE users
+                 SET pi_username = ?, pi_wallet_address = COALESCE(?, pi_wallet_address),
+                     updated_at = datetime('now')
+                 WHERE id = ?`
+              )
+              .bind(piUsername, piWalletAddress, userId)
+          );
+        } else {
+          stmts.push(
+            db
+              .prepare(
+                `UPDATE users
+                 SET pi_username = ?, pi_wallet_address = COALESCE(?, pi_wallet_address),
+                     pi_linked_at = COALESCE(pi_linked_at, datetime('now')),
+                     mfa_last_used_step = COALESCE(?, mfa_last_used_step),
+                     mfa_recovery_codes_json = COALESCE(?, mfa_recovery_codes_json),
+                     updated_at = datetime('now')
+                 WHERE id = ?`
+              )
+              .bind(piUsername, piWalletAddress, nextMfaStep, updatedRecoveryJson, userId)
+          );
+          if (updatedRecoveryJson !== null) {
+            const recAudit = await buildAuditInsertStatement(db, {
+              actorUserId: userId,
+              actorRole: role,
+              action: 'MFA_RECOVERY_CODE_USED',
+              entityType: 'user',
+              entityId: userId,
+              metadata: { remainingRecoveryCodes },
+              ipAddress: ip,
+            });
+            stmts.push(recAudit.statement);
+          }
+        }
+      } else {
+        if (useLegacySchema) {
+          stmts.push(
+            db
+              .prepare(
+                `INSERT INTO users (id, email, password_hash, role, full_name, email_verified, pi_uid, pi_username, pi_wallet_address)
+                 VALUES (?, ?, '', 'BUYER', ?, 0, ?, ?, ?)`
+              )
+              .bind(userId, formatInternalPiOauthEmail(piUid), fullName, piUid, piUsername, piWalletAddress)
+          );
+        } else {
+          stmts.push(
+            db
+              .prepare(
+                `INSERT INTO users (id, email, password_hash, role, full_name, email_verified, pi_uid, pi_username, pi_wallet_address, pi_linked_at)
+                 VALUES (?, ?, '', 'BUYER', ?, 0, ?, ?, ?, datetime('now'))`
+              )
+              .bind(userId, formatInternalPiOauthEmail(piUid), fullName, piUid, piUsername, piWalletAddress)
+          );
+        }
+        stmts.push(
+          db
+            .prepare(`INSERT INTO buyer_profiles (id, user_id, default_region) VALUES (?, ?, 'GLOBAL')`)
+            .bind(generateId('buy'), userId)
+        );
+      }
+      stmts.push(sessionStmt, auditStmt.statement);
+      return stmts;
+    };
+
+    try {
+      await db.batch(await buildSdkStatements(pre0011));
+    } catch (err) {
+      if (!isMissingSchemaError(err)) throw err;
+      await db.batch(await buildSdkStatements(true));
+    }
+    setSessionCookie(c, sessionToken, cfg.isProduction);
+
+    return c.json({
+      user: {
+        id: userId,
+        email,
+        fullName,
+        role,
+        emailVerified,
+        mfaEnabled,
+        mfaSetupRequired: false,
+        recoveryCodesRemaining: remainingRecoveryCodes,
+        hasPassword,
+        piUid,
+        piUsername,
+        piWalletAddress: finalWalletAddress,
+        piLinkedAt: existing?.pi_linked_at || new Date().toISOString(),
+        merchantId: existing?.merchant_id || undefined,
+        businessName: existing?.business_name || undefined,
+        merchantVerificationStatus: existing?.verification_status || undefined,
+        planTier: existing?.plan_tier || undefined,
+      },
+      csrfToken,
+      isNewUser,
+      mode: 'signin',
+      authMethod: 'pi_sdk',
       idlePolicy: await getIdleSessionPolicy(db),
     });
   });
@@ -1448,18 +1980,7 @@ export function createAuthRoutes(
       return c.json({ authenticated: false, user: null, idlePolicy });
     }
 
-    const row = await db
-      .prepare(
-        `SELECT u.id, u.email, u.full_name, u.role, u.email_verified, u.mfa_enabled,
-                u.mfa_recovery_codes_json, u.pi_uid, u.pi_username, u.pi_wallet_address, u.pi_linked_at,
-                (u.password_hash IS NOT NULL AND u.password_hash != '') as has_password,
-                m.id as merchant_id, m.business_name, m.verification_status, m.plan_tier
-         FROM users u
-         LEFT JOIN merchants m ON m.user_id = u.id
-         WHERE u.id = ?`
-      )
-      .bind(auth.userId)
-      .first<Record<string, unknown>>();
+    const row = await fetchAuthProfileByIdWithFallback(db, auth.userId);
 
     if (!row) {
       return c.json({ authenticated: false, user: null, idlePolicy });
@@ -1659,12 +2180,25 @@ export function createAuthRoutes(
       ipAddress: getClientIp(c.req.raw.headers),
     });
 
-    await db.batch([
-      db
-        .prepare("UPDATE users SET mfa_pending_secret = ?, updated_at = datetime('now') WHERE id = ?")
-        .bind(encryptedPending, auth.userId),
-      auditStmt.statement,
-    ]);
+    try {
+      await db.batch([
+        db
+          .prepare("UPDATE users SET mfa_pending_secret = ?, updated_at = datetime('now') WHERE id = ?")
+          .bind(encryptedPending, auth.userId),
+        auditStmt.statement,
+      ]);
+    } catch (err) {
+      if (isMissingSchemaError(err)) {
+        return c.json(
+          {
+            error: 'DATABASE_MIGRATION_REQUIRED',
+            message: 'Staged 2FA setup requires database migration 0011_auth_2fa_recovery.sql on D1.',
+          },
+          503
+        );
+      }
+      throw err;
+    }
 
     return c.json({ secret, otpauthUrl, qrCodeDataUrl, pendingConfirmation: true });
   });
@@ -1676,14 +2210,32 @@ export function createAuthRoutes(
 
     const db = c.env.DB;
     const auth = c.get('auth')!;
-    const user = await db
-      .prepare('SELECT mfa_secret, mfa_pending_secret, mfa_last_used_step FROM users WHERE id = ?')
-      .bind(auth.userId)
-      .first<{
-        mfa_secret: string | null;
-        mfa_pending_secret: string | null;
-        mfa_last_used_step: number | null;
-      }>();
+    let user: {
+      mfa_secret: string | null;
+      mfa_pending_secret: string | null;
+      mfa_last_used_step: number | null;
+    } | null = null;
+    try {
+      user = await db
+        .prepare('SELECT mfa_secret, mfa_pending_secret, mfa_last_used_step FROM users WHERE id = ?')
+        .bind(auth.userId)
+        .first<{
+          mfa_secret: string | null;
+          mfa_pending_secret: string | null;
+          mfa_last_used_step: number | null;
+        }>();
+    } catch (err) {
+      if (isMissingSchemaError(err)) {
+        return c.json(
+          {
+            error: 'DATABASE_MIGRATION_REQUIRED',
+            message: 'Enabling 2FA requires database migration 0011_auth_2fa_recovery.sql on D1.',
+          },
+          503
+        );
+      }
+      throw err;
+    }
 
     const storedCandidate = user?.mfa_pending_secret || user?.mfa_secret;
     const plainSecret = await decryptMfaSecretAsync(storedCandidate, c.env);
@@ -2009,17 +2561,32 @@ export function createAuthRoutes(
         ipAddress: getClientIp(c.req.raw.headers),
       });
 
-      await db.batch([
-        db
-          .prepare(
-            `UPDATE users
-             SET pi_uid = ?, pi_username = ?, pi_wallet_address = COALESCE(?, pi_wallet_address),
-                 pi_linked_at = COALESCE(pi_linked_at, datetime('now')), updated_at = datetime('now')
-             WHERE id = ?`
-          )
-          .bind(piUser.uid, piUser.username, walletAddress, auth.userId),
-        auditStmt.statement,
-      ]);
+      try {
+        await db.batch([
+          db
+            .prepare(
+              `UPDATE users
+               SET pi_uid = ?, pi_username = ?, pi_wallet_address = COALESCE(?, pi_wallet_address),
+                   pi_linked_at = COALESCE(pi_linked_at, datetime('now')), updated_at = datetime('now')
+               WHERE id = ?`
+            )
+            .bind(piUser.uid, piUser.username, walletAddress, auth.userId),
+          auditStmt.statement,
+        ]);
+      } catch (err) {
+        if (!isMissingSchemaError(err)) throw err;
+        await db.batch([
+          db
+            .prepare(
+              `UPDATE users
+               SET pi_uid = ?, pi_username = ?, pi_wallet_address = COALESCE(?, pi_wallet_address),
+                   updated_at = datetime('now')
+               WHERE id = ?`
+            )
+            .bind(piUser.uid, piUser.username, walletAddress, auth.userId),
+          auditStmt.statement,
+        ]);
+      }
 
       return c.json({
         linked: true,

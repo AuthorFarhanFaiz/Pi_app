@@ -6,18 +6,19 @@ import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
 import { createApiApp } from '../../apps/api/src/app.ts';
 import workerEntry from '../../apps/worker/src/index.ts';
-import { generateTotpCodeAsync } from '../../apps/worker/src/crypto.ts';
+import { decryptSecretAsync, encryptSecretAsync, generateTotpCodeAsync } from '../../apps/worker/src/crypto.ts';
 import type { WorkerEnv } from '../../apps/worker/src/types.ts';
 import { openConfiguredDatabase } from '../../packages/payment-core/src/db.ts';
-import { generateTotpCode } from '../../packages/security/src/crypto.ts';
+import { decryptSecret, encryptSecret, generateTotpCode } from '../../packages/security/src/crypto.ts';
 
-function createWorkerD1(): { sqlite: Database.Database; d1: D1Database } {
+function createWorkerD1(maxMigrationNumber?: number): { sqlite: Database.Database; d1: D1Database } {
   const sqlite = new Database(':memory:');
   sqlite.pragma('foreign_keys = ON');
   const migrationsDir = path.resolve(process.cwd(), 'database/d1/migrations');
   const files = fs
     .readdirSync(migrationsDir)
     .filter((f) => f.endsWith('.sql'))
+    .filter((f) => (maxMigrationNumber === undefined ? true : parseInt(f, 10) <= maxMigrationNumber))
     .sort((a, b) => parseInt(a, 10) - parseInt(b, 10));
   for (const f of files) {
     sqlite.exec(fs.readFileSync(path.join(migrationsDir, f), 'utf8'));
@@ -921,6 +922,341 @@ describe('Auth Confirmation, Password Reset, AES-GCM 2FA/Recovery, WebAuthn Pass
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       db.close();
+    }
+  });
+
+  it('fails closed in production when CREDENTIAL_ENCRYPTION_KEY is missing or placeholder in Worker & Express crypto', async () => {
+    await expect(
+      encryptSecretAsync('top-secret-totp', { ENVIRONMENT: 'production' })
+    ).rejects.toThrow(/CREDENTIAL_ENCRYPTION_KEY_REQUIRED/);
+    await expect(
+      encryptSecretAsync('top-secret-totp', {
+        ENVIRONMENT: 'production',
+        CREDENTIAL_ENCRYPTION_KEY: 'replace-with-random-64-hex',
+        WEBHOOK_SIGNING_SECRET: 'fallback-should-not-be-used-in-production-1234',
+      })
+    ).rejects.toThrow(/CREDENTIAL_ENCRYPTION_KEY_REQUIRED/);
+
+    const encryptedWorker = await encryptSecretAsync('top-secret-totp', {
+      ENVIRONMENT: 'production',
+      CREDENTIAL_ENCRYPTION_KEY: 'a'.repeat(64),
+    });
+    expect(encryptedWorker).toMatch(/^v1\./);
+    expect(
+      await decryptSecretAsync(encryptedWorker, {
+        ENVIRONMENT: 'production',
+        CREDENTIAL_ENCRYPTION_KEY: 'a'.repeat(64),
+      })
+    ).toBe('top-secret-totp');
+
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevKey = process.env.CREDENTIAL_ENCRYPTION_KEY;
+    try {
+      process.env.NODE_ENV = 'production';
+      delete process.env.CREDENTIAL_ENCRYPTION_KEY;
+      expect(() => encryptSecret('top-secret-node')).toThrow(/CREDENTIAL_ENCRYPTION_KEY_REQUIRED/);
+
+      process.env.CREDENTIAL_ENCRYPTION_KEY = 'b'.repeat(64);
+      const encryptedNode = encryptSecret('top-secret-node');
+      expect(encryptedNode).toMatch(/^v1\./);
+      expect(decryptSecret(encryptedNode)).toBe('top-secret-node');
+    } finally {
+      if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevNodeEnv;
+      if (prevKey === undefined) delete process.env.CREDENTIAL_ENCRYPTION_KEY;
+      else process.env.CREDENTIAL_ENCRYPTION_KEY = prevKey;
+    }
+  });
+
+  it('survives pre-0011 D1 schema for core auth/me/login/passkey/pi-sdk-login while returning 503 DATABASE_MIGRATION_REQUIRED on 0011-only routes', async () => {
+    const { sqlite, d1 } = createWorkerD1(10);
+    const env = makeEnv(d1);
+    const call = (p: string, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      if (!headers.has('cf-connecting-ip')) headers.set('cf-connecting-ip', '198.51.100.11');
+      return workerEntry.fetch(
+        new Request(`https://pi-app.farhanfaiz-author.workers.dev${p}`, { ...init, headers }),
+        env,
+        {
+          waitUntil: () => {},
+          passThroughOnException: () => {},
+        } as unknown as ExecutionContext
+      );
+    };
+
+    try {
+      const regRes = await call('/api/v1/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'pre0011@example.com',
+          password: 'PreMigration123!',
+          confirmPassword: 'PreMigration123!',
+          fullName: 'Pre Migration Buyer',
+          accountType: 'BUYER',
+        }),
+      });
+      expect(regRes.status).toBe(201);
+      const regCookie = extractCookie(regRes, 'ptc_session');
+      const { user, csrfToken } = (await regRes.json()) as { user: { id: string }; csrfToken: string };
+
+      const meRes = await call('/api/v1/auth/me', { headers: { Cookie: regCookie } });
+      expect(meRes.status).toBe(200);
+      expect(((await meRes.json()) as { authenticated: boolean }).authenticated).toBe(true);
+
+      const loginRes = await call('/api/v1/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'pre0011@example.com', password: 'PreMigration123!' }),
+      });
+      expect(loginRes.status).toBe(200);
+
+      const passkeyFixture = createEs256PasskeyFixture();
+      sqlite
+        .prepare(
+          `INSERT INTO webauthn_credentials (id, user_id, credential_id, public_key_b64, counter, transports_json, device_label)
+           VALUES ('wak_pre0011', ?, ?, ?, 0, '["internal"]', 'TouchID')`
+        )
+        .run(user.id, passkeyFixture.credId, passkeyFixture.publicKeyB64);
+
+      const passkeyOpt = await call('/api/v1/auth/webauthn/login/options', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'pre0011@example.com' }),
+      });
+      expect(passkeyOpt.status).toBe(200);
+      const { challengeId, options } = (await passkeyOpt.json()) as {
+        challengeId: string;
+        options: { challenge: string; rpId: string };
+      };
+      const assertion = passkeyFixture.signAssertion(
+        options.challenge,
+        options.rpId,
+        'https://pi-app.farhanfaiz-author.workers.dev',
+        1
+      );
+      const passkeyVerify = await call('/api/v1/auth/webauthn/login/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ challengeId, response: assertion }),
+      });
+      expect(passkeyVerify.status).toBe(200);
+
+      const sdkLoginRes = await call('/api/v1/auth/pi-sdk-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accessToken: 'pi_sandbox_token_pre0011_buyer' }),
+      });
+      expect(sdkLoginRes.status).toBe(200);
+
+      const forgotRes = await call('/api/v1/auth/forgot-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'pre0011@example.com' }),
+      });
+      expect(forgotRes.status).toBe(503);
+      expect(((await forgotRes.json()) as { error: string }).error).toBe('DATABASE_MIGRATION_REQUIRED');
+
+      const mfaSetupRes = await call('/api/v1/auth/mfa/setup', {
+        method: 'POST',
+        headers: { Cookie: regCookie, 'X-CSRF-Token': csrfToken },
+      });
+      expect(mfaSetupRes.status).toBe(503);
+      expect(((await mfaSetupRes.json()) as { error: string }).error).toBe('DATABASE_MIGRATION_REQUIRED');
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('supports Pi Browser SDK login on Worker & Express, enforces privileged auth boundaries, 2FA mfaChallengeToken replay protection, COOP headers, and WebAuthn UTC lockout', async () => {
+    const { sqlite, d1 } = createWorkerD1();
+    const env = makeEnv(d1);
+    const call = (p: string, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      if (!headers.has('cf-connecting-ip')) headers.set('cf-connecting-ip', '198.51.100.12');
+      return workerEntry.fetch(
+        new Request(`https://pi-app.farhanfaiz-author.workers.dev${p}`, { ...init, headers }),
+        env,
+        {
+          waitUntil: () => {},
+          passThroughOnException: () => {},
+        } as unknown as ExecutionContext
+      );
+    };
+
+    const db = openConfiguredDatabase(':memory:');
+    const { app } = createApiApp({ db });
+    const server = await new Promise<http.Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    try {
+      // 1. COOP header + forgot/reset confirmPassword parity
+      const workerHealth = await call('/api/v1/health');
+      expect(workerHealth.headers.get('cross-origin-opener-policy')).toBe('same-origin-allow-popups');
+      const expressHealth = await fetch(`${baseUrl}/api/v1/health`);
+      expect(expressHealth.headers.get('cross-origin-opener-policy')).toBe('same-origin-allow-popups');
+
+      const missingConfirmReset = await call('/api/v1/auth/reset-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: '0'.repeat(64), newPassword: 'ValidPassword123!' }),
+      });
+      expect(missingConfirmReset.status).toBe(400);
+
+      const forgotWorker = await call('/api/v1/auth/forgot-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'nobody@example.com' }),
+      });
+      expect(forgotWorker.status).toBe(200);
+      expect(((await forgotWorker.json()) as { emailDeliveryConfigured: boolean }).emailDeliveryConfigured).toBe(false);
+
+      // 2. Worker /pi-sdk-login creates BUYER + cookie + blocks privileged + handles 2FA challenge single-use
+      const workerSdk = await call('/api/v1/auth/pi-sdk-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accessToken: 'pi_sandbox_token_worker_sdk_01' }),
+      });
+      expect(workerSdk.status).toBe(200);
+      expect(extractCookie(workerSdk, 'ptc_session')).toMatch(/^ptc_session=/);
+      const workerSdkJson = (await workerSdk.json()) as {
+        user: { id: string; role: string };
+        csrfToken: string;
+        authMethod: string;
+      };
+      expect(workerSdkJson.user.role).toBe('BUYER');
+      expect(workerSdkJson.authMethod).toBe('pi_sdk');
+
+      // WebAuthn UTC lockout test without 'Z' suffix on locked_until
+      const buyerPasskey = createEs256PasskeyFixture();
+      sqlite
+        .prepare(
+          `INSERT INTO webauthn_credentials (id, user_id, credential_id, public_key_b64, counter, transports_json, device_label)
+           VALUES ('wak_lockout', ?, ?, ?, 0, '["internal"]', 'Lockout Key')`
+        )
+        .run(workerSdkJson.user.id, buyerPasskey.credId, buyerPasskey.publicKeyB64);
+
+      sqlite
+        .prepare("UPDATE users SET locked_until = datetime('now', '+5 minutes') WHERE id = ?")
+        .run(workerSdkJson.user.id);
+
+      const lockedOpt = await call('/api/v1/auth/webauthn/login/options', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const lockedOptJson = (await lockedOpt.json()) as {
+        challengeId: string;
+        options: { challenge: string; rpId: string };
+      };
+      const lockedVerify = await call('/api/v1/auth/webauthn/login/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          challengeId: lockedOptJson.challengeId,
+          response: buyerPasskey.signAssertion(
+            lockedOptJson.options.challenge,
+            lockedOptJson.options.rpId,
+            'https://pi-app.farhanfaiz-author.workers.dev',
+            1
+          ),
+        }),
+      });
+      expect(lockedVerify.status).toBe(429);
+      expect(((await lockedVerify.json()) as { error: string }).error).toBe('ACCOUNT_TEMPORARILY_LOCKED');
+
+      // Unlock and test privileged guard on /pi-sdk-login
+      sqlite.prepare('UPDATE users SET locked_until = NULL WHERE id = ?').run(workerSdkJson.user.id);
+      sqlite.prepare("UPDATE users SET role = 'MERCHANT' WHERE id = ?").run(workerSdkJson.user.id);
+      const blockedMerchantSdk = await call('/api/v1/auth/pi-sdk-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accessToken: 'pi_sandbox_token_worker_sdk_01' }),
+      });
+      expect(blockedMerchantSdk.status).toBe(403);
+      expect(((await blockedMerchantSdk.json()) as { error: string }).error).toBe('PRIVILEGED_AUTH_REQUIRED');
+
+      // Restore BUYER and enable MFA on /pi-sdk-login
+      sqlite.prepare("UPDATE users SET role = 'BUYER' WHERE id = ?").run(workerSdkJson.user.id);
+      const cookie = extractCookie(workerSdk, 'ptc_session');
+      const mfaSetup = await call('/api/v1/auth/mfa/setup', {
+        method: 'POST',
+        headers: { Cookie: cookie, 'X-CSRF-Token': workerSdkJson.csrfToken },
+      });
+      const { secret } = (await mfaSetup.json()) as { secret: string };
+      const totp1 = await generateTotpCodeAsync(secret, -1);
+      const enableMfa = await call('/api/v1/auth/mfa/enable', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: cookie,
+          'X-CSRF-Token': workerSdkJson.csrfToken,
+        },
+        body: JSON.stringify({ code: totp1 }),
+      });
+      const { recoveryCodes } = (await enableMfa.json()) as { recoveryCodes: string[] };
+
+      const sdkMfaStep1 = await call('/api/v1/auth/pi-sdk-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accessToken: 'pi_sandbox_token_worker_sdk_01' }),
+      });
+      expect(sdkMfaStep1.status).toBe(401);
+      const sdkStep1Json = (await sdkMfaStep1.json()) as { error: string; mfaChallengeToken: string };
+      expect(sdkStep1Json.error).toBe('MFA_REQUIRED');
+
+      const sdkMfaStep2 = await call('/api/v1/auth/pi-sdk-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mfaChallengeToken: sdkStep1Json.mfaChallengeToken,
+          recoveryCode: recoveryCodes[0],
+        }),
+      });
+      expect(sdkMfaStep2.status).toBe(200);
+
+      const sdkMfaReplay = await call('/api/v1/auth/pi-sdk-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mfaChallengeToken: sdkStep1Json.mfaChallengeToken,
+          recoveryCode: recoveryCodes[1],
+        }),
+      });
+      expect(sdkMfaReplay.status).toBe(401);
+
+      // 3. Production incomplete-secrets guard returns 503 SECURITY_CONFIGURATION_INCOMPLETE
+      const incompleteProdEnv: WorkerEnv = {
+        ...env,
+        ENVIRONMENT: 'production',
+        SESSION_SECRET: 'replace-with-secret',
+      };
+      const prodGuardRes = await workerEntry.fetch(
+        new Request('https://testnet.pi-trade-connect.site/api/v1/auth/pi-sdk-login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ accessToken: 'pi_sandbox_token_worker_sdk_01' }),
+        }),
+        incompleteProdEnv,
+        { waitUntil: () => {}, passThroughOnException: () => {} } as unknown as ExecutionContext
+      );
+      expect(prodGuardRes.status).toBe(503);
+      expect(((await prodGuardRes.json()) as { error: string }).error).toBe('SECURITY_CONFIGURATION_INCOMPLETE');
+
+      // 4. Express parity for /pi-sdk-login
+      const expressSdk = await fetch(`${baseUrl}/api/v1/auth/pi-sdk-login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accessToken: 'pi_sandbox_token_express_sdk_01' }),
+      });
+      expect(expressSdk.status).toBe(200);
+      expect(((await expressSdk.json()) as { authMethod: string }).authMethod).toBe('pi_sdk');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      db.close();
+      sqlite.close();
     }
   });
 });

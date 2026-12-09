@@ -16,6 +16,7 @@ import { apiRequest, asArray, triggerVerifiedDownload, type PageRoute } from '..
 import { formatUserError } from '../lib/errors';
 import { formatInteger, formatPi, humanizeNetworkMode } from '../lib/format';
 import { AlertBanner, Button, PageHeader, StatusText } from '../components/ui';
+import { heroCommerceNetworkImg, woocommerceIntegrationImg } from '../assets/images';
 
 interface PublicMetrics {
   merchantsRegistered: number;
@@ -134,7 +135,7 @@ export function HomePage({ onNavigate }: { onNavigate: (p: PageRoute, subTab?: s
             <div className="relative w-full overflow-hidden rounded-lg border border-subtle bg-surface min-h-[260px] sm:min-h-[340px] shadow-sm">
               {!heroImgFailed ? (
                 <img
-                  src="/src/assets/images/hero_commerce_network_1795186621856.jpg"
+                  src={heroCommerceNetworkImg}
                   alt="TRADE CONNECT PI commerce and payment verification architecture"
                   referrerPolicy="no-referrer"
                   onError={() => setHeroImgFailed(true)}
@@ -501,7 +502,7 @@ export function WooCommercePage({ onNavigate }: { onNavigate: (p: PageRoute, sub
           <div className="h-full min-h-[220px] overflow-hidden rounded-lg border border-subtle bg-surface shadow-xs">
             {!imgFailed ? (
               <img
-                src="/src/assets/images/woocommerce_integration_visual_1795186621869.jpg"
+                src={woocommerceIntegrationImg}
                 alt="TRADE CONNECT PI WooCommerce payment gateway integration"
                 referrerPolicy="no-referrer"
                 onError={() => setImgFailed(true)}

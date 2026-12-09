@@ -220,7 +220,7 @@ export function attachAuthMiddleware(db: Database.Database) {
         if (
           sessionRow &&
           sessionRow.status === 'ACTIVE' &&
-          new Date(sessionRow.expires_at).getTime() > Date.now()
+          parseSqliteUtcTimestampMs(sessionRow.expires_at) > Date.now()
         ) {
           const { timeoutSeconds } = getIdleSessionPolicy(db);
           const lastActivityMs = parseSqliteUtcTimestampMs(sessionRow.last_activity_at);

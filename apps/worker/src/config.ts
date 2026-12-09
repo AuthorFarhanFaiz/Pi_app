@@ -12,6 +12,7 @@ export interface WorkerRuntimeConfig {
   cookieSecret: string;
   webhookSigningSecret: string;
   credentialEncryptionKeyConfigured: boolean;
+  securitySecretsReady: boolean;
   allowedOrigins: string[];
   webauthnOrigin: string | null;
   webauthnRpId: string | null;
@@ -209,6 +210,11 @@ export function loadWorkerConfig(env: Partial<WorkerEnv>, requestUrl?: string): 
 
   const piApiBaseUrl = (strVal(env.PI_API_BASE_URL) || OFFICIAL_PI_API_BASE_URL).replace(/\/+$/, '');
 
+  const hasValidSecret = (raw: string) => Boolean(raw && raw.length >= 32 && !isPlaceholderSecretValue(raw));
+  const rawSecretSet = [rawSession, rawCookie, rawWebhook, rawCredKey];
+  const securitySecretsReady =
+    !isProduction || (rawSecretSet.every(hasValidSecret) && new Set(rawSecretSet).size === 4);
+
   return {
     environment,
     isProduction,
@@ -217,6 +223,7 @@ export function loadWorkerConfig(env: Partial<WorkerEnv>, requestUrl?: string): 
     cookieSecret,
     webhookSigningSecret,
     credentialEncryptionKeyConfigured: Boolean(rawCredKey && !isPlaceholderSecretValue(rawCredKey)),
+    securitySecretsReady,
     allowedOrigins: Array.from(originSet),
     webauthnOrigin,
     webauthnRpId,

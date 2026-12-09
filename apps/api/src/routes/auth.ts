@@ -339,7 +339,7 @@ export function createAuthRouter(
       'If an active account exists for that email, a password reset link or code has been prepared.';
 
     if (isInternalPiOauthEmail(normalizedEmail)) {
-      return res.json({ requested: true, message: genericMessage });
+      return res.json({ requested: true, emailDeliveryConfigured: false, message: genericMessage });
     }
 
     const user = db
@@ -347,7 +347,7 @@ export function createAuthRouter(
       .get(normalizedEmail) as { id: string; role: string; status: string } | undefined;
 
     if (!user || user.status !== 'ACTIVE') {
-      return res.json({ requested: true, message: genericMessage });
+      return res.json({ requested: true, emailDeliveryConfigured: false, message: genericMessage });
     }
 
     const rawResetToken = generateOpaqueToken(24);
@@ -376,6 +376,7 @@ export function createAuthRouter(
 
     return res.json({
       requested: true,
+      emailDeliveryConfigured: false,
       message: genericMessage,
       resetTokenPreview: !cfg.isProduction ? rawResetToken : undefined,
     });
@@ -386,14 +387,14 @@ export function createAuthRouter(
       .object({
         token: z.string().min(16).max(256),
         newPassword: z.string().min(8).max(128),
-        confirmPassword: z.string().max(128).optional(),
+        confirmPassword: z.string().min(8).max(128),
       })
       .safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() });
     }
 
-    if (parsed.data.confirmPassword !== undefined && parsed.data.confirmPassword !== parsed.data.newPassword) {
+    if (parsed.data.confirmPassword !== parsed.data.newPassword) {
       return res.status(400).json({ error: 'PASSWORD_MISMATCH', message: 'Passwords do not match.' });
     }
 
@@ -1247,6 +1248,303 @@ export function createAuthRouter(
       csrfToken,
       isNewUser,
       mode: 'signin',
+      idlePolicy: getIdleSessionPolicy(db),
+    });
+  });
+
+  router.post('/pi-sdk-login', authLimiter, async (req, res) => {
+    const parsed = z
+      .union([
+        z.object({
+          accessToken: z.string().min(10).max(4096),
+          mfaCode: z.string().min(6).max(32).optional(),
+          recoveryCode: z.string().min(6).max(32).optional(),
+        }),
+        z.object({
+          mfaChallengeToken: z.string().min(16).max(2048),
+          mfaCode: z.string().min(6).max(32).optional(),
+          recoveryCode: z.string().min(6).max(32).optional(),
+        }),
+      ])
+      .safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() });
+    }
+
+    const cfg = loadRuntimeConfig();
+    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+
+    let piUid = '';
+    let piUsername = '';
+    let piWalletAddress: string | null = null;
+    let challengeTokenToConsume: string | null = null;
+
+    if ('mfaChallengeToken' in parsed.data) {
+      const ticket = verifyPiOauthMfaPendingToken(parsed.data.mfaChallengeToken, cfg.sessionSecret);
+      if (!ticket.valid || !ticket.userId || !ticket.piUid || !ticket.piUsername) {
+        return res.status(401).json({
+          error: 'INVALID_OAUTH_STATE',
+          message: 'Pi verification challenge expired or invalid. Please tap Sign in with Pi Browser again.',
+        });
+      }
+      piUid = ticket.piUid;
+      piUsername = ticket.piUsername;
+      piWalletAddress = ticket.piWalletAddress ?? null;
+      challengeTokenToConsume = parsed.data.mfaChallengeToken;
+    } else {
+      let piUser: { uid: string; username: string; wallet_address?: string };
+      try {
+        piUser = await piClient.verifyUserAccessToken(parsed.data.accessToken);
+      } catch (err) {
+        return res.status(401).json({
+          error: 'INVALID_PI_TOKEN',
+          message: err instanceof Error ? err.message : 'Unable to verify Pi access token',
+        });
+      }
+
+      piUid = (piUser.uid || '').trim();
+      piUsername = (piUser.username || '').trim();
+      piWalletAddress = piUser.wallet_address?.trim() || null;
+      if (!piUid || !piUsername) {
+        return res.status(401).json({
+          error: 'INVALID_PI_PROFILE',
+          message: 'Pi Network did not return a valid Pioneer profile.',
+        });
+      }
+    }
+
+    const existing = db
+      .prepare(
+        `SELECT u.id, u.email, u.full_name, u.role, u.status, u.email_verified, u.mfa_enabled, u.mfa_secret,
+                u.mfa_last_used_step, u.mfa_recovery_codes_json, u.locked_until,
+                (u.password_hash IS NOT NULL AND u.password_hash != '') as has_password,
+                u.pi_uid, u.pi_username, u.pi_wallet_address, u.pi_linked_at,
+                m.id as merchant_id, m.business_name, m.verification_status, m.plan_tier
+         FROM users u
+         LEFT JOIN merchants m ON m.user_id = u.id
+         WHERE u.pi_uid = ?`
+      )
+      .get(piUid) as
+      | {
+          id: string;
+          email: string | null;
+          full_name: string;
+          role: UserRole;
+          status: string;
+          email_verified: number;
+          mfa_enabled: number;
+          mfa_secret: string | null;
+          mfa_last_used_step: number | null;
+          mfa_recovery_codes_json: string | null;
+          locked_until: string | null;
+          has_password: number;
+          pi_uid: string | null;
+          pi_username: string | null;
+          pi_wallet_address: string | null;
+          pi_linked_at: string | null;
+          merchant_id: string | null;
+          business_name: string | null;
+          verification_status: string | null;
+          plan_tier: string | null;
+        }
+      | undefined;
+
+    if (existing && existing.status !== 'ACTIVE') {
+      return res.status(403).json({ error: 'ACCOUNT_DISABLED', message: 'Account is suspended or locked' });
+    }
+
+    if (existing && existing.locked_until && parseSqliteUtcMs(existing.locked_until) > Date.now()) {
+      return res.status(429).json({
+        error: 'ACCOUNT_TEMPORARILY_LOCKED',
+        message: 'Too many failed attempts. Please wait 15 minutes before trying again.',
+      });
+    }
+
+    if (
+      existing &&
+      (existing.role === UserRole.SUPER_ADMIN ||
+        existing.role === UserRole.MERCHANT ||
+        (existing.role === UserRole.ADMIN && normalizePublicEmail(existing.email) !== null))
+    ) {
+      return res.status(403).json({
+        error: 'PRIVILEGED_AUTH_REQUIRED',
+        message:
+          'Merchant, Admin, and Super Admin accounts must sign in using their email, password, and 2FA credentials.',
+      });
+    }
+
+    let nextMfaStep: number | null = existing?.mfa_last_used_step ?? null;
+    let updatedRecoveryJson: string | null = null;
+    let remainingRecoveryCodes = existing
+      ? countRemainingRecoveryCodes(existing.mfa_recovery_codes_json)
+      : 0;
+
+    if (existing && existing.mfa_enabled && existing.mfa_secret) {
+      const candidateRecovery =
+        parsed.data.recoveryCode?.trim() ||
+        (isLikelyRecoveryCode(parsed.data.mfaCode) ? parsed.data.mfaCode?.trim() : '');
+      const candidateTotp = !candidateRecovery ? parsed.data.mfaCode?.trim() || '' : '';
+
+      if (candidateRecovery) {
+        const resRec = consumeMfaRecoveryCode(existing.mfa_recovery_codes_json, candidateRecovery);
+        if (!resRec.valid || !resRec.updatedJson) {
+          return res.status(401).json({
+            error: 'INVALID_RECOVERY_CODE',
+            message: 'Invalid or already used MFA recovery code.',
+          });
+        }
+        updatedRecoveryJson = resRec.updatedJson;
+        remainingRecoveryCodes = resRec.remaining;
+      } else {
+        const plainSecret = decryptMfaSecret(existing.mfa_secret);
+        const stepCheck =
+          plainSecret && candidateTotp
+            ? verifyTotpCodeWithStep(plainSecret, candidateTotp, existing.mfa_last_used_step)
+            : { valid: false, matchedStep: null };
+        if (stepCheck.replayed) {
+          return res.status(401).json({
+            error: 'MFA_CODE_REPLAYED',
+            message: 'This 6-digit authenticator code has already been used. Wait for the next code and try again.',
+          });
+        }
+        if (!stepCheck.valid || stepCheck.matchedStep === null) {
+          const mfaChallengeToken = createPiOauthMfaPendingToken(
+            { userId: existing.id, piUid, piUsername, piWalletAddress },
+            cfg.sessionSecret
+          );
+          return res.status(401).json({
+            error: 'MFA_REQUIRED',
+            message: 'Valid 6-digit authenticator MFA code or recovery code required',
+            mfaChallengeToken,
+          });
+        }
+        nextMfaStep = stepCheck.matchedStep;
+      }
+    }
+
+    if (challengeTokenToConsume) {
+      const chHash = sha256Hex(challengeTokenToConsume);
+      const chConsume = db
+        .prepare(
+          `INSERT OR IGNORE INTO idempotency_keys (idempotency_key, scope, response_status, response_body_json)
+           VALUES (?, 'pi_sdk_mfa_ticket', 200, '{}')`
+        )
+        .run(`pi_sdk_mfa:${chHash}`);
+      if (chConsume.changes === 0) {
+        return res.status(401).json({
+          error: 'INVALID_OAUTH_STATE',
+          message: 'Pi verification challenge already used. Please tap Sign in with Pi Browser again.',
+        });
+      }
+    }
+
+    const isNewUser = !existing;
+    const userId = existing ? existing.id : `usr_${crypto.randomUUID().replace(/-/g, '')}`;
+    const role: UserRole = existing ? existing.role : UserRole.BUYER;
+    const fullName = existing ? existing.full_name : `@${piUsername}`;
+    const email = existing ? normalizePublicEmail(existing.email) : null;
+    const emailVerified = existing ? Boolean(existing.email_verified) : false;
+    const mfaEnabled = existing ? Boolean(existing.mfa_enabled) : false;
+    const hasPassword = existing ? Boolean(existing.has_password) : false;
+    const finalWalletAddress = piWalletAddress ?? existing?.pi_wallet_address ?? null;
+
+    const sessionToken = generateOpaqueToken(32);
+    const sessionId = `ses_${crypto.randomUUID().replace(/-/g, '')}`;
+    const csrfToken = generateSessionCsrfToken(sessionId);
+
+    db.transaction(() => {
+      if (existing) {
+        db.prepare(
+          `UPDATE users
+           SET pi_username = ?, pi_wallet_address = COALESCE(?, pi_wallet_address),
+               pi_linked_at = COALESCE(pi_linked_at, datetime('now')),
+               mfa_last_used_step = COALESCE(?, mfa_last_used_step),
+               mfa_recovery_codes_json = COALESCE(?, mfa_recovery_codes_json),
+               updated_at = datetime('now')
+           WHERE id = ?`
+        ).run(piUsername, piWalletAddress, nextMfaStep, updatedRecoveryJson, userId);
+
+        if (updatedRecoveryJson !== null) {
+          writeAuditLog(db, {
+            actorUserId: userId,
+            actorRole: role,
+            action: 'MFA_RECOVERY_CODE_USED',
+            entityType: 'user',
+            entityId: userId,
+            metadata: { remainingRecoveryCodes },
+            ipAddress: req.ip,
+          });
+        }
+      } else {
+        db.prepare(
+          `INSERT INTO users (id, email, password_hash, role, full_name, email_verified, pi_uid, pi_username, pi_wallet_address, pi_linked_at)
+           VALUES (?, ?, '', 'BUYER', ?, 0, ?, ?, ?, datetime('now'))`
+        ).run(userId, formatInternalPiOauthEmail(piUid), fullName, piUid, piUsername, piWalletAddress);
+
+        db.prepare(`INSERT INTO buyer_profiles (id, user_id, default_region) VALUES (?, ?, 'GLOBAL')`).run(
+          `buy_${crypto.randomUUID().replace(/-/g, '')}`,
+          userId
+        );
+      }
+
+      db.prepare(
+        `INSERT INTO sessions (id, user_id, token_hash, csrf_token, ip_address, user_agent, last_activity_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now', '+7 days'))`
+      ).run(
+        sessionId,
+        userId,
+        sha256Hex(sessionToken),
+        csrfToken,
+        req.ip || null,
+        req.headers['user-agent'] || null
+      );
+
+      writeAuditLog(db, {
+        actorUserId: userId,
+        actorRole: role,
+        action: 'PI_SDK_LOGIN_SUCCEEDED',
+        entityType: 'user',
+        entityId: userId,
+        natureOfChange: isNewUser
+          ? `Provisioned Pi Browser SDK buyer account (@${piUsername}) via ${piClient.getMode()}`
+          : `Authenticated existing ${role} via Pi Browser SDK (@${piUsername})`,
+        metadata: { piUid, piUsername, isNewUser, mode: piClient.getMode() },
+        ipAddress: req.ip,
+      });
+    })();
+
+    res.cookie('ptc_session', sessionToken, {
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: process.env.NODE_ENV === 'production' && isHttps,
+      path: '/',
+      maxAge: 7 * 24 * 60 * 60 * 1000,
+    });
+
+    return res.json({
+      user: {
+        id: userId,
+        email,
+        fullName,
+        role,
+        emailVerified,
+        mfaEnabled,
+        mfaSetupRequired: false,
+        recoveryCodesRemaining: remainingRecoveryCodes,
+        hasPassword,
+        piUid,
+        piUsername,
+        piWalletAddress: finalWalletAddress,
+        piLinkedAt: existing?.pi_linked_at || new Date().toISOString(),
+        merchantId: existing?.merchant_id || undefined,
+        businessName: existing?.business_name || undefined,
+        merchantVerificationStatus: existing?.verification_status || undefined,
+        planTier: existing?.plan_tier || undefined,
+      },
+      csrfToken,
+      isNewUser,
+      mode: 'signin',
+      authMethod: 'pi_sdk',
       idlePolicy: getIdleSessionPolicy(db),
     });
   });

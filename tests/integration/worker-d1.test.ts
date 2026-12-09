@@ -543,6 +543,7 @@ describe('Cloudflare Workers + Hono + D1 Full-Stack Suite', () => {
           cookieSecret: '2'.repeat(64),
           webhookSigningSecret: '3'.repeat(64),
           credentialEncryptionKeyConfigured: true,
+          securitySecretsReady: true,
           allowedOrigins: ['https://pi-app.farhanfaiz-author.workers.dev'],
           webauthnOrigin: 'https://pi-app.farhanfaiz-author.workers.dev',
           webauthnRpId: 'pi-app.farhanfaiz-author.workers.dev',

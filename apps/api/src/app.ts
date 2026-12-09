@@ -8,6 +8,7 @@ import type Database from 'better-sqlite3';
 import { getDb } from '../../../packages/payment-core/src/db.ts';
 import { runMigrations } from '../../../packages/payment-core/src/migrate.ts';
 import { PiNetworkClient } from '../../../packages/payment-core/src/pi-network-client.ts';
+import { isMissingSchemaError } from '../../../packages/security/src/crypto.ts';
 import { SUBSCRIPTION_PLANS } from '../../../packages/shared/src/pi-constants.ts';
 import {
   apiNoStoreMiddleware,
@@ -58,6 +59,7 @@ export function createApiApp(options?: AppBuildOptions): { app: Express; db: Dat
           frameAncestors: ["'self'"],
         },
       },
+      crossOriginOpenerPolicy: { policy: 'same-origin-allow-popups' },
       crossOriginEmbedderPolicy: false,
     })
   );
@@ -222,6 +224,21 @@ export function createApiApp(options?: AppBuildOptions): { app: Express; db: Dat
       method: req.method,
       message: err.message,
     });
+    if (isMissingSchemaError(err)) {
+      return res.status(503).json({
+        error: 'DATABASE_MIGRATION_REQUIRED',
+        requestId: req.requestId,
+        message:
+          'Database schema update (migration 0011) is pending on this environment. Run database migrations to restore full functionality.',
+      });
+    }
+    if (err.message.includes('CREDENTIAL_ENCRYPTION_KEY_REQUIRED')) {
+      return res.status(503).json({
+        error: 'SECURITY_CONFIGURATION_INCOMPLETE',
+        requestId: req.requestId,
+        message: 'Server credential encryption configuration is incomplete.',
+      });
+    }
     res.status(500).json({
       error: 'INTERNAL_SERVER_ERROR',
       requestId: req.requestId,
