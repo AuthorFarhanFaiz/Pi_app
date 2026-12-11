@@ -1,3 +1,4 @@
+
 import { Menu, UserCircle2, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { PrivacyModeToggle } from '../lib/privacy';
@@ -46,9 +47,11 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
 
   useEffect(() => {
     if (!drawerOpen) return;
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setDrawerOpen(false);
     };
+
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [drawerOpen]);
@@ -76,7 +79,7 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
         </button>
 
         <nav
-          className="hidden lg:flex items-center gap-5 text-sm font-medium text-ink-2"
+          className="hidden xl:flex items-center gap-5 text-sm font-medium text-ink-2"
           aria-label="Primary navigation"
         >
           {primaryNav.map((item) => (
@@ -104,6 +107,7 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
               <div className="hidden xl:block">
                 <PrivacyModeToggle compact />
               </div>
+
               {isMerchant || isAdmin ? (
                 <button
                   type="button"
@@ -113,6 +117,7 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
                   Orders
                 </button>
               ) : null}
+
               <button
                 type="button"
                 onClick={() => handleNav('register')}
@@ -122,6 +127,7 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
                 <UserCircle2 className="h-3.5 w-3.5 text-accent" />
                 <span>Account</span>
               </button>
+
               <button
                 type="button"
                 onClick={() => handleNav(primaryActionPage)}
@@ -139,6 +145,7 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
               >
                 Sign In
               </button>
+
               <button
                 type="button"
                 onClick={() => handleNav('register')}
@@ -152,24 +159,31 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
           <button
             type="button"
             onClick={() => setDrawerOpen((prev) => !prev)}
-            className="lg:hidden inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded-md border border-strong p-2 text-ink hover:bg-surface-hover cursor-pointer"
+            className="xl:hidden inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded-md border border-strong p-2 text-ink hover:bg-surface-hover cursor-pointer"
             aria-label={drawerOpen ? 'Close navigation menu' : 'Open navigation menu'}
             aria-expanded={drawerOpen}
           >
-            {drawerOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
+            {drawerOpen ? (
+              <X className="h-5 w-5" />
+            ) : (
+              <Menu className="h-5 w-5" />
+            )}
           </button>
         </div>
       </div>
 
       {drawerOpen && (
-        <div className="lg:hidden border-t border-subtle bg-surface px-4 py-4 max-h-[calc(100vh-3.5rem)] overflow-y-auto space-y-5 shadow-xl">
+        <div className="xl:hidden border-t border-subtle bg-surface px-4 py-4 max-h-[calc(100vh-3.5rem)] overflow-y-auto space-y-5 shadow-xl">
           <div className="flex items-center justify-between gap-2 rounded-lg border border-subtle bg-surface-alt px-3 py-2.5">
             <span className="text-xs font-medium text-ink-2">Appearance</span>
             <ThemeToggle />
           </div>
 
           <div className="space-y-1">
-            <div className="px-2 pb-1 text-[11px] font-medium text-ink-muted">Browse &amp; Shop</div>
+            <div className="px-2 pb-1 text-[11px] font-medium text-ink-muted">
+              Browse &amp; Shop
+            </div>
+
             {[
               { id: 'home' as PageRoute, label: 'Home Overview' },
               { id: 'explore' as PageRoute, label: 'Explore Categories' },
@@ -194,12 +208,19 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
           </div>
 
           <div className="border-t border-subtle pt-3 space-y-1">
-            <div className="px-2 pb-1 text-[11px] font-medium text-ink-muted">Orders, Wallet &amp; Account</div>
+            <div className="px-2 pb-1 text-[11px] font-medium text-ink-muted">
+              Orders, Wallet &amp; Account
+            </div>
+
             {[
               { id: 'transactions' as PageRoute, subTab: 'all', label: 'Orders & Payment Receipts' },
               { id: 'transactions' as PageRoute, subTab: 'favorites', label: 'Saved Pi Wallets' },
               { id: 'transactions' as PageRoute, subTab: 'disputes', label: 'Disputes & Refunds' },
-              { id: 'register' as PageRoute, subTab: user ? undefined : 'login', label: user ? 'Account & Security Settings' : 'Sign In or Create Account' },
+              {
+                id: 'register' as PageRoute,
+                subTab: user ? undefined : 'login',
+                label: user ? 'Account & Security Settings' : 'Sign In or Create Account',
+              },
             ].map((item) => (
               <button
                 key={item.label}
@@ -213,7 +234,10 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
           </div>
 
           <div className="border-t border-subtle pt-3 space-y-1">
-            <div className="px-2 pb-1 text-[11px] font-medium text-ink-muted">For Businesses &amp; Developers</div>
+            <div className="px-2 pb-1 text-[11px] font-medium text-ink-muted">
+              For Businesses &amp; Developers
+            </div>
+
             {[
               { id: 'woocommerce' as PageRoute, label: 'WooCommerce Plugin' },
               { id: 'api-docs' as PageRoute, label: 'API & SDK Docs' },
@@ -244,6 +268,7 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
                   Open Merchant Portal
                 </button>
               )}
+
               {isAdmin && (
                 <button
                   type="button"
@@ -253,6 +278,7 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
                   Open Admin Console
                 </button>
               )}
+
               {user && (
                 <div className="pt-1">
                   <PrivacyModeToggle />
