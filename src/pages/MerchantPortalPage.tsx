@@ -151,6 +151,12 @@ export function MerchantDashboardPage({
   const [storeName, setStoreName] = useState('');
   const [storePlatform, setStorePlatform] = useState('WOOCOMMERCE');
   const [storeUrl, setStoreUrl] = useState('https://');
+  const [editingStoreId, setEditingStoreId] = useState<string | null>(null);
+  const [editStoreName, setEditStoreName] = useState('');
+  const [editStorePlatform, setEditStorePlatform] = useState('WOOCOMMERCE');
+  const [editStoreUrl, setEditStoreUrl] = useState('');
+  const [editStoreStatus, setEditStoreStatus] = useState<'PENDING' | 'CONNECTED' | 'PAUSED'>('CONNECTED');
+  const [editStoreBusy, setEditStoreBusy] = useState(false);
 
   // Product & Service catalog publishing forms
   const [listingMode, setListingMode] = useState<'PRODUCT' | 'SERVICE'>('PRODUCT');
@@ -197,6 +203,9 @@ export function MerchantDashboardPage({
   const [mfaQrUrl, setMfaQrUrl] = useState('');
   const [mfaOtpAuthUrl, setMfaOtpAuthUrl] = useState('');
   const [mfaCode, setMfaCode] = useState('');
+  const [mfaSetupBusy, setMfaSetupBusy] = useState(false);
+  const [mfaVerifyBusy, setMfaVerifyBusy] = useState(false);
+  const [mfaSecretCopied, setMfaSecretCopied] = useState(false);
   const [mfaEnabledState, setMfaEnabledState] = useState<boolean>(Boolean(user?.mfaEnabled));
   const [recoveryCodesRemaining, setRecoveryCodesRemaining] = useState<number>(
     user?.recoveryCodesRemaining ?? 0
@@ -417,6 +426,45 @@ export function MerchantDashboardPage({
     }
   };
 
+  const startEditStore = (store: Record<string, unknown>) => {
+    setEditingStoreId(String(store.id));
+    setEditStoreName(String(store.store_name || ''));
+    setEditStorePlatform(String(store.platform || 'WOOCOMMERCE'));
+    setEditStoreUrl(String(store.store_url || 'https://'));
+    const rawStatus = String(store.integration_status || 'CONNECTED').toUpperCase();
+    setEditStoreStatus(
+      rawStatus === 'PENDING' || rawStatus === 'PAUSED' ? rawStatus : 'CONNECTED'
+    );
+    setError('');
+    setNotice('');
+  };
+
+  const handleSaveStoreEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingStoreId) return;
+    setError('');
+    setNotice('');
+    setEditStoreBusy(true);
+    try {
+      await apiRequest(`/api/v1/merchants/stores/${encodeURIComponent(editingStoreId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          storeName: editStoreName.trim(),
+          platform: editStorePlatform,
+          storeUrl: editStoreUrl.trim(),
+          integrationStatus: editStoreStatus,
+        }),
+      });
+      setEditingStoreId(null);
+      setNotice('Storefront settings updated.');
+      await loadDashboard();
+    } catch (err) {
+      setError(formatUserError(err));
+    } finally {
+      setEditStoreBusy(false);
+    }
+  };
+
   const handleCreateProduct = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
@@ -610,24 +658,52 @@ export function MerchantDashboardPage({
   };
 
   const handleSetupMfa = async () => {
+    if (mfaSetupBusy) return;
     setError('');
+    setNotice('');
+    setMfaSetupBusy(true);
     try {
       const r = await apiRequest<{ secret: string; otpauthUrl: string; qrCodeDataUrl: string }>(
         '/api/v1/auth/mfa/setup',
-        { method: 'POST' }
+        {
+          method: 'POST',
+          body: JSON.stringify({}),
+          retryOnNetworkError: true,
+        }
       );
       setMfaSecret(r.secret);
       setMfaOtpAuthUrl(r.otpauthUrl);
       setMfaQrUrl(r.qrCodeDataUrl);
+      setMfaCode('');
     } catch (e) {
       setError(formatUserError(e));
+    } finally {
+      setMfaSetupBusy(false);
+    }
+  };
+
+  const handleCopyMfaSecret = async () => {
+    if (!mfaSecret) return;
+    try {
+      await navigator.clipboard.writeText(mfaSecret);
+      setMfaSecretCopied(true);
+      setTimeout(() => setMfaSecretCopied(false), 2000);
+    } catch {
+      // Clipboard fallback harmless
     }
   };
 
   const handleEnableMfa = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (mfaVerifyBusy) return;
+    const normalizedCode = mfaCode.replace(/\s+/g, '');
+    if (!/^\d{6}$/.test(normalizedCode)) {
+      setError('Enter the 6-digit verification code from your authenticator app.');
+      return;
+    }
     setError('');
     setNotice('');
+    setMfaVerifyBusy(true);
     try {
       const r = await apiRequest<{
         mfaEnabled: boolean;
@@ -635,7 +711,7 @@ export function MerchantDashboardPage({
         recoveryCodesRemaining?: number;
       }>('/api/v1/auth/mfa/enable', {
         method: 'POST',
-        body: JSON.stringify({ code: mfaCode }),
+        body: JSON.stringify({ code: normalizedCode }),
       });
       const codes = asArray<string>(r.recoveryCodes);
       const count = r.recoveryCodesRemaining ?? codes.length;
@@ -659,6 +735,8 @@ export function MerchantDashboardPage({
       await loadDashboard();
     } catch (e) {
       setError(formatUserError(e));
+    } finally {
+      setMfaVerifyBusy(false);
     }
   };
 
@@ -1192,9 +1270,9 @@ export function MerchantDashboardPage({
           {notice && <AlertBanner variant="success" message={notice} onDismiss={() => setNotice('')} />}
 
           {!mfaSecret ? (
-            <Button type="button" onClick={handleSetupMfa}>
+            <Button type="button" disabled={mfaSetupBusy} onClick={handleSetupMfa}>
               <QrCode className="h-4 w-4" />
-              <span>Generate Authenticator QR Code</span>
+              <span>{mfaSetupBusy ? 'Generating QR Code...' : 'Generate Authenticator QR Code'}</span>
             </Button>
           ) : (
             <form onSubmit={handleEnableMfa} className="space-y-5">
@@ -1216,6 +1294,15 @@ export function MerchantDashboardPage({
                   <div className="rounded border border-subtle bg-surface p-2.5 font-mono text-xs text-accent break-all">
                     {mfaSecret}
                   </div>
+                  <div className="flex flex-wrap gap-2">
+                    <Button type="button" variant="secondary" size="sm" onClick={handleCopyMfaSecret}>
+                      <Copy className="h-3.5 w-3.5" />
+                      <span>{mfaSecretCopied ? 'Copied Secret' : 'Copy Secret'}</span>
+                    </Button>
+                    <Button type="button" variant="ghost" size="sm" disabled={mfaSetupBusy} onClick={handleSetupMfa}>
+                      {mfaSetupBusy ? 'Refreshing...' : 'Generate New QR'}
+                    </Button>
+                  </div>
                   {mfaOtpAuthUrl && (
                     <div className="font-mono text-[10px] text-ink-muted truncate">{mfaOtpAuthUrl}</div>
                   )}
@@ -1230,15 +1317,16 @@ export function MerchantDashboardPage({
                   <input
                     required
                     minLength={6}
-                    maxLength={6}
+                    maxLength={10}
                     inputMode="numeric"
+                    autoComplete="one-time-code"
                     placeholder="000000"
                     value={mfaCode}
-                    onChange={(e) => setMfaCode(e.target.value)}
+                    onChange={(e) => setMfaCode(e.target.value.replace(/[^\d\s]/g, ''))}
                     className="flex-1 min-h-[44px] rounded-md border border-strong bg-surface-alt px-3 py-2.5 font-mono text-sm tracking-widest text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
                   />
-                  <Button type="submit">
-                    Verify &amp; Unlock Workspace
+                  <Button type="submit" disabled={mfaVerifyBusy}>
+                    {mfaVerifyBusy ? 'Verifying...' : 'Verify & Unlock Workspace'}
                   </Button>
                 </div>
               </div>
@@ -2242,19 +2330,95 @@ export function MerchantDashboardPage({
                 {stores.length === 0 ? (
                   <p className="text-xs text-ink-muted">No storefronts connected yet.</p>
                 ) : (
-                  stores.map((s) => (
-                    <div key={String(s.id)} className="flex flex-wrap items-center justify-between gap-2 border-b border-subtle py-2.5 text-xs">
-                      <div>
-                        <div className="font-semibold text-ink">{String(s.store_name)}</div>
-                        <div className="font-mono text-ink-2">
-                          {String(s.platform)} · {String(s.store_url)}
+                  stores.map((s) => {
+                    const sid = String(s.id);
+                    const isEditing = editingStoreId === sid;
+                    return (
+                      <div key={sid} className="border-b border-subtle py-3 text-xs space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <div className="font-semibold text-ink">{String(s.store_name)}</div>
+                            <div className="font-mono text-ink-2">
+                              {String(s.platform)} · {String(s.store_url)}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <StatusText tone={String(s.integration_status) === 'PAUSED' ? 'neutral' : 'gold'}>
+                              {String(s.environment)} · {humanizeStatus(s.integration_status)}
+                            </StatusText>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => (isEditing ? setEditingStoreId(null) : startEditStore(s))}
+                            >
+                              {isEditing ? 'Cancel' : 'Edit'}
+                            </Button>
+                          </div>
                         </div>
+                        {isEditing && (
+                          <form
+                            onSubmit={handleSaveStoreEdit}
+                            className="rounded-md border border-subtle bg-surface-alt p-3 space-y-3"
+                          >
+                            <div className="grid grid-cols-1 gap-3 md:grid-cols-4">
+                              <input
+                                required
+                                placeholder="Store Name"
+                                value={editStoreName}
+                                onChange={(e) => setEditStoreName(e.target.value)}
+                                className={inputClass}
+                              />
+                              <select
+                                value={editStorePlatform}
+                                onChange={(e) => setEditStorePlatform(e.target.value)}
+                                className={inputClass}
+                              >
+                                <option value="WOOCOMMERCE">WooCommerce</option>
+                                <option value="SHOPIFY">Shopify</option>
+                                <option value="OPENCART">OpenCart</option>
+                                <option value="MAGENTO">Magento</option>
+                                <option value="CUSTOM_JS">Custom JS Storefront</option>
+                                <option value="CUSTOM_PHP">Custom PHP Storefront</option>
+                              </select>
+                              <input
+                                required
+                                type="url"
+                                placeholder="https://yourstore.com"
+                                value={editStoreUrl}
+                                onChange={(e) => setEditStoreUrl(e.target.value)}
+                                className={inputClass}
+                              />
+                              <select
+                                value={editStoreStatus}
+                                onChange={(e) =>
+                                  setEditStoreStatus(e.target.value as 'PENDING' | 'CONNECTED' | 'PAUSED')
+                                }
+                                className={inputClass}
+                              >
+                                <option value="CONNECTED">Connected</option>
+                                <option value="PENDING">Pending</option>
+                                <option value="PAUSED">Paused</option>
+                              </select>
+                            </div>
+                            <div className="flex gap-2">
+                              <Button type="submit" size="sm" disabled={editStoreBusy}>
+                                {editStoreBusy ? 'Saving...' : 'Save Changes'}
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                onClick={() => setEditingStoreId(null)}
+                              >
+                                Cancel
+                              </Button>
+                            </div>
+                          </form>
+                        )}
                       </div>
-                      <StatusText tone="gold">
-                        {String(s.environment)} · {humanizeStatus(s.integration_status)}
-                      </StatusText>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </div>
@@ -3032,9 +3196,15 @@ export function MerchantDashboardPage({
                       </Button>
                     </div>
                   )}
-                  <Button type="button" variant="secondary" onClick={handleSetupMfa}>
+                  <Button type="button" variant="secondary" disabled={mfaSetupBusy} onClick={handleSetupMfa}>
                     <QrCode className="h-3.5 w-3.5 text-accent" />
-                    <span>{mfaEnabledState ? 'Rotate 2FA Secret' : 'Generate 2FA QR Code'}</span>
+                    <span>
+                      {mfaSetupBusy
+                        ? 'Generating QR Code...'
+                        : mfaEnabledState
+                          ? 'Rotate 2FA Secret'
+                          : 'Generate 2FA QR Code'}
+                    </span>
                   </Button>
                   {mfaSecret && (
                     <form onSubmit={handleEnableMfa} className="space-y-3 rounded-md border border-subtle bg-surface-alt p-3">
@@ -3045,14 +3215,17 @@ export function MerchantDashboardPage({
                       <div className="flex gap-2">
                         <input
                           required
-                          maxLength={6}
+                          maxLength={10}
                           inputMode="numeric"
+                          autoComplete="one-time-code"
                           placeholder="6-digit code"
                           value={mfaCode}
-                          onChange={(e) => setMfaCode(e.target.value)}
+                          onChange={(e) => setMfaCode(e.target.value.replace(/[^\d\s]/g, ''))}
                           className="flex-1 min-h-[40px] rounded-md border border-strong bg-surface px-3 py-2 font-mono text-xs text-ink"
                         />
-                        <Button type="submit" size="sm">Confirm</Button>
+                        <Button type="submit" size="sm" disabled={mfaVerifyBusy}>
+                          {mfaVerifyBusy ? 'Verifying...' : 'Confirm'}
+                        </Button>
                       </div>
                     </form>
                   )}

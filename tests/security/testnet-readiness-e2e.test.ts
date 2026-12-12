@@ -10,6 +10,8 @@ import { calculateCommission } from '../../packages/payment-core/src/commission-
 import { piToStroops } from '../../packages/payment-core/src/decimal-money.ts';
 import { PlanTier } from '../../packages/shared/src/types.ts';
 import { parsePathToRoute, routeToPath } from '../../src/lib/router.ts';
+import { ApiError, apiRequest, isPublicOrLoginAuthPath } from '../../src/lib/api.ts';
+import { formatUserError } from '../../src/lib/errors.ts';
 import type { WorkerEnv } from '../../apps/worker/src/types.ts';
 
 const WORKER_SECRETS = {
@@ -735,5 +737,189 @@ describe('TRADE CONNECT PI — Testnet E2E Readiness & Parity Suite', () => {
     expect(routeToPath('transactions', 'invoices')).toBe('/transactions/invoices');
     expect(routeToPath('transactions', 'favorites')).toBe('/transactions/favorites');
     expect(routeToPath('listings', 'cat:electronics-hardware')).toBe('/marketplace?cat=electronics-hardware');
+  });
+
+  it('supports merchant storefront editing (PATCH /stores/:id) with ownership isolation and URL validation', async () => {
+    const { sqlite, d1 } = createWorkerD1();
+    const env = makeWorkerEnv(d1);
+    const app = createWorkerApp();
+
+    const m1 = await registerWorkerUser(app, env, sqlite, {
+      email: 'store.owner1@example.com',
+      role: 'MERCHANT',
+      businessName: 'Owner 1 Storefront Co',
+    });
+    const m2 = await registerWorkerUser(app, env, sqlite, {
+      email: 'store.owner2@example.com',
+      role: 'MERCHANT',
+      businessName: 'Owner 2 Storefront Co',
+    });
+
+    const createRes = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/merchants/stores',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: m1.cookie,
+          'X-CSRF-Token': m1.csrf,
+        },
+        body: JSON.stringify({
+          storeName: 'Alpha Pi Shop',
+          platform: 'WOOCOMMERCE',
+          storeUrl: 'https://alpha-pi-shop.example.com',
+        }),
+      },
+      env
+    );
+    expect(createRes.status).toBe(201);
+    const { storeId } = (await createRes.json()) as { storeId: string };
+    expect(storeId).toBeTruthy();
+
+    // Merchant 2 cannot edit Merchant 1's storefront
+    const idorRes = await app.request(
+      `https://testnet.pi-trade-connect.site/api/v1/merchants/stores/${storeId}`,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: m2.cookie,
+          'X-CSRF-Token': m2.csrf,
+        },
+        body: JSON.stringify({ storeName: 'Hijacked Store' }),
+      },
+      env
+    );
+    expect(idorRes.status).toBe(404);
+
+    // Invalid store URL is rejected
+    const badUrlRes = await app.request(
+      `https://testnet.pi-trade-connect.site/api/v1/merchants/stores/${storeId}`,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: m1.cookie,
+          'X-CSRF-Token': m1.csrf,
+        },
+        body: JSON.stringify({ storeUrl: 'javascript:alert(1)' }),
+      },
+      env
+    );
+    expect(badUrlRes.status).toBe(400);
+    expect(((await badUrlRes.json()) as { error: string }).error).toBe('INVALID_STORE_URL');
+
+    // Merchant 1 updates storefront fields cleanly
+    const patchRes = await app.request(
+      `https://testnet.pi-trade-connect.site/api/v1/merchants/stores/${storeId}`,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: m1.cookie,
+          'X-CSRF-Token': m1.csrf,
+        },
+        body: JSON.stringify({
+          storeName: 'Alpha Pi Shop Updated',
+          platform: 'CUSTOM_JS',
+          storeUrl: 'https://shop-v2.alpha-pi-shop.example.com',
+          integrationStatus: 'PAUSED',
+        }),
+      },
+      env
+    );
+    expect(patchRes.status).toBe(200);
+
+    // Verify persistence in dashboard
+    const dashRes = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/merchants/dashboard',
+      { headers: { Cookie: m1.cookie } },
+      env
+    );
+    expect(dashRes.status).toBe(200);
+    const dashBody = (await dashRes.json()) as {
+      stores: Array<{ id: string; store_name: string; platform: string; store_url: string; integration_status: string }>;
+    };
+    const updatedStore = dashBody.stores.find((s) => s.id === storeId);
+    expect(updatedStore).toEqual(
+      expect.objectContaining({
+        id: storeId,
+        store_name: 'Alpha Pi Shop Updated',
+        platform: 'CUSTOM_JS',
+        store_url: 'https://shop-v2.alpha-pi-shop.example.com',
+        integration_status: 'PAUSED',
+      })
+    );
+
+    sqlite.close();
+  });
+
+  it('has zero duplicate HTTP route registrations across Worker and Express route modules', () => {
+    const routeDirs = [
+      path.resolve(process.cwd(), 'apps/worker/src/routes'),
+      path.resolve(process.cwd(), 'apps/api/src/routes'),
+    ];
+    for (const dir of routeDirs) {
+      for (const file of fs.readdirSync(dir).filter((f) => f.endsWith('.ts'))) {
+        const src = fs.readFileSync(path.join(dir, file), 'utf8');
+        const seen = new Set<string>();
+        const duplicates: string[] = [];
+        const re = /\b(?:app|router)\.(get|post|put|patch|delete)\(\s*['"]([^'"]+)['"]/g;
+        let match: RegExpExecArray | null;
+        while ((match = re.exec(src)) !== null) {
+          const sig = `${match[1].toUpperCase()} ${match[2]}`;
+          if (seen.has(sig)) {
+            duplicates.push(sig);
+          } else {
+            seen.add(sig);
+          }
+        }
+        expect(duplicates, `Duplicate routes in ${file}`).toEqual([]);
+      }
+    }
+  });
+
+  it('retries transient network errors for idempotent TOTP setup, maps API_NETWORK_ERROR cleanly, and matches real login paths', async () => {
+    expect(isPublicOrLoginAuthPath('/api/v1/auth/pi-sdk-login')).toBe(true);
+    expect(isPublicOrLoginAuthPath('/api/v1/auth/pi-oauth/callback')).toBe(true);
+    expect(isPublicOrLoginAuthPath('/api/v1/auth/webauthn/login/options')).toBe(true);
+    expect(isPublicOrLoginAuthPath('/api/v1/auth/webauthn/login/verify')).toBe(true);
+    expect(isPublicOrLoginAuthPath('/api/v1/auth/forgot-password')).toBe(true);
+    expect(isPublicOrLoginAuthPath('/api/v1/auth/reset-password')).toBe(true);
+    expect(isPublicOrLoginAuthPath('/api/v1/auth/mfa/setup')).toBe(false);
+
+    const friendly = formatUserError(
+      new ApiError('Network error reaching API backend: Failed to fetch', {
+        code: 'API_NETWORK_ERROR',
+        status: 0,
+      })
+    );
+    expect(friendly).not.toContain('Failed to fetch');
+    expect(friendly).toContain('TRADE CONNECT PI API');
+
+    const originalFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls += 1;
+      if (calls === 1) {
+        throw new TypeError('Failed to fetch');
+      }
+      return new Response(
+        JSON.stringify({ secret: 'JBSWY3DPEHPK3PXP', otpauthUrl: 'otpauth://totp/test', qrCodeDataUrl: 'data:image/svg+xml;utf8,<svg/>' }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    try {
+      const res = await apiRequest<{ secret: string }>('/api/v1/auth/mfa/setup', {
+        method: 'POST',
+        body: JSON.stringify({}),
+        retryOnNetworkError: true,
+      });
+      expect(calls).toBe(2);
+      expect(res.secret).toBe('JBSWY3DPEHPK3PXP');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

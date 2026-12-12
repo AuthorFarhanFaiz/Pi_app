@@ -24,14 +24,17 @@ export function onAuthInvalidation(listener: AuthInvalidationListener): () => vo
   };
 }
 
-function isPublicOrLoginAuthPath(path: string): boolean {
+export function isPublicOrLoginAuthPath(path: string): boolean {
   const clean = path.split('?')[0];
   return (
     clean === '/api/v1/auth/login' ||
     clean === '/api/v1/auth/register' ||
-    clean === '/api/v1/auth/pi-sdk' ||
-    clean === '/api/v1/auth/pi-oauth/complete' ||
-    clean === '/api/v1/auth/passkey/authenticate' ||
+    clean === '/api/v1/auth/pi-sdk-login' ||
+    clean === '/api/v1/auth/pi-oauth/callback' ||
+    clean === '/api/v1/auth/webauthn/login/options' ||
+    clean === '/api/v1/auth/webauthn/login/verify' ||
+    clean === '/api/v1/auth/forgot-password' ||
+    clean === '/api/v1/auth/reset-password' ||
     clean === '/api/v1/auth/logout'
   );
 }
@@ -68,30 +71,51 @@ export class ApiError extends Error {
   }
 }
 
+export type ApiRequestOptions = RequestInit & {
+  retryOnNetworkError?: boolean;
+};
+
 export async function apiRequest<T = unknown>(
   path: string,
-  options: RequestInit = {}
+  options: ApiRequestOptions = {}
 ): Promise<T> {
-  const headers = new Headers(options.headers || {});
-  if (!headers.has('Content-Type') && options.body) {
+  const { retryOnNetworkError, ...fetchOptions } = options;
+  const method = (fetchOptions.method || 'GET').toUpperCase();
+  const headers = new Headers(fetchOptions.headers || {});
+  if (!headers.has('Content-Type') && fetchOptions.body !== undefined) {
     headers.set('Content-Type', 'application/json');
   }
   headers.set('Accept', 'application/json');
-  if (csrfTokenStore && options.method && !['GET', 'HEAD', 'OPTIONS'].includes(options.method.toUpperCase())) {
+  if (csrfTokenStore && !['GET', 'HEAD', 'OPTIONS'].includes(method)) {
     headers.set('X-CSRF-Token', csrfTokenStore);
   }
 
-  let res: Response;
-  try {
-    res = await fetch(resolveApiUrl(path), {
-      ...options,
-      headers,
-      credentials: 'include',
-    });
-  } catch (networkErr) {
+  const canRetryNetwork = retryOnNetworkError === true || method === 'GET' || method === 'HEAD';
+  const maxAttempts = canRetryNetwork ? 2 : 1;
+  const targetUrl = resolveApiUrl(path);
+
+  let res: Response | undefined;
+  let lastNetworkErr: unknown = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      res = await fetch(targetUrl, {
+        ...fetchOptions,
+        headers,
+        credentials: 'include',
+      });
+      break;
+    } catch (networkErr) {
+      lastNetworkErr = networkErr;
+      if (attempt < maxAttempts) {
+        await new Promise((resolve) => setTimeout(resolve, 350));
+      }
+    }
+  }
+
+  if (!res) {
     throw new ApiError(
-      networkErr instanceof Error && networkErr.message
-        ? `Network error reaching API backend: ${networkErr.message}`
+      lastNetworkErr instanceof Error && lastNetworkErr.message
+        ? `Network error reaching API backend: ${lastNetworkErr.message}`
         : 'Network error reaching API backend.',
       { code: 'API_NETWORK_ERROR', status: 0 }
     );

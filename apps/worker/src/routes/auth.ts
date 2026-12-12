@@ -2104,48 +2104,6 @@ export function createAuthRoutes(
     return c.json({ updatedCount: info.meta.changes || 0 });
   });
 
-  app.get('/notifications', requireAuth, async (c) => {
-    const auth = c.get('auth')!;
-    const res = await c.env.DB
-      .prepare(
-        `SELECT id, category, title, body, is_read, created_at
-         FROM notifications
-         WHERE user_id = ?
-         ORDER BY created_at DESC
-         LIMIT 30`
-      )
-      .bind(auth.userId)
-      .all<{
-        id: string;
-        category: string;
-        title: string;
-        body: string;
-        is_read: number;
-        created_at: string;
-      }>();
-    const notifications = res.results || [];
-    const unreadCount = notifications.filter((n) => !n.is_read).length;
-    return c.json({ notifications, unreadCount });
-  });
-
-  app.post('/notifications/:id/read', requireAuth, async (c) => {
-    const auth = c.get('auth')!;
-    const info = await c.env.DB
-      .prepare('UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?')
-      .bind(c.req.param('id'), auth.userId)
-      .run();
-    return c.json({ updated: (info.meta.changes || 0) > 0 });
-  });
-
-  app.post('/notifications/read-all', requireAuth, async (c) => {
-    const auth = c.get('auth')!;
-    const info = await c.env.DB
-      .prepare('UPDATE notifications SET is_read = 1 WHERE user_id = ? AND is_read = 0')
-      .bind(auth.userId)
-      .run();
-    return c.json({ updatedCount: info.meta.changes || 0 });
-  });
-
   app.delete('/sessions/:sessionId', requireAuth, async (c) => {
     const db = c.env.DB;
     const auth = c.get('auth')!;

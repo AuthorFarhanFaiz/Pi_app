@@ -282,7 +282,8 @@ export function AuthRegisterPage({
     setBusy(true);
     try {
       const cleaned = loginMfa.trim();
-      const isSixDigits = /^\d{6}$/.test(cleaned);
+      const digitsOnly = cleaned.replace(/\s+/g, '');
+      const isSixDigits = /^\d{6}$/.test(digitsOnly);
       const res = await apiRequest<{ user: AuthUser; csrfToken: string }>(
         '/api/v1/auth/login',
         {
@@ -290,7 +291,7 @@ export function AuthRegisterPage({
           body: JSON.stringify({
             email: loginEmail,
             password: loginPassword,
-            mfaCode: cleaned && isSixDigits ? cleaned : undefined,
+            mfaCode: cleaned && isSixDigits ? digitsOnly : undefined,
             recoveryCode: cleaned && !isSixDigits ? cleaned : undefined,
           }),
         }
@@ -567,14 +568,15 @@ export function AuthRegisterPage({
     setBiometricBusy(true);
     try {
       const cleaned = passkeyMfaCode.trim();
-      const isSixDigits = /^\d{6}$/.test(cleaned);
+      const digitsOnly = cleaned.replace(/\s+/g, '');
+      const isSixDigits = /^\d{6}$/.test(digitsOnly);
       const verified = await apiRequest<{ user: AuthUser; csrfToken: string }>(
         '/api/v1/auth/webauthn/login/verify',
         {
           method: 'POST',
           body: JSON.stringify({
             mfaChallengeToken: passkeyMfaToken,
-            mfaCode: isSixDigits ? cleaned : undefined,
+            mfaCode: isSixDigits ? digitsOnly : undefined,
             recoveryCode: !isSixDigits ? cleaned : undefined,
           }),
         }
@@ -603,14 +605,15 @@ export function AuthRegisterPage({
     setBusy(true);
     try {
       const cleaned = piSdkMfaCode.trim();
-      const isSixDigits = /^\d{6}$/.test(cleaned);
+      const digitsOnly = cleaned.replace(/\s+/g, '');
+      const isSixDigits = /^\d{6}$/.test(digitsOnly);
       const verified = await apiRequest<{ user: AuthUser; csrfToken: string }>(
         '/api/v1/auth/pi-sdk-login',
         {
           method: 'POST',
           body: JSON.stringify({
             mfaChallengeToken: piSdkMfaToken,
-            mfaCode: isSixDigits ? cleaned : undefined,
+            mfaCode: isSixDigits ? digitsOnly : undefined,
             recoveryCode: !isSixDigits ? cleaned : undefined,
           }),
         }
@@ -682,7 +685,7 @@ export function AuthRegisterPage({
     try {
       const res = await apiRequest<{ secret: string; otpauthUrl: string; qrCodeDataUrl: string }>(
         '/api/v1/auth/mfa/setup',
-        { method: 'POST' }
+        { method: 'POST', body: JSON.stringify({}), retryOnNetworkError: true }
       );
       setMfaSecret(res.secret);
       setMfaQrUrl(res.qrCodeDataUrl);
@@ -706,7 +709,7 @@ export function AuthRegisterPage({
         recoveryCodesRemaining: number;
       }>('/api/v1/auth/mfa/enable', {
         method: 'POST',
-        body: JSON.stringify({ code: mfaVerifyCode.trim() }),
+        body: JSON.stringify({ code: mfaVerifyCode.replace(/\s+/g, '') }),
       });
       setMfaSecret('');
       setMfaQrUrl('');
@@ -788,12 +791,13 @@ export function AuthRegisterPage({
     setUnlinkBusy(true);
     try {
       const cleanedMfa = unlinkMfa.trim();
-      const isSixDigits = /^\d{6}$/.test(cleanedMfa);
+      const digitsOnly = cleanedMfa.replace(/\s+/g, '');
+      const isSixDigits = /^\d{6}$/.test(digitsOnly);
       await apiRequest('/api/v1/auth/pi-unlink', {
         method: 'POST',
         body: JSON.stringify({
           currentPassword: unlinkPw || undefined,
-          mfaCode: cleanedMfa && isSixDigits ? cleanedMfa : undefined,
+          mfaCode: cleanedMfa && isSixDigits ? digitsOnly : undefined,
           recoveryCode: cleanedMfa && !isSixDigits ? cleanedMfa : undefined,
         }),
       });
@@ -2250,7 +2254,8 @@ export function PiOAuthCallbackPage({
     setMfaBusy(true);
     try {
       const cleaned = mfaInput.trim();
-      const isSixDigits = /^\d{6}$/.test(cleaned);
+      const digitsOnly = cleaned.replace(/\s+/g, '');
+      const isSixDigits = /^\d{6}$/.test(digitsOnly);
       const endpoint = mfaViaSdk ? '/api/v1/auth/pi-sdk-login' : '/api/v1/auth/pi-oauth/callback';
       const res = await apiRequest<{ user: AuthUser; csrfToken: string }>(
         endpoint,
@@ -2258,7 +2263,7 @@ export function PiOAuthCallbackPage({
           method: 'POST',
           body: JSON.stringify({
             mfaChallengeToken,
-            mfaCode: isSixDigits ? cleaned : undefined,
+            mfaCode: isSixDigits ? digitsOnly : undefined,
             recoveryCode: !isSixDigits ? cleaned : undefined,
           }),
         }

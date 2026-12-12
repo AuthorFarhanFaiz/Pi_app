@@ -510,6 +510,87 @@ export function createMerchantsRoutes(
     return c.json({ storeId, integrationStatus: 'CONNECTED' }, 201);
   });
 
+  app.patch('/stores/:id', async (c) => {
+    const auth = c.get('auth')!;
+    const merchantId = auth.merchantId;
+    if (!merchantId) return c.json({ error: 'MERCHANT_NOT_FOUND' }, 404);
+
+    const storeId = c.req.param('id');
+    const body = await c.req.json().catch(() => null);
+    const parsed = z
+      .object({
+        storeName: z.string().trim().min(2).max(120).optional(),
+        platform: z
+          .enum([
+            'WOOCOMMERCE',
+            'SHOPIFY',
+            'OPENCART',
+            'MAGENTO',
+            'CUSTOM_JS',
+            'CUSTOM_PHP',
+            'DIGITAL_STORE',
+            'FREELANCE_SERVICE',
+            'BOOKING',
+            'B2B_WHOLESALE',
+          ])
+          .optional(),
+        storeUrl: z.string().url().optional(),
+        integrationStatus: z.enum(['CONNECTED', 'PAUSED']).optional(),
+      })
+      .safeParse(body);
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+
+    if (parsed.data.storeUrl) {
+      const storeUrlCheck = isSafeHttpUrl(parsed.data.storeUrl);
+      if (!storeUrlCheck.valid) {
+        return c.json({ error: 'INVALID_STORE_URL', message: storeUrlCheck.reason }, 400);
+      }
+    }
+
+    const db = c.env.DB;
+    const existing = await db
+      .prepare('SELECT * FROM merchant_stores WHERE id = ? AND merchant_id = ?')
+      .bind(storeId, merchantId)
+      .first<Record<string, unknown>>();
+    if (!existing) return c.json({ error: 'STORE_NOT_FOUND' }, 404);
+
+    const nextName = parsed.data.storeName ?? String(existing.store_name);
+    const nextPlatform = parsed.data.platform ?? String(existing.platform);
+    const nextUrl = parsed.data.storeUrl ?? String(existing.store_url);
+    const nextStatus = parsed.data.integrationStatus ?? String(existing.integration_status || 'CONNECTED');
+
+    const auditStmt = await buildAuditInsertStatement(db, {
+      actorUserId: auth.userId,
+      actorRole: auth.role,
+      action: 'STORE_UPDATED',
+      entityType: 'merchant_store',
+      entityId: storeId,
+      natureOfChange: `Updated storefront "${nextName}" (${nextPlatform}, status=${nextStatus})`,
+      metadata: { platform: nextPlatform, integrationStatus: nextStatus },
+      ipAddress: getClientIp(c.req.raw.headers),
+    });
+
+    await db.batch([
+      db
+        .prepare(
+          `UPDATE merchant_stores
+           SET store_name = ?, platform = ?, store_url = ?, integration_status = ?, updated_at = datetime('now')
+           WHERE id = ? AND merchant_id = ?`
+        )
+        .bind(nextName, nextPlatform, nextUrl, nextStatus, storeId, merchantId),
+      auditStmt.statement,
+    ]);
+
+    return c.json({
+      updated: true,
+      storeId,
+      storeName: nextName,
+      platform: nextPlatform,
+      storeUrl: nextUrl,
+      integrationStatus: nextStatus,
+    });
+  });
+
   app.post('/api-keys', async (c) => {
     const auth = c.get('auth')!;
     const merchantId = auth.merchantId;
@@ -876,242 +957,6 @@ export function createMerchantsRoutes(
     ]);
 
     return c.json({ serviceId, rateStroops }, 201);
-  });
-
-  app.get('/catalog', async (c) => {
-    const auth = c.get('auth')!;
-    const merchantId = auth.merchantId;
-    if (!merchantId) return c.json({ error: 'MERCHANT_NOT_FOUND' }, 404);
-
-    const db = c.env.DB;
-    const [productsRes, servicesRes] = await Promise.all([
-      db
-        .prepare(
-          `SELECT p.*, i.quantity_available, c.name as category_name
-           FROM products p
-           LEFT JOIN inventory i ON i.product_id = p.id
-           LEFT JOIN categories c ON c.id = p.category_id
-           WHERE p.merchant_id = ?
-           ORDER BY p.created_at DESC`
-        )
-        .bind(merchantId)
-        .all<Record<string, unknown>>(),
-      db
-        .prepare(
-          `SELECT s.*, c.name as category_name
-           FROM services s
-           LEFT JOIN categories c ON c.id = s.category_id
-           WHERE s.merchant_id = ?
-           ORDER BY s.created_at DESC`
-        )
-        .bind(merchantId)
-        .all<Record<string, unknown>>(),
-    ]);
-
-    return c.json({
-      products: (productsRes.results || []).map((p) => ({
-        ...p,
-        listingType: 'PRODUCT',
-        pricePi: stroopsToPi(Number(p.price_stroops || 0)),
-      })),
-      services: (servicesRes.results || []).map((s) => ({
-        ...s,
-        listingType: 'SERVICE',
-        pricePi: stroopsToPi(Number(s.rate_stroops || 0)),
-      })),
-    });
-  });
-
-  app.patch('/products/:id', async (c) => {
-    const auth = c.get('auth')!;
-    const merchantId = auth.merchantId;
-    if (!merchantId) return c.json({ error: 'MERCHANT_NOT_FOUND' }, 404);
-
-    const productId = c.req.param('id');
-    const body = await c.req.json().catch(() => null);
-    const parsed = z
-      .object({
-        title: z.string().trim().min(3).max(160).optional(),
-        description: z.string().trim().min(10).max(2000).optional(),
-        categoryId: z.string().min(2).optional(),
-        pricePi: z.union([z.string(), z.number()]).optional(),
-        stock: z.number().int().min(0).max(1_000_000).optional(),
-        discountBps: z.number().int().min(0).max(5000).optional(),
-        deliveryRegions: z.array(z.string().min(1)).min(1).optional(),
-        imageUrl: z.string().max(300).optional(),
-        isActive: z.boolean().optional(),
-      })
-      .safeParse(body);
-    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
-
-    if (parsed.data.imageUrl && parsed.data.imageUrl.trim()) {
-      const imgCheck = isSafeHttpUrl(parsed.data.imageUrl);
-      if (!imgCheck.valid) {
-        return c.json({ error: 'INVALID_IMAGE_URL', message: imgCheck.reason }, 400);
-      }
-    }
-
-    const db = c.env.DB;
-    const existing = await db
-      .prepare(
-        `SELECT p.*, i.quantity_available
-         FROM products p
-         LEFT JOIN inventory i ON i.product_id = p.id
-         WHERE p.id = ? AND p.merchant_id = ?`
-      )
-      .bind(productId, merchantId)
-      .first<Record<string, unknown>>();
-    if (!existing) return c.json({ error: 'PRODUCT_NOT_FOUND' }, 404);
-
-    let nextPriceStroops = Number(existing.price_stroops);
-    if (parsed.data.pricePi !== undefined) {
-      try {
-        nextPriceStroops = piToStroops(parsed.data.pricePi);
-        if (nextPriceStroops <= 0) throw new Error('Product price must be greater than zero.');
-      } catch (e) {
-        return c.json({ error: 'INVALID_PI_PRICE', message: (e as Error).message }, 400);
-      }
-    }
-
-    const nextTitle = parsed.data.title ?? String(existing.title);
-    const nextDesc = parsed.data.description ?? String(existing.description);
-    const nextCat = parsed.data.categoryId ?? String(existing.category_id);
-    const nextDiscountBps = parsed.data.discountBps ?? Number(existing.discount_bps || 0);
-    const nextRegions = parsed.data.deliveryRegions
-      ? JSON.stringify(parsed.data.deliveryRegions)
-      : String(existing.delivery_regions_json || '["GLOBAL"]');
-    const nextImage =
-      parsed.data.imageUrl !== undefined ? parsed.data.imageUrl.trim() || null : (existing.image_url ?? null);
-    const nextActive = parsed.data.isActive !== undefined ? (parsed.data.isActive ? 1 : 0) : Number(existing.is_active ?? 1);
-    const nextStock = parsed.data.stock ?? Number(existing.quantity_available ?? 0);
-
-    const auditStmt = await buildAuditInsertStatement(db, {
-      actorUserId: auth.userId,
-      actorRole: auth.role,
-      action: 'PRODUCT_UPDATED',
-      entityType: 'product',
-      entityId: productId,
-      natureOfChange: `Updated product "${nextTitle}" (${stroopsToPi(nextPriceStroops)} Pi, stock=${nextStock}, active=${nextActive === 1})`,
-      metadata: { priceStroops: nextPriceStroops, stock: nextStock, isActive: nextActive === 1 },
-      ipAddress: getClientIp(c.req.raw.headers),
-    });
-
-    const stmts: D1PreparedStatement[] = [
-      db
-        .prepare(
-          `UPDATE products
-           SET title = ?, description = ?, category_id = ?, price_stroops = ?, discount_bps = ?,
-               delivery_regions_json = ?, image_url = ?, is_active = ?, updated_at = datetime('now')
-           WHERE id = ? AND merchant_id = ?`
-        )
-        .bind(nextTitle, nextDesc, nextCat, nextPriceStroops, nextDiscountBps, nextRegions, nextImage, nextActive, productId, merchantId),
-      auditStmt.statement,
-    ];
-    if (parsed.data.stock !== undefined) {
-      stmts.push(
-        db
-          .prepare("UPDATE inventory SET quantity_available = ?, updated_at = datetime('now') WHERE product_id = ?")
-          .bind(nextStock, productId)
-      );
-    }
-
-    await db.batch(stmts);
-    return c.json({
-      updated: true,
-      productId,
-      pricePi: stroopsToPi(nextPriceStroops),
-      stock: nextStock,
-      isActive: nextActive === 1,
-    });
-  });
-
-  app.patch('/services/:id', async (c) => {
-    const auth = c.get('auth')!;
-    const merchantId = auth.merchantId;
-    if (!merchantId) return c.json({ error: 'MERCHANT_NOT_FOUND' }, 404);
-
-    const serviceId = c.req.param('id');
-    const body = await c.req.json().catch(() => null);
-    const parsed = z
-      .object({
-        title: z.string().trim().min(3).max(160).optional(),
-        description: z.string().trim().min(10).max(2000).optional(),
-        categoryId: z.string().min(2).optional(),
-        ratePi: z.union([z.string(), z.number()]).optional(),
-        billingUnit: z.enum(['FIXED', 'HOURLY', 'MILESTONE']).optional(),
-        deliveryDays: z.number().int().min(1).max(365).optional(),
-        deliveryRegions: z.array(z.string().min(1)).min(1).optional(),
-        imageUrl: z.string().max(300).optional(),
-        isActive: z.boolean().optional(),
-      })
-      .safeParse(body);
-    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
-
-    if (parsed.data.imageUrl && parsed.data.imageUrl.trim()) {
-      const imgCheck = isSafeHttpUrl(parsed.data.imageUrl);
-      if (!imgCheck.valid) {
-        return c.json({ error: 'INVALID_IMAGE_URL', message: imgCheck.reason }, 400);
-      }
-    }
-
-    const db = c.env.DB;
-    const existing = await db
-      .prepare('SELECT * FROM services WHERE id = ? AND merchant_id = ?')
-      .bind(serviceId, merchantId)
-      .first<Record<string, unknown>>();
-    if (!existing) return c.json({ error: 'SERVICE_NOT_FOUND' }, 404);
-
-    let nextRateStroops = Number(existing.rate_stroops);
-    if (parsed.data.ratePi !== undefined) {
-      try {
-        nextRateStroops = piToStroops(parsed.data.ratePi);
-        if (nextRateStroops <= 0) throw new Error('Service rate must be greater than zero.');
-      } catch (e) {
-        return c.json({ error: 'INVALID_PI_RATE', message: (e as Error).message }, 400);
-      }
-    }
-
-    const nextTitle = parsed.data.title ?? String(existing.title);
-    const nextDesc = parsed.data.description ?? String(existing.description);
-    const nextCat = parsed.data.categoryId ?? String(existing.category_id);
-    const nextUnit = parsed.data.billingUnit ?? String(existing.billing_unit || 'FIXED');
-    const nextDays = parsed.data.deliveryDays ?? Number(existing.delivery_days || 7);
-    const nextRegions = parsed.data.deliveryRegions
-      ? JSON.stringify(parsed.data.deliveryRegions)
-      : String(existing.delivery_regions_json || '["GLOBAL"]');
-    const nextImage =
-      parsed.data.imageUrl !== undefined ? parsed.data.imageUrl.trim() || null : (existing.image_url ?? null);
-    const nextActive = parsed.data.isActive !== undefined ? (parsed.data.isActive ? 1 : 0) : Number(existing.is_active ?? 1);
-
-    const auditStmt = await buildAuditInsertStatement(db, {
-      actorUserId: auth.userId,
-      actorRole: auth.role,
-      action: 'SERVICE_UPDATED',
-      entityType: 'service',
-      entityId: serviceId,
-      natureOfChange: `Updated service "${nextTitle}" (${stroopsToPi(nextRateStroops)} Pi, active=${nextActive === 1})`,
-      metadata: { rateStroops: nextRateStroops, billingUnit: nextUnit, isActive: nextActive === 1 },
-      ipAddress: getClientIp(c.req.raw.headers),
-    });
-
-    await db.batch([
-      db
-        .prepare(
-          `UPDATE services
-           SET title = ?, description = ?, category_id = ?, rate_stroops = ?, billing_unit = ?,
-               delivery_days = ?, delivery_regions_json = ?, image_url = ?, is_active = ?, updated_at = datetime('now')
-           WHERE id = ? AND merchant_id = ?`
-        )
-        .bind(nextTitle, nextDesc, nextCat, nextRateStroops, nextUnit, nextDays, nextRegions, nextImage, nextActive, serviceId, merchantId),
-      auditStmt.statement,
-    ]);
-
-    return c.json({
-      updated: true,
-      serviceId,
-      pricePi: stroopsToPi(nextRateStroops),
-      isActive: nextActive === 1,
-    });
   });
 
   app.get('/catalog', async (c) => {

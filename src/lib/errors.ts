@@ -1,6 +1,8 @@
 import { ApiError } from './api';
 
 const ERROR_GUIDANCE: Record<string, string> = {
+  API_NETWORK_ERROR:
+    'Unable to reach the TRADE CONNECT PI API right now (network connection interrupted). Check your internet connection or refresh the page and try again.',
   API_BACKEND_UNREACHABLE:
     'Unable to reach the commerce API right now. Please check your connection and try again.',
   INTERNAL_SERVER_ERROR:
