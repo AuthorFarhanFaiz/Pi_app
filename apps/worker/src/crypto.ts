@@ -799,9 +799,8 @@ export async function createGuestCheckoutTokenAsync(
   return `gct_${payloadB64}.${sigHex}`;
 }
 
-export async function verifyGuestCheckoutTokenAsync(
+export async function inspectAndVerifyGuestCheckoutTokenAsync(
   token: string | undefined | null,
-  expectedOrderId: string,
   secret: string
 ): Promise<{ valid: boolean; orderId?: string; merchantId?: string }> {
   if (!token || typeof token !== 'string' || !token.startsWith('gct_')) {
@@ -829,12 +828,21 @@ export async function verifyGuestCheckoutTokenAsync(
     if (!parsed.orderId || typeof parsed.exp !== 'number' || parsed.exp < Date.now()) {
       return { valid: false };
     }
-    if (parsed.orderId !== expectedOrderId) {
-      return { valid: false };
-    }
     return { valid: true, orderId: parsed.orderId, merchantId: parsed.merchantId };
   } catch {
     return { valid: false };
   }
+}
+
+export async function verifyGuestCheckoutTokenAsync(
+  token: string | undefined | null,
+  expectedOrderId: string,
+  secret: string
+): Promise<{ valid: boolean; orderId?: string; merchantId?: string }> {
+  const inspected = await inspectAndVerifyGuestCheckoutTokenAsync(token, secret);
+  if (!inspected.valid || inspected.orderId !== expectedOrderId) {
+    return { valid: false };
+  }
+  return inspected;
 }
 

@@ -11,6 +11,7 @@ const EXCLUDE_TOP = new Set([
   'SOURCE-CODE',
   'DOCUMENTATION',
   '.wrangler',
+  '.aistudio',
   'PI-TRADE-CONNECT-COMPLETE.zip',
   'PI-TRADE-CONNECT-WOOCOMMERCE-PLUGIN.zip',
 ]);

@@ -109,7 +109,10 @@ export function AiAssistantPage({
     }
   };
 
+  const liveAiUnavailable = Boolean(status && !status.configured);
+
   const handleSend = async (overrideText?: string) => {
+    if (liveAiUnavailable) return;
     const promptText = (overrideText ?? input).trim();
     if (!promptText || sending) return;
     if (!overrideText) setInput('');
@@ -333,8 +336,13 @@ export function AiAssistantPage({
               <div className="flex items-end gap-2">
                 <textarea
                   rows={2}
+                  disabled={liveAiUnavailable}
                   aria-label="Ask TRADE CONNECT AI a question"
-                  placeholder="Ask about buying with Pi, WooCommerce setup, orders, refunds, security, or policies..."
+                  placeholder={
+                    liveAiUnavailable
+                      ? 'Live AI chat is currently unavailable until a server AI provider key is configured. Use Browse Docs to search Verified Knowledge.'
+                      : 'Ask about buying with Pi, WooCommerce setup, orders, refunds, security, or policies...'
+                  }
                   value={input}
                   onChange={(e) => setInput(e.target.value)}
                   onKeyDown={(e) => {
@@ -343,15 +351,15 @@ export function AiAssistantPage({
                       void handleSend();
                     }
                   }}
-                  className="flex-1 min-h-[44px] max-h-32 resize-y rounded-md border border-strong bg-surface px-3 py-2.5 text-sm text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
+                  className="flex-1 min-h-[44px] max-h-32 resize-y rounded-md border border-strong bg-surface px-3 py-2.5 text-sm text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
                 />
                 <Button
                   type="submit"
-                  disabled={sending || !input.trim()}
+                  disabled={liveAiUnavailable || sending || !input.trim()}
                   className="min-h-[44px] px-4"
                 >
                   <Send className="h-4 w-4" />
-                  <span className="hidden sm:inline">Ask AI</span>
+                  <span className="hidden sm:inline">{liveAiUnavailable ? 'Unavailable' : 'Ask AI'}</span>
                 </Button>
               </div>
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-ink-muted">

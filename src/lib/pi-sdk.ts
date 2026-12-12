@@ -8,6 +8,7 @@ export interface PublicPiConfig {
   piAppId: string;
   piOauthClientId?: string;
   piOauthConfigured?: boolean;
+  piOauthReady?: boolean;
   piOauthCallbackUrl?: string;
   piNetworkMode: PiNetworkMode;
   piSdkSandboxMode: boolean;
@@ -15,10 +16,13 @@ export interface PublicPiConfig {
   piCredentialsConfigured: {
     appId: boolean;
     serverApiKey: boolean;
-    oauthClientId?: boolean;
+    oauthClientId: boolean;
   };
   highValuePaymentsEnabled: boolean;
   custodialA2uPayoutsEnabled: boolean;
+  downloadsReady?: boolean;
+  emailDeliveryConfigured?: boolean;
+  aiProviderConfigured?: boolean;
 }
 
 export interface PiSdkInstance {
@@ -47,6 +51,7 @@ const DEFAULT_PUBLIC_CONFIG: PublicPiConfig = {
   piAppId: '',
   piOauthClientId: '',
   piOauthConfigured: false,
+  piOauthReady: false,
   piOauthCallbackUrl: typeof window !== 'undefined' ? `${window.location.origin}/signin/callback` : 'http://localhost:3000/signin/callback',
   piNetworkMode: 'testnet_sandbox',
   piSdkSandboxMode: true,
@@ -58,6 +63,9 @@ const DEFAULT_PUBLIC_CONFIG: PublicPiConfig = {
   },
   highValuePaymentsEnabled: false,
   custodialA2uPayoutsEnabled: false,
+  downloadsReady: false,
+  emailDeliveryConfigured: false,
+  aiProviderConfigured: false,
 };
 
 let lastInitKey = '';
@@ -74,6 +82,41 @@ export function getWindowPi(): PiSdkInstance | null {
   if (typeof window === 'undefined') return null;
   const w = window as unknown as { Pi?: PiSdkInstance };
   return w.Pi || null;
+}
+
+/**
+ * Detect whether the app is actually running inside the Pi Browser WebView.
+ * Checking `Boolean(window.Pi)` alone is unsafe because `<script src="https://sdk.minepi.com/pi-sdk.js">`
+ * defines `window.Pi` inside Chrome, Safari, Edge, and Firefox as well.
+ */
+export function isPiBrowserEnvironment(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  return /PiBrowser/i.test(ua);
+}
+
+export async function waitForWindowPi(timeoutMs = 5000): Promise<PiSdkInstance | null> {
+  const existing = getWindowPi();
+  if (existing) return existing;
+  if (typeof window === 'undefined') return null;
+
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const loaded = getWindowPi();
+    if (loaded) return loaded;
+  }
+  return getWindowPi();
+}
+
+export function buildIncompletePaymentHandler(onLog?: (message: string) => void) {
+  return (incompletePayment: { identifier?: string; transaction?: { txid?: string } }) => {
+    if (!incompletePayment?.identifier) return;
+    onLog?.(`Found incomplete payment (${incompletePayment.identifier}); checking server status...`);
+    void apiRequest(`/api/v1/payments/${encodeURIComponent(incompletePayment.identifier)}/reconcile`, {
+      method: 'POST',
+    }).catch(() => {});
+  };
 }
 
 export function ensurePiSdkInitialized(config: PublicPiConfig): PiSdkInstance {
@@ -121,8 +164,7 @@ export async function detectWebAuthnCapabilities(): Promise<WebAuthnCapabilities
     };
   }
 
-  const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
-  const isPiBrowser = /PiBrowser/i.test(ua) || Boolean(getWindowPi());
+  const isPiBrowser = isPiBrowserEnvironment();
   const secureContext = Boolean(window.isSecureContext);
   const apiAvailable =
     typeof window.PublicKeyCredential !== 'undefined' &&

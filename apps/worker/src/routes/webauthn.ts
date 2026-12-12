@@ -321,6 +321,14 @@ export function createWebAuthnRoutes() {
       );
     }
 
+    const cfg = c.get('runtimeConfig');
+    if (cfg.isProduction && !cfg.securitySecretsReady) {
+      return c.json(
+        { error: 'SECURITY_CONFIGURATION_INCOMPLETE', message: 'Server security secrets are incomplete.' },
+        503
+      );
+    }
+
     const db = c.env.DB;
     const auth = c.get('auth')!;
 
@@ -414,6 +422,7 @@ export function createWebAuthnRoutes() {
         201
       );
     } catch (err) {
+      if (isMissingSchemaError(err)) throw err;
       return c.json(
         {
           error: 'WEBAUTHN_REGISTRATION_ERROR',
@@ -426,6 +435,13 @@ export function createWebAuthnRoutes() {
 
   app.post('/login/options', webauthnLimiter, async (c) => {
     try {
+      const cfg = c.get('runtimeConfig');
+      if (cfg.isProduction && !cfg.securitySecretsReady) {
+        return c.json(
+          { error: 'SECURITY_CONFIGURATION_INCOMPLETE', message: 'Server security secrets are incomplete.' },
+          503
+        );
+      }
       const body = await c.req.json().catch(() => ({}));
       const parsed = z.object({ email: z.string().email().optional().or(z.literal('')) }).safeParse(body);
       if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
@@ -435,7 +451,7 @@ export function createWebAuthnRoutes() {
         c.req.raw.headers,
         c.req.url,
         c.env,
-        c.get('runtimeConfig')
+        cfg
       );
 
       let userId: string | null = null;
@@ -491,6 +507,7 @@ export function createWebAuthnRoutes() {
 
       return c.json({ challengeId, options });
     } catch (err) {
+      if (isMissingSchemaError(err)) throw err;
       return c.json(
         {
           error: 'WEBAUTHN_OPTIONS_ERROR',
@@ -873,6 +890,13 @@ export function createWebAuthnRoutes() {
 
   app.post('/step-up/options', webauthnLimiter, requireAuth, async (c) => {
     try {
+      const cfg = c.get('runtimeConfig');
+      if (cfg.isProduction && !cfg.securitySecretsReady) {
+        return c.json(
+          { error: 'SECURITY_CONFIGURATION_INCOMPLETE', message: 'Server security secrets are incomplete.' },
+          503
+        );
+      }
       const db = c.env.DB;
       const auth = c.get('auth')!;
       const credsRes = await db
@@ -895,7 +919,7 @@ export function createWebAuthnRoutes() {
         c.req.raw.headers,
         c.req.url,
         c.env,
-        c.get('runtimeConfig')
+        cfg
       );
 
       const options = await generateAuthenticationOptions({
@@ -918,6 +942,7 @@ export function createWebAuthnRoutes() {
 
       return c.json({ challengeId, options });
     } catch (err) {
+      if (isMissingSchemaError(err)) throw err;
       return c.json(
         {
           error: 'WEBAUTHN_OPTIONS_ERROR',
@@ -1035,6 +1060,7 @@ export function createWebAuthnRoutes() {
         validMinutes: 15,
       });
     } catch (err) {
+      if (isMissingSchemaError(err)) throw err;
       return c.json(
         {
           error: 'WEBAUTHN_STEP_UP_ERROR',

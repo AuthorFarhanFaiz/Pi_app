@@ -1589,8 +1589,21 @@ export function createAuthRouter(
   });
 
   router.get('/me', (req, res) => {
+    if (!req.auth && req.sessionAuthError === 'AUTH_SERVICE_UNAVAILABLE') {
+      return res.status(503).json({
+        authenticated: false,
+        user: null,
+        error: 'AUTH_SERVICE_UNAVAILABLE',
+        message: 'Unable to verify your active session due to a temporary database error. Please retry shortly.',
+      });
+    }
     if (!req.auth) {
-      return res.json({ authenticated: false, user: null, idlePolicy: getIdleSessionPolicy(db) });
+      return res.json({
+        authenticated: false,
+        user: null,
+        sessionExpiredReason: req.sessionAuthError === 'SESSION_IDLE_EXPIRED' ? 'SESSION_IDLE_EXPIRED' : undefined,
+        idlePolicy: getIdleSessionPolicy(db),
+      });
     }
     const row = db
       .prepare(
@@ -1662,6 +1675,76 @@ export function createAuthRouter(
         isCurrent: s.id === req.auth!.sessionId,
       })),
     });
+  });
+
+  router.get('/notifications', requireAuth, (req, res) => {
+    const rows = db
+      .prepare(
+        `SELECT id, category, title, body, is_read, created_at
+         FROM notifications
+         WHERE user_id = ?
+         ORDER BY created_at DESC
+         LIMIT 30`
+      )
+      .all(req.auth!.userId) as Array<{
+      id: string;
+      category: string;
+      title: string;
+      body: string;
+      is_read: number;
+      created_at: string;
+    }>;
+    const unreadCount = rows.filter((n) => !n.is_read).length;
+    return res.json({ notifications: rows, unreadCount });
+  });
+
+  router.post('/notifications/:id/read', requireAuth, (req, res) => {
+    const info = db
+      .prepare('UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?')
+      .run(req.params.id, req.auth!.userId);
+    return res.json({ updated: info.changes > 0 });
+  });
+
+  router.post('/notifications/read-all', requireAuth, (req, res) => {
+    const info = db
+      .prepare('UPDATE notifications SET is_read = 1 WHERE user_id = ? AND is_read = 0')
+      .run(req.auth!.userId);
+    return res.json({ updatedCount: info.changes });
+  });
+
+  router.get('/notifications', requireAuth, (req, res) => {
+    const rows = db
+      .prepare(
+        `SELECT id, category, title, body, is_read, created_at
+         FROM notifications
+         WHERE user_id = ?
+         ORDER BY created_at DESC
+         LIMIT 30`
+      )
+      .all(req.auth!.userId) as Array<{
+      id: string;
+      category: string;
+      title: string;
+      body: string;
+      is_read: number;
+      created_at: string;
+    }>;
+    const unreadCount = rows.filter((n) => !n.is_read).length;
+    return res.json({ notifications: rows, unreadCount });
+  });
+
+  router.post('/notifications/:id/read', requireAuth, (req, res) => {
+    const info = db
+      .prepare('UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?')
+      .run(req.params.id, req.auth!.userId);
+    return res.json({ updated: info.changes > 0 });
+  });
+
+  router.post('/notifications/read-all', requireAuth, (req, res) => {
+    const info = db
+      .prepare('UPDATE notifications SET is_read = 1 WHERE user_id = ? AND is_read = 0')
+      .run(req.auth!.userId);
+    return res.json({ updatedCount: info.changes });
   });
 
   router.delete('/sessions/:sessionId', requireAuth, (req, res) => {

@@ -16,4 +16,6 @@ SOURCE-CODE/
 DOCUMENTATION/
 .wrangler/
 .dev.vars
+.aistudio/
+public/assets/aistudio/
 

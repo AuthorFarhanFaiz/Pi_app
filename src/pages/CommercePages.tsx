@@ -34,6 +34,8 @@ import {
   ensurePiSdkInitialized,
   fetchPublicPiConfig,
   getWindowPi,
+  isPiBrowserEnvironment,
+  waitForWindowPi,
   type PublicPiConfig,
   type WebAuthnCapabilities,
 } from '../lib/pi-sdk';
@@ -241,14 +243,16 @@ export function ListingsAndMatchingPage({
     }
   }, [initialTab]);
 
-  const loadData = async () => {
+  const loadData = async (overrides?: { categoryId?: string; q?: string }) => {
+    const activeCat = overrides?.categoryId !== undefined ? overrides.categoryId : selectedCat;
+    const activeQuery = overrides?.q !== undefined ? overrides.q : query;
     setLoading(true);
     setError('');
     try {
       const [catRes, listRes, reqRes] = await Promise.all([
         apiRequest<{ categories?: CategoryItem[] }>('/api/v1/commerce/categories'),
         apiRequest<{ products?: ListingItem[]; services?: ListingItem[] }>(
-          `/api/v1/commerce/listings?categoryId=${encodeURIComponent(selectedCat)}&q=${encodeURIComponent(query)}`
+          `/api/v1/commerce/listings?categoryId=${encodeURIComponent(activeCat)}&q=${encodeURIComponent(activeQuery)}`
         ),
         apiRequest<{ purchaseRequests?: PurchaseRequestItem[] }>('/api/v1/commerce/purchase-requests'),
       ]);
@@ -574,6 +578,7 @@ export function ListingsAndMatchingPage({
                   setSelectedCat('');
                   setQuery('');
                   setTypeFilter('ALL');
+                  void loadData({ categoryId: '', q: '' });
                 } else {
                   onNavigate('register', 'register');
                 }
@@ -1052,10 +1057,12 @@ export function CheckoutPage({
   order,
   onNavigate,
   onReceiptReady,
+  onOrderCancelled,
 }: {
   order: ActiveOrderState | null;
   onNavigate: (p: PageRoute) => void;
   onReceiptReady: (receipt: ReceiptState) => void;
+  onOrderCancelled?: () => void;
 }) {
   const [statusLog, setStatusLog] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
@@ -1071,7 +1078,7 @@ export function CheckoutPage({
   useEffect(() => {
     void fetchPublicPiConfig().then(setPublicConfig);
     void detectWebAuthnCapabilities().then(setWebAuthnCaps);
-    setHasPiBrowser(Boolean(getWindowPi()));
+    setHasPiBrowser(isPiBrowserEnvironment());
   }, []);
 
   useEffect(() => {
@@ -1122,15 +1129,20 @@ export function CheckoutPage({
         : '';
 
       if (!useSandboxHarness) {
+        if (isPiBrowserEnvironment()) {
+          await waitForWindowPi(6000);
+        }
         const pi = ensurePiSdkInitialized(cfg);
         pushLog(
           `Connecting to Pi SDK v2.0 (${humanizeNetworkMode(cfg.piNetworkMode)})...`
         );
+        let activePiPaymentId = '';
         const authResult = await pi.authenticate(['username', 'payments'], (incompletePayment) => {
           if (incompletePayment?.identifier) {
             pushLog(`Found incomplete payment (${incompletePayment.identifier}); checking server status...`);
             void apiRequest(`/api/v1/payments/${encodeURIComponent(incompletePayment.identifier)}/reconcile`, {
               method: 'POST',
+              headers: checkoutHeaders,
             }).catch(() => {});
           }
         });
@@ -1156,6 +1168,7 @@ export function CheckoutPage({
           },
           {
             onReadyForServerApproval: async (paymentId: string) => {
+              activePiPaymentId = paymentId;
               pushLog(`1. Registering payment ${paymentId} on server...`);
               await apiRequest('/api/v1/payments/create', {
                 method: 'POST',
@@ -1197,7 +1210,21 @@ export function CheckoutPage({
               });
               onNavigate('confirmation');
             },
-            onCancel: () => setError('Payment cancelled in Pi Wallet.'),
+            onCancel: (cancelledPaymentId?: string) => {
+              const targetId = cancelledPaymentId || activePiPaymentId;
+              if (targetId) {
+                pushLog(`Cancelling payment ${targetId} on server...`);
+                void apiRequest('/api/v1/payments/cancel', {
+                  method: 'POST',
+                  headers: checkoutHeaders,
+                  body: JSON.stringify({
+                    piPaymentId: targetId,
+                    reason: 'Buyer cancelled in Pi Wallet',
+                  }),
+                }).catch(() => {});
+              }
+              setError('Payment cancelled in Pi Wallet. Your order has not been charged.');
+            },
             onError: (err: Error) => setError(err?.message || 'Pi Wallet error occurred.'),
           }
         );
@@ -1430,6 +1457,14 @@ export function CheckoutPage({
             </div>
           </div>
 
+          {!hasPiBrowser && !(publicConfig?.sandboxHarnessActive ?? false) && (
+            <AlertBanner
+              variant="info"
+              title="Open inside Pi Browser to Sign Test-Pi Payments"
+              message="Your order is locked server-side. Live Test-Pi payment authorization requires opening this site inside the official Pi Browser app so Pi Wallet can sign the transaction."
+            />
+          )}
+
           <div className="space-y-3">
             <Button
               type="button"
@@ -1450,6 +1485,20 @@ export function CheckoutPage({
                 size="lg"
               >
                 Complete Testnet Sandbox Payment
+              </Button>
+            )}
+            {onOrderCancelled && (
+              <Button
+                type="button"
+                variant="ghost"
+                disabled={busy}
+                onClick={() => {
+                  onOrderCancelled();
+                  onNavigate('listings');
+                }}
+                className="w-full"
+              >
+                Cancel Checkout &amp; Return to Marketplace
               </Button>
             )}
           </div>
@@ -2732,10 +2781,18 @@ export function TransactionHistoryPage({
         </div>
       )}
 
+      {initialSubTab === 'invoices' && openInvoices.length === 0 && (
+        <AlertBanner
+          variant="info"
+          title="No open seller invoices awaiting payment"
+          message="You have no unpaid invoices right now. When a merchant sends you a Quick Send or recurring Pi invoice, it will appear here with a Pay with Pi button."
+        />
+      )}
+
       {payments.length === 0 ? (
         <EmptyState
           icon={<FileText className="h-8 w-8" />}
-          title="No orders recorded yet"
+          title={initialSubTab === 'invoices' ? 'No invoice payments recorded yet' : 'No orders recorded yet'}
           description="Once you complete a purchase or pay a seller invoice using Pi, your verified receipts will appear here."
           actionLabel="Explore Marketplace"
           onAction={() => onNavigate('listings')}

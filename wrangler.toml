@@ -1,6 +1,6 @@
 
 # ==============================================================================
-# TRADE CONNECT PI — FULL-STACK CLOUDFLARE WORKERS CONFIGURATION
+# PI TRADE CONNECT — FULL-STACK CLOUDFLARE WORKERS CONFIGURATION
 # ==============================================================================
 
 name = "pi-app"
@@ -27,29 +27,20 @@ migrations_dir = "database/d1/migrations"
 # Public, non-secret runtime configuration variables
 [vars]
 ENVIRONMENT = "production"
-
 APP_URL = "https://testnet.pi-trade-connect.site"
-
 ALLOWED_ORIGINS = "https://testnet.pi-trade-connect.site,https://pi-app.farhanfaiz-author.workers.dev"
-
 WEBAUTHN_RP_ID = "testnet.pi-trade-connect.site"
 WEBAUTHN_ORIGIN = "https://testnet.pi-trade-connect.site"
-
-# Pi Network — Live Testnet
 PI_NETWORK_MODE = "testnet_live"
 PI_API_BASE_URL = "https://api.minepi.com/v2"
 PI_APP_ID = "trade-connect-pi-bcay"
-
-# Payment safety controls
 ENABLE_CUSTODIAL_A2U_PAYOUTS = "false"
 ENABLE_HIGH_VALUE_PAYMENTS = "false"
 HIGH_VALUE_THRESHOLD_STROOPS = "10000000000"
 SINGLE_TX_MAX_STROOPS = "50000000000"
 REQUIRE_MANUAL_REVIEW_ABOVE_STROOPS = "5000000000"
-
 VITE_API_BASE_URL = ""
-
-# TRADE CONNECT AI Gateway
+# TRADE CONNECT AI Gateway (secret key pushed via: npx wrangler secret put GEMINI_API_KEY)
 AI_PROVIDER = "gemini"
 AI_MODEL = "gemini-4-hydrogen"
 

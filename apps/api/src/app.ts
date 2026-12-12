@@ -47,6 +47,7 @@ export function createApiApp(options?: AppBuildOptions): { app: Express; db: Dat
 
   app.use(
     helmet({
+      xFrameOptions: false,
       referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
       contentSecurityPolicy: {
         directives: {
@@ -55,8 +56,30 @@ export function createApiApp(options?: AppBuildOptions): { app: Express; db: Dat
           styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
           fontSrc: ["'self'", 'https://fonts.gstatic.com'],
           imgSrc: ["'self'", 'data:', 'blob:'],
-          connectSrc: ["'self'", 'https://api.minepi.com', 'https://sdk.minepi.com'],
-          frameAncestors: ["'self'"],
+          connectSrc: [
+            "'self'",
+            'https://api.minepi.com',
+            'https://sdk.minepi.com',
+            'https://sandbox.minepi.com',
+            'https://accounts.pinet.com',
+            'https://api.testnet.minepi.com',
+            'https://socialchain.app',
+          ],
+          frameSrc: [
+            "'self'",
+            'https://sandbox.minepi.com',
+            'https://app-cdn.minepi.com',
+            'https://wallet.pinet.com',
+            'https://accounts.pinet.com',
+          ],
+          frameAncestors: [
+            "'self'",
+            'https://minepi.com',
+            'https://*.minepi.com',
+            'https://pinet.com',
+            'https://*.pinet.com',
+            'https://*.socialchain.app',
+          ],
         },
       },
       crossOriginOpenerPolicy: { policy: 'same-origin-allow-popups' },
@@ -148,17 +171,27 @@ export function createApiApp(options?: AppBuildOptions): { app: Express; db: Dat
     return aiChatLimiter(req, res, next);
   });
 
+  const hasLocalDownloadArchives = () =>
+    fs.existsSync(path.resolve(process.cwd(), 'PI-TRADE-CONNECT-WOOCOMMERCE-PLUGIN.zip')) &&
+    fs.existsSync(path.resolve(process.cwd(), 'PI-TRADE-CONNECT-COMPLETE.zip'));
+
   app.get('/api/v1/config/public', (_req, res) => {
     const cfg = loadRuntimeConfig();
     return res.json(
-      buildPublicClientConfig(cfg, db, piClient.getMode(), piClient.isSandboxHarnessActive())
+      buildPublicClientConfig(cfg, db, piClient.getMode(), piClient.isSandboxHarnessActive(), {
+        downloadsReady: hasLocalDownloadArchives(),
+        env: process.env,
+      })
     );
   });
 
   app.get('/api/v1/health', (_req, res) => {
     const cfg = loadRuntimeConfig();
     const dbCheck = db.prepare('SELECT 1 as ok').get() as { ok: number };
-    const pub = buildPublicClientConfig(cfg, db, piClient.getMode(), piClient.isSandboxHarnessActive());
+    const pub = buildPublicClientConfig(cfg, db, piClient.getMode(), piClient.isSandboxHarnessActive(), {
+      downloadsReady: hasLocalDownloadArchives(),
+      env: process.env,
+    });
     const diag = buildConfigDiagnostics(cfg, db, process.env, piClient.getMode(), piClient.isSandboxHarnessActive());
 
     res.json({
@@ -171,6 +204,9 @@ export function createApiApp(options?: AppBuildOptions): { app: Express; db: Dat
       piAppIdConfigured: pub.piCredentialsConfigured.appId,
       highValuePaymentsEnabled: pub.highValuePaymentsEnabled,
       custodialA2uPayoutsEnabled: pub.custodialA2uPayoutsEnabled,
+      downloadsReady: pub.downloadsReady,
+      emailDeliveryConfigured: pub.emailDeliveryConfigured,
+      aiProviderConfigured: pub.aiProviderConfigured,
       configReady: diag.overallReady,
       timestamp: new Date().toISOString(),
     });
@@ -181,7 +217,7 @@ export function createApiApp(options?: AppBuildOptions): { app: Express; db: Dat
   });
 
   app.use('/api/v1/auth', createAuthRouter(db, piClient));
-  app.use('/api/v1/merchants', createMerchantsRouter(db));
+  app.use('/api/v1/merchants', createMerchantsRouter(db, piClient));
   app.use('/api/v1/commerce', createCommerceRouter(db));
   app.use('/api/v1/payments', createPaymentsRouter(db, piClient));
   app.use('/api/v1/admin', createAdminRouter(db, piClient));
@@ -205,6 +241,29 @@ export function createApiApp(options?: AppBuildOptions): { app: Express; db: Dat
       });
     }
     return res.download(fullPath, filename);
+  });
+
+  // Read-only midpoint hackathon video & deliverables preview/download
+  app.get('/downloads/midpoint-video/:filename', (req, res) => {
+    const allowedAssets = new Set([
+      'TRADE_CONNECT_PI_MIDPOINT_DEMO.mp4',
+      'TRADE_CONNECT_PI_THUMBNAIL.png',
+      'TRADE_CONNECT_PI_THUMBNAIL.jpg',
+      'TRADE_CONNECT_PI_MIDPOINT_DEMO.srt',
+      'NARRATION_AND_STORYBOARD.md',
+    ]);
+    const filename = req.params.filename;
+    if (!allowedAssets.has(filename)) {
+      return res.status(404).json({ error: 'FILE_NOT_FOUND' });
+    }
+    const fullPath = path.resolve(process.cwd(), 'deliverables', 'midpoint-video', filename);
+    if (!fs.existsSync(fullPath)) {
+      return res.status(404).json({ error: 'DELIVERABLE_NOT_FOUND' });
+    }
+    if (req.query.download === '1') {
+      return res.download(fullPath, filename);
+    }
+    return res.sendFile(fullPath);
   });
 
   // Explicit JSON 404 fallback for unmatched /api routes (never serve SPA HTML for API requests)

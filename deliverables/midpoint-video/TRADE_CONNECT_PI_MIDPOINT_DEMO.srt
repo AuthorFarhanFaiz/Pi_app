@@ -1,0 +1,144 @@
+1
+00:00:00,800 --> 00:00:03,150
+Global commerce is evolving.
+
+2
+00:00:03,400 --> 00:00:06,650
+Businesses, merchants, suppliers, and customers
+
+3
+00:00:06,900 --> 00:00:10,400
+are becoming increasingly connected
+through digital technology.
+
+4
+00:00:10,850 --> 00:00:14,350
+But the experience of global commerce
+is still fragmented.
+
+5
+00:00:14,850 --> 00:00:18,010
+We believe there is an opportunity
+to make it more connected.
+
+6
+00:00:19,700 --> 00:00:24,200
+TRADE CONNECT PI is being developed
+around one clear vision:
+
+7
+00:00:24,650 --> 00:00:28,250
+creating a more connected
+digital commerce ecosystem.
+
+8
+00:00:28,800 --> 00:00:34,750
+Our goal is to bring buyers, merchants,
+wholesalers, and suppliers closer together,
+
+9
+00:00:34,900 --> 00:00:38,570
+while exploring connections
+with existing commerce platforms.
+
+10
+00:00:41,500 --> 00:00:45,650
+The platform is designed with both
+buyers and merchants in mind.
+
+11
+00:00:46,000 --> 00:00:50,800
+We are developing a user experience that makes
+discovering products, managing commerce activities,
+
+12
+00:00:50,800 --> 00:00:55,860
+and interacting with digital services
+more accessible.
+
+13
+00:00:56,150 --> 00:01:02,290
+Our focus is on building a practical foundation
+that can evolve with the needs of global commerce.
+
+14
+00:01:19,500 --> 00:01:25,000
+TRADE CONNECT PI is being developed with
+integration into the Pi ecosystem in mind.
+
+15
+00:01:25,500 --> 00:01:30,900
+Our development work includes Pi-based identity
+experiences and ongoing exploration
+
+16
+00:01:30,900 --> 00:01:36,400
+of Pi-powered payment functionality through
+the Pi SDK and Testnet environment.
+
+17
+00:01:37,000 --> 00:01:44,310
+Our priority is to build these experiences responsibly,
+with security and verification at every stage.
+
+18
+00:01:47,400 --> 00:01:51,950
+We are currently developing and testing
+the platform on Pi Testnet.
+
+19
+00:01:52,500 --> 00:01:55,150
+Before our final submission,
+
+20
+00:01:55,200 --> 00:02:00,200
+our priorities include completing live
+authentication and security verification,
+
+21
+00:02:00,500 --> 00:02:03,350
+strengthening the buyer and merchant experience,
+
+22
+00:02:03,650 --> 00:02:05,250
+validating Pi integration,
+
+23
+00:02:05,600 --> 00:02:07,750
+improving payment reliability,
+
+24
+00:02:08,100 --> 00:02:11,420
+and refining the overall user experience.
+
+25
+00:02:14,200 --> 00:02:19,970
+Our long-term ambition is to explore
+a more connected global commerce experience,
+
+26
+00:02:20,100 --> 00:02:27,820
+bringing existing business ecosystems closer together
+and creating practical opportunities for buyers and merchants.
+
+27
+00:02:28,000 --> 00:02:32,150
+We believe meaningful innovation
+begins with real utility.
+
+28
+00:02:34,300 --> 00:02:36,460
+TRADE CONNECT PI.
+
+29
+00:02:36,960 --> 00:02:38,260
+Connecting commerce.
+
+30
+00:02:38,600 --> 00:02:40,040
+Creating opportunities.
+
+31
+00:02:40,480 --> 00:02:44,810
+We are building step by step
+towards a more connected future.

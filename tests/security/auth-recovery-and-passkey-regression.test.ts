@@ -1245,6 +1245,37 @@ describe('Auth Confirmation, Password Reset, AES-GCM 2FA/Recovery, WebAuthn Pass
       expect(prodGuardRes.status).toBe(503);
       expect(((await prodGuardRes.json()) as { error: string }).error).toBe('SECURITY_CONFIGURATION_INCOMPLETE');
 
+      // 3b. WebAuthn /login/options production guard & /api/v1/config/public piOauthReady + CSP check
+      const prodWebAuthnOptGuard = await workerEntry.fetch(
+        new Request('https://testnet.pi-trade-connect.site/api/v1/auth/webauthn/login/options', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        }),
+        incompleteProdEnv,
+        { waitUntil: () => {}, passThroughOnException: () => {} } as unknown as ExecutionContext
+      );
+      expect(prodWebAuthnOptGuard.status).toBe(503);
+      expect(((await prodWebAuthnOptGuard.json()) as { error: string }).error).toBe('SECURITY_CONFIGURATION_INCOMPLETE');
+
+      const prodWithoutClientIdEnv: WorkerEnv = {
+        ...env,
+        ENVIRONMENT: 'production',
+        PI_OAUTH_CLIENT_ID: '',
+      };
+      const prodPubRes = await workerEntry.fetch(
+        new Request('https://testnet.pi-trade-connect.site/api/v1/config/public'),
+        prodWithoutClientIdEnv,
+        { waitUntil: () => {}, passThroughOnException: () => {} } as unknown as ExecutionContext
+      );
+      expect(prodPubRes.status).toBe(200);
+      const prodPubJson = (await prodPubRes.json()) as { piOauthReady: boolean; piOauthConfigured: boolean };
+      expect(prodPubJson.piOauthConfigured).toBe(false);
+      expect(prodPubJson.piOauthReady).toBe(false);
+      const cspHeader = prodPubRes.headers.get('content-security-policy') || '';
+      expect(cspHeader).toContain('https://accounts.pinet.com');
+      expect(cspHeader).toContain('https://sandbox.minepi.com');
+
       // 4. Express parity for /pi-sdk-login
       const expressSdk = await fetch(`${baseUrl}/api/v1/auth/pi-sdk-login`, {
         method: 'POST',
@@ -1253,6 +1284,181 @@ describe('Auth Confirmation, Password Reset, AES-GCM 2FA/Recovery, WebAuthn Pass
       });
       expect(expressSdk.status).toBe(200);
       expect(((await expressSdk.json()) as { authMethod: string }).authMethod).toBe('pi_sdk');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      db.close();
+      sqlite.close();
+    }
+  });
+
+  it('propagates SESSION_IDLE_EXPIRED, survives non-fatal heartbeat failures, returns 503 on D1 lookup outage, and invalidates on current session revocation', async () => {
+    const { sqlite, d1 } = createWorkerD1();
+    const env = makeEnv(d1);
+    const db = openConfiguredDatabase(':memory:');
+    const { app } = createApiApp({ db });
+    const server = await new Promise<http.Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const addr = server.address() as { port: number };
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const execCtx = { waitUntil: () => {}, passThroughOnException: () => {} } as unknown as ExecutionContext;
+    const callWorker = async (p: string, init: RequestInit = {}, overrideEnv: WorkerEnv = env) =>
+      workerEntry.fetch(new Request(`https://pi-app.farhanfaiz-author.workers.dev${p}`, init), overrideEnv, execCtx);
+
+    try {
+      // 1. Register merchant on Worker & Express
+      const regWorker = await callWorker('/api/v1/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'session-reg-worker@example.com',
+          password: 'StrongPassword123!',
+          fullName: 'Session Regression Merchant',
+          accountType: 'MERCHANT',
+          businessName: 'Session Regression Co',
+        }),
+      });
+      expect(regWorker.status).toBe(201);
+      const workerCookie = regWorker.headers.get('set-cookie')!.split(';')[0];
+      const regWorkerJson = (await regWorker.json()) as { csrfToken: string };
+
+      const regExpress = await fetch(`${baseUrl}/api/v1/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'session-reg-express@example.com',
+          password: 'StrongPassword123!',
+          fullName: 'Session Express Merchant',
+          accountType: 'MERCHANT',
+          businessName: 'Session Express Co',
+        }),
+      });
+      expect(regExpress.status).toBe(201);
+      const expressCookie = regExpress.headers.get('set-cookie')!.split(';')[0];
+
+      // 2. Non-fatal heartbeat write failure must NOT kill an active session
+      sqlite.prepare("UPDATE sessions SET last_activity_at = datetime('now', '-5 minutes')").run();
+      const heartbeatFailD1: D1Database = {
+        prepare(sql: string) {
+          const stmt = d1.prepare(sql);
+          if (sql.includes('UPDATE sessions SET last_activity_at')) {
+            return {
+              ...stmt,
+              bind(...vals: unknown[]) {
+                const bound = stmt.bind(...vals);
+                return {
+                  ...bound,
+                  async run() {
+                    throw new Error('Transient D1 heartbeat write contention');
+                  },
+                };
+              },
+            } as unknown as D1PreparedStatement;
+          }
+          return stmt;
+        },
+        batch: d1.batch.bind(d1),
+        exec: d1.exec.bind(d1),
+        withSession: d1.withSession.bind(d1),
+        dump: d1.dump.bind(d1),
+      };
+      const heartbeatSurvive = await callWorker(
+        '/api/v1/auth/me',
+        { headers: { Cookie: workerCookie } },
+        { ...env, DB: heartbeatFailD1 }
+      );
+      expect(heartbeatSurvive.status).toBe(200);
+      expect(((await heartbeatSurvive.json()) as { authenticated: boolean }).authenticated).toBe(true);
+
+      // 3. Outer D1 lookup failure returns 503 AUTH_SERVICE_UNAVAILABLE instead of false 401 UNAUTHORIZED
+      const lookupFailD1: D1Database = {
+        prepare(sql: string) {
+          if (sql.includes('FROM sessions s')) {
+            throw new Error('D1 read replica unavailable');
+          }
+          return d1.prepare(sql);
+        },
+        batch: d1.batch.bind(d1),
+        exec: d1.exec.bind(d1),
+        withSession: d1.withSession.bind(d1),
+        dump: d1.dump.bind(d1),
+      };
+      const protectedOutage = await callWorker(
+        '/api/v1/merchants/dashboard',
+        { headers: { Cookie: workerCookie } },
+        { ...env, DB: lookupFailD1 }
+      );
+      expect(protectedOutage.status).toBe(503);
+      expect(((await protectedOutage.json()) as { error: string }).error).toBe('AUTH_SERVICE_UNAVAILABLE');
+
+      const meOutage = await callWorker(
+        '/api/v1/auth/me',
+        { headers: { Cookie: workerCookie } },
+        { ...env, DB: lookupFailD1 }
+      );
+      expect(meOutage.status).toBe(503);
+      expect(((await meOutage.json()) as { error: string }).error).toBe('AUTH_SERVICE_UNAVAILABLE');
+
+      // 4. Current-session revocation invalidates session cleanly & marks revokedCurrent: true
+      const sessionsRes = await callWorker('/api/v1/auth/sessions', {
+        headers: { Cookie: workerCookie },
+      });
+      expect(sessionsRes.status).toBe(200);
+      const { sessions } = (await sessionsRes.json()) as { sessions: Array<{ id: string; isCurrent: boolean }> };
+      const currentSess = sessions.find((s) => s.isCurrent)!;
+      expect(currentSess).toBeTruthy();
+
+      const revokeRes = await callWorker(`/api/v1/auth/sessions/${encodeURIComponent(currentSess.id)}`, {
+        method: 'DELETE',
+        headers: { Cookie: workerCookie, 'X-CSRF-Token': regWorkerJson.csrfToken },
+      });
+      expect(revokeRes.status).toBe(200);
+      expect(((await revokeRes.json()) as { revokedCurrent: boolean }).revokedCurrent).toBe(true);
+
+      const postRevokeDash = await callWorker('/api/v1/merchants/dashboard', {
+        headers: { Cookie: workerCookie },
+      });
+      expect(postRevokeDash.status).toBe(401);
+      expect(((await postRevokeDash.json()) as { error: string }).error).toBe('UNAUTHORIZED');
+
+      // 5. Idle-expired session returns SESSION_IDLE_EXPIRED cleanly on Worker & Express
+      const login2 = await callWorker('/api/v1/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'session-reg-worker@example.com', password: 'StrongPassword123!' }),
+      });
+      expect(login2.status).toBe(200);
+      const cookie2 = login2.headers.get('set-cookie')!.split(';')[0];
+
+      sqlite.prepare("UPDATE sessions SET last_activity_at = datetime('now', '-2 hours')").run();
+      const idleProtected = await callWorker('/api/v1/merchants/dashboard', {
+        headers: { Cookie: cookie2 },
+      });
+      expect(idleProtected.status).toBe(401);
+      expect(((await idleProtected.json()) as { error: string }).error).toBe('SESSION_IDLE_EXPIRED');
+
+      // Also verify /api/v1/auth/me exposes sessionExpiredReason on idle expiry
+      const login3 = await callWorker('/api/v1/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'session-reg-worker@example.com', password: 'StrongPassword123!' }),
+      });
+      const cookie3 = login3.headers.get('set-cookie')!.split(';')[0];
+      sqlite.prepare("UPDATE sessions SET last_activity_at = datetime('now', '-2 hours')").run();
+      const idleMe = await callWorker('/api/v1/auth/me', { headers: { Cookie: cookie3 } });
+      expect(idleMe.status).toBe(200);
+      const idleMeJson = (await idleMe.json()) as { authenticated: boolean; sessionExpiredReason?: string };
+      expect(idleMeJson.authenticated).toBe(false);
+      expect(idleMeJson.sessionExpiredReason).toBe('SESSION_IDLE_EXPIRED');
+
+      // Express parity idle expiry check
+      db.prepare("UPDATE sessions SET last_activity_at = datetime('now', '-2 hours')").run();
+      const expressIdle = await fetch(`${baseUrl}/api/v1/merchants/dashboard`, {
+        headers: { Cookie: expressCookie },
+      });
+      expect(expressIdle.status).toBe(401);
+      expect(((await expressIdle.json()) as { error: string }).error).toBe('SESSION_IDLE_EXPIRED');
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       db.close();

@@ -11,6 +11,7 @@ import {
   humanizeStatus,
 } from '../../src/lib/format.ts';
 import { parsePathToRoute, routeToPath } from '../../src/lib/router.ts';
+import { detectWebAuthnCapabilities, isPiBrowserEnvironment } from '../../src/lib/pi-sdk.ts';
 import {
   applyThemeToDocument,
   getInitialTheme,
@@ -19,8 +20,14 @@ import {
 
 const originalWindow = (globalThis as { window?: unknown }).window;
 const originalDocument = (globalThis as { document?: unknown }).document;
+const originalNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
 
 afterEach(() => {
+  if (originalNavigatorDesc) {
+    Object.defineProperty(globalThis, 'navigator', originalNavigatorDesc);
+  } else {
+    delete (globalThis as { navigator?: unknown }).navigator;
+  }
   if (originalWindow === undefined) {
     delete (globalThis as { window?: unknown }).window;
   } else {
@@ -135,5 +142,41 @@ describe('UX Formatting, Error Translation, Theme & Friendly Route Aliases', () 
     expect(routeToPath('listings', 'cat:digital services')).toBe(
       '/marketplace?cat=digital%20services'
     );
+  });
+
+  it('distinguishes Pi Browser WebView from standard Chrome even when window.Pi is loaded', async () => {
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        userAgent:
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        credentials: { create: async () => null, get: async () => null },
+      },
+    });
+    (globalThis as { window?: unknown }).window = {
+      isSecureContext: true,
+      Pi: { init: () => {}, authenticate: async () => ({}), createPayment: async () => {} },
+      PublicKeyCredential: {
+        isUserVerifyingPlatformAuthenticatorAvailable: async () => true,
+      },
+    };
+
+    expect(isPiBrowserEnvironment()).toBe(false);
+    const chromeCaps = await detectWebAuthnCapabilities();
+    expect(chromeCaps.isPiBrowser).toBe(false);
+    expect(chromeCaps.supported).toBe(true);
+
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        userAgent:
+          'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 PiBrowser/1.9.0 Chrome/126.0.0.0 Mobile Safari/537.36',
+        credentials: { create: async () => null, get: async () => null },
+      },
+    });
+
+    expect(isPiBrowserEnvironment()).toBe(true);
+    const piCaps = await detectWebAuthnCapabilities();
+    expect(piCaps.isPiBrowser).toBe(true);
   });
 });

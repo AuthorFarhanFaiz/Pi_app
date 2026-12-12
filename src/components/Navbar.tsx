@@ -214,6 +214,7 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
 
             {[
               { id: 'transactions' as PageRoute, subTab: 'all', label: 'Orders & Payment Receipts' },
+              { id: 'transactions' as PageRoute, subTab: 'invoices', label: 'Open Invoices' },
               { id: 'transactions' as PageRoute, subTab: 'favorites', label: 'Saved Pi Wallets' },
               { id: 'transactions' as PageRoute, subTab: 'disputes', label: 'Disputes & Refunds' },
               {

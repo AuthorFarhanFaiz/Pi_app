@@ -7,6 +7,23 @@ export interface WorkerPiClientConfig {
   mode: PiNetworkMode;
   apiBaseUrl: string;
   apiKey?: string;
+  horizonBaseUrl?: string;
+}
+
+export interface RefundVerificationInput {
+  refundTxid: string;
+  refundPiPaymentId?: string;
+  expectedAmountStroops: number;
+  expectedNetwork: 'TESTNET' | 'MAINNET';
+}
+
+export interface RefundVerificationResult {
+  verified: boolean;
+  source: 'SANDBOX_HARNESS' | 'PI_PLATFORM_AND_HORIZON' | 'PI_HORIZON';
+  network: 'Pi Testnet' | 'Pi Network';
+  txid: string;
+  verifiedAmountPi: string;
+  ledger?: number;
 }
 
 export interface PiUserMeResponse {
@@ -23,7 +40,12 @@ export interface PiUserMeResponse {
  * Strict separation: `testnet_live` & `mainnet` NEVER fall back to sandbox simulation.
  */
 export class WorkerPiNetworkClient {
-  private readonly config: { mode: PiNetworkMode; apiBaseUrl: string; apiKey: string };
+  private readonly config: {
+    mode: PiNetworkMode;
+    apiBaseUrl: string;
+    apiKey: string;
+    horizonBaseUrl: string;
+  };
 
   constructor(config?: Partial<WorkerPiClientConfig>) {
     const rawMode = config?.mode ?? 'testnet_sandbox';
@@ -34,11 +56,14 @@ export class WorkerPiNetworkClient {
 
     const rawApiKey = (config?.apiKey ?? '').trim();
     const apiKey = rawApiKey && !isPlaceholderSecretValue(rawApiKey) ? rawApiKey : '';
+    const defaultHorizon =
+      mode === 'mainnet' ? 'https://api.mainnet.minepi.com' : 'https://api.testnet.minepi.com';
 
     this.config = {
       mode,
       apiBaseUrl: (config?.apiBaseUrl ?? OFFICIAL_PI_API_BASE_URL).replace(/\/+$/, ''),
       apiKey,
+      horizonBaseUrl: (config?.horizonBaseUrl ?? defaultHorizon).replace(/\/+$/, ''),
     };
   }
 
@@ -253,6 +278,138 @@ export class WorkerPiNetworkClient {
       throw new Error(`Pi /cancel failed (${res.status}): ${body.slice(0, 200)}`);
     }
     return (await res.json()) as PiPaymentDTO;
+  }
+
+  public async verifyRefundTransaction(input: RefundVerificationInput): Promise<RefundVerificationResult> {
+    const refundTxid = input.refundTxid.trim();
+    const refundPiPaymentId = input.refundPiPaymentId?.trim() || undefined;
+    if (!refundTxid || refundTxid.length < 16 || /\s/.test(refundTxid)) {
+      throw new Error('A valid Pi blockchain refund transaction ID (txid) is required.');
+    }
+    if (!Number.isSafeInteger(input.expectedAmountStroops) || input.expectedAmountStroops <= 0) {
+      throw new Error('Expected refund amount must be a positive stroop integer.');
+    }
+
+    if (this.config.mode !== 'testnet_sandbox') {
+      if (refundTxid.startsWith('tx_sandbox_') || (refundPiPaymentId && refundPiPaymentId.startsWith('pi_sandbox_'))) {
+        throw new Error(`Sandbox refund identifiers are strictly rejected in "${this.config.mode}" mode.`);
+      }
+    }
+
+    const expectedPi = input.expectedAmountStroops / 10_000_000;
+    const expectedNetworkLabel: 'Pi Testnet' | 'Pi Network' =
+      input.expectedNetwork === 'MAINNET' ? 'Pi Network' : 'Pi Testnet';
+
+    if (this.isSandboxHarnessActive()) {
+      if (refundTxid.startsWith('tx_invalid_') || refundTxid.startsWith('tx_unverified_')) {
+        throw new Error('Refund transaction ID failed verification in Testnet Sandbox harness.');
+      }
+      return {
+        verified: true,
+        source: 'SANDBOX_HARNESS',
+        network: expectedNetworkLabel,
+        txid: refundTxid,
+        verifiedAmountPi: expectedPi.toFixed(7),
+      };
+    }
+
+    if (this.config.mode === 'mainnet' && input.expectedNetwork !== 'MAINNET') {
+      throw new Error('Mainnet server cannot verify a Testnet refund transaction.');
+    }
+    if (this.config.mode === 'testnet_live' && input.expectedNetwork !== 'TESTNET') {
+      throw new Error('Testnet server cannot verify a Mainnet refund transaction.');
+    }
+
+    if (refundPiPaymentId) {
+      const piDto = await this.getPayment(refundPiPaymentId);
+      if (!piDto.status?.transaction_verified || !piDto.status?.developer_completed || piDto.status?.cancelled) {
+        throw new Error('Pi Platform refund payment is not verified and completed.');
+      }
+      if (!piDto.transaction?.txid || piDto.transaction.txid !== refundTxid) {
+        throw new Error('Pi Platform refund payment txid does not match the submitted refundTxid.');
+      }
+      if (typeof piDto.amount !== 'number' || Math.abs(piDto.amount - expectedPi) > 0.0000001) {
+        throw new Error(`Pi Platform refund amount mismatch: expected ${expectedPi.toFixed(7)} Pi.`);
+      }
+      if (piDto.network && piDto.network !== expectedNetworkLabel) {
+        throw new Error(`Pi Platform refund network mismatch: expected ${expectedNetworkLabel}, got ${piDto.network}.`);
+      }
+    }
+
+    const txRes = await this.fetchWithRetry(
+      `${this.config.horizonBaseUrl}/transactions/${encodeURIComponent(refundTxid)}`,
+      {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      },
+      10_000
+    );
+    if (!txRes.ok) {
+      throw new Error(`Pi Horizon transaction lookup failed (${txRes.status}) for refund txid.`);
+    }
+    const txJson = (await txRes.json()) as {
+      id?: string;
+      hash?: string;
+      successful?: boolean;
+      ledger?: number;
+    };
+    const txHash = txJson.hash || txJson.id;
+    if (!txJson.successful || (txHash && txHash !== refundTxid)) {
+      throw new Error('Pi Horizon transaction is not confirmed successful or hash does not match.');
+    }
+
+    const opsRes = await this.fetchWithRetry(
+      `${this.config.horizonBaseUrl}/transactions/${encodeURIComponent(refundTxid)}/operations?limit=50`,
+      {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      },
+      10_000
+    );
+    if (!opsRes.ok) {
+      throw new Error(`Pi Horizon transaction operations lookup failed (${opsRes.status}).`);
+    }
+    const opsJson = (await opsRes.json()) as {
+      _embedded?: {
+        records?: Array<{
+          type?: string;
+          amount?: string;
+          starting_balance?: string;
+          transaction_successful?: boolean;
+        }>;
+      };
+    };
+    const records = opsJson._embedded?.records || [];
+    const matchedOp = records.find((op) => {
+      if (op.transaction_successful === false) return false;
+      const opType = String(op.type || '');
+      if (
+        opType !== 'payment' &&
+        opType !== 'create_account' &&
+        opType !== 'path_payment_strict_receive' &&
+        opType !== 'path_payment_strict_send'
+      ) {
+        return false;
+      }
+      const rawAmt = op.amount ?? op.starting_balance;
+      const amtNum = Number(rawAmt);
+      return Number.isFinite(amtNum) && Math.abs(amtNum - expectedPi) <= 0.0000001;
+    });
+
+    if (!matchedOp) {
+      throw new Error(
+        `No confirmed Pi payment operation matching ${expectedPi.toFixed(7)} Pi was found in transaction ${refundTxid}.`
+      );
+    }
+
+    return {
+      verified: true,
+      source: refundPiPaymentId ? 'PI_PLATFORM_AND_HORIZON' : 'PI_HORIZON',
+      network: expectedNetworkLabel,
+      txid: refundTxid,
+      verifiedAmountPi: expectedPi.toFixed(7),
+      ledger: typeof txJson.ledger === 'number' ? txJson.ledger : undefined,
+    };
   }
 
   private buildSandboxPaymentDto(

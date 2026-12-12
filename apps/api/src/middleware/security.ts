@@ -21,6 +21,7 @@ declare global {
   namespace Express {
     interface Request {
       auth?: AuthenticatedContext;
+      sessionAuthError?: 'SESSION_IDLE_EXPIRED' | 'AUTH_SERVICE_UNAVAILABLE';
       requestId?: string;
     }
   }
@@ -228,24 +229,45 @@ export function attachAuthMiddleware(db: Database.Database) {
             Number.isFinite(lastActivityMs) && Date.now() - lastActivityMs > timeoutSeconds * 1000;
 
           if (isIdleExpired) {
-            db.prepare('DELETE FROM sessions WHERE id = ?').run(sessionRow.session_id);
-            writeAuditLog(db, {
-              actorUserId: sessionRow.user_id,
-              actorRole: sessionRow.role,
-              action: 'SESSION_IDLE_EXPIRED',
-              entityType: 'session',
-              entityId: sessionRow.session_id,
-              natureOfChange: `Session automatically revoked after ${timeoutSeconds}s of inactivity`,
-              ipAddress: req.ip,
-            });
+            req.sessionAuthError = 'SESSION_IDLE_EXPIRED';
+            try {
+              db.prepare('DELETE FROM sessions WHERE id = ?').run(sessionRow.session_id);
+              writeAuditLog(db, {
+                actorUserId: sessionRow.user_id,
+                actorRole: sessionRow.role,
+                action: 'SESSION_IDLE_EXPIRED',
+                entityType: 'session',
+                entityId: sessionRow.session_id,
+                natureOfChange: `Session automatically revoked after ${timeoutSeconds}s of inactivity`,
+                ipAddress: req.ip,
+              });
+            } catch (cleanupErr) {
+              logStructured('warn', 'session_idle_cleanup_failed', {
+                requestId: req.requestId,
+                sessionId: sessionRow.session_id,
+                message: cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr),
+              });
+            }
             res.clearCookie('ptc_session', { path: '/' });
             return next();
           }
 
-          if (req.headers['x-session-passive'] !== '1' && req.path !== '/api/v1/auth/logout') {
-            db.prepare("UPDATE sessions SET last_activity_at = datetime('now') WHERE id = ?").run(
-              sessionRow.session_id
-            );
+          if (
+            req.headers['x-session-passive'] !== '1' &&
+            req.path !== '/api/v1/auth/logout' &&
+            (!Number.isFinite(lastActivityMs) || Date.now() - lastActivityMs >= 60_000)
+          ) {
+            try {
+              db.prepare("UPDATE sessions SET last_activity_at = datetime('now') WHERE id = ?").run(
+                sessionRow.session_id
+              );
+            } catch (hbErr) {
+              logStructured('warn', 'session_heartbeat_update_failed', {
+                requestId: req.requestId,
+                sessionId: sessionRow.session_id,
+                message: hbErr instanceof Error ? hbErr.message : String(hbErr),
+              });
+            }
           }
 
           req.auth = {
@@ -262,7 +284,13 @@ export function attachAuthMiddleware(db: Database.Database) {
         }
       }
       return next();
-    } catch {
+    } catch (err) {
+      logStructured('error', 'session_lookup_failed', {
+        requestId: req.requestId,
+        path: req.path,
+        message: err instanceof Error ? err.message : String(err),
+      });
+      req.sessionAuthError = 'AUTH_SERVICE_UNAVAILABLE';
       return next();
     }
   };
@@ -276,6 +304,18 @@ export function generateSessionCsrfToken(sessionId: string): string {
 
 export function requireAuth(req: Request, res: Response, next: NextFunction) {
   if (!req.auth) {
+    if (req.sessionAuthError === 'AUTH_SERVICE_UNAVAILABLE') {
+      return res.status(503).json({
+        error: 'AUTH_SERVICE_UNAVAILABLE',
+        message: 'Unable to verify your active session due to a temporary database error. Please retry shortly.',
+      });
+    }
+    if (req.sessionAuthError === 'SESSION_IDLE_EXPIRED') {
+      return res.status(401).json({
+        error: 'SESSION_IDLE_EXPIRED',
+        message: 'You were signed out automatically due to inactivity. Please sign in again.',
+      });
+    }
     return res.status(401).json({ error: 'UNAUTHORIZED', message: 'Authentication required' });
   }
   // Enforce constant-time CSRF token validation for cookie-authenticated state-changing requests
@@ -307,6 +347,18 @@ export function requireAuth(req: Request, res: Response, next: NextFunction) {
 export function requireRole(...roles: UserRole[]) {
   return (req: Request, res: Response, next: NextFunction) => {
     if (!req.auth) {
+      if (req.sessionAuthError === 'AUTH_SERVICE_UNAVAILABLE') {
+        return res.status(503).json({
+          error: 'AUTH_SERVICE_UNAVAILABLE',
+          message: 'Unable to verify your active session due to a temporary database error. Please retry shortly.',
+        });
+      }
+      if (req.sessionAuthError === 'SESSION_IDLE_EXPIRED') {
+        return res.status(401).json({
+          error: 'SESSION_IDLE_EXPIRED',
+          message: 'You were signed out automatically due to inactivity. Please sign in again.',
+        });
+      }
       return res.status(401).json({ error: 'UNAUTHORIZED', message: 'Authentication required' });
     }
     if (!roles.includes(req.auth.role)) {

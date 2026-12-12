@@ -39,6 +39,8 @@ const ERROR_GUIDANCE: Record<string, string> = {
     'Your session is no longer active. Please sign in to continue.',
   SESSION_IDLE_EXPIRED:
     'You were signed out automatically after a period of inactivity to protect your account. Sign back in to continue.',
+  AUTH_SERVICE_UNAVAILABLE:
+    'Temporary authentication database delay prevented verifying your session. Please retry in a moment.',
   FORBIDDEN:
     'Your current account role does not have permission to perform this action.',
   VALIDATION_ERROR:
@@ -133,6 +135,16 @@ const ERROR_GUIDANCE: Record<string, string> = {
     'Live AI chat requires a server-side AI provider key (GEMINI_API_KEY or AI_API_KEY). You can still browse all Verified Knowledge articles below.',
   AI_PROVIDER_UNAVAILABLE:
     'The AI assistant service is temporarily busy or unreachable. Please wait a moment and try again.',
+  REFUND_NOT_FOUND:
+    'That refund request could not be found for your merchant account.',
+  INVALID_REFUND_STATE:
+    'This refund cannot transition from its current status. Refresh the portal and check the refund status first.',
+  REFUND_TXID_REQUIRED:
+    'A verified Pi refund transaction ID (txid) is required before confirming settlement.',
+  REFUND_TX_VERIFICATION_FAILED:
+    'The submitted refund transaction could not be verified on the Pi Network for the expected amount and network.',
+  DUPLICATE_REFUND_TXID:
+    'This blockchain transaction ID has already been recorded for another payment or refund.',
   CONVERSATION_NOT_FOUND:
     'That saved conversation could not be found or belongs to another account.',
 };

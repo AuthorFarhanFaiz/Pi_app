@@ -80,4 +80,59 @@ describe('SPA Router & Black-Screen Prevention Guards', () => {
       db.close();
     }
   });
+
+  it('clears CSRF token and emits onAuthInvalidation on 401 UNAUTHORIZED/SESSION_IDLE_EXPIRED but skips login and 503', async () => {
+    const apiMod = await import('../../src/lib/api.ts');
+    const events: Array<{ code: string; status: number; path: string }> = [];
+    const unsubscribe = apiMod.onAuthInvalidation((evt) => events.push(evt));
+
+    try {
+      apiMod.setCsrfToken('active-csrf-token-123');
+      globalThis.fetch = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ error: 'SESSION_IDLE_EXPIRED', message: 'Expired' }), {
+          status: 401,
+          headers: { 'content-type': 'application/json' },
+        })
+      );
+
+      await expect(apiMod.apiRequest('/api/v1/merchants/dashboard')).rejects.toMatchObject({
+        code: 'SESSION_IDLE_EXPIRED',
+        status: 401,
+      });
+      expect(apiMod.getCsrfToken()).toBe('');
+      expect(events).toEqual([
+        { code: 'SESSION_IDLE_EXPIRED', status: 401, path: '/api/v1/merchants/dashboard' },
+      ]);
+
+      // 503 AUTH_SERVICE_UNAVAILABLE must NOT invalidate local CSRF/session state
+      apiMod.setCsrfToken('active-csrf-token-456');
+      globalThis.fetch = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ error: 'AUTH_SERVICE_UNAVAILABLE', message: 'DB timeout' }), {
+          status: 503,
+          headers: { 'content-type': 'application/json' },
+        })
+      );
+      await expect(apiMod.apiRequest('/api/v1/auth/sessions')).rejects.toMatchObject({
+        code: 'AUTH_SERVICE_UNAVAILABLE',
+        status: 503,
+      });
+      expect(apiMod.getCsrfToken()).toBe('active-csrf-token-456');
+      expect(events.length).toBe(1);
+
+      // Failed /login 401 should NOT trigger global auth invalidation banner
+      globalThis.fetch = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ error: 'UNAUTHORIZED', message: 'Bad login' }), {
+          status: 401,
+          headers: { 'content-type': 'application/json' },
+        })
+      );
+      await expect(
+        apiMod.apiRequest('/api/v1/auth/login', { method: 'POST', body: JSON.stringify({}) })
+      ).rejects.toMatchObject({ status: 401 });
+      expect(events.length).toBe(1);
+    } finally {
+      unsubscribe();
+      apiMod.setCsrfToken('');
+    }
+  });
 });

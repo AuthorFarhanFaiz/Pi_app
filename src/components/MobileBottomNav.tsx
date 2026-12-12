@@ -134,6 +134,9 @@ export function MobileBottomNav({ currentPage, user, onNavigate }: MobileBottomN
                 <button type="button" onClick={() => handleGo('transactions', 'all')} className="flex min-h-[44px] w-full items-center rounded-md px-3 text-left text-ink hover:bg-surface-hover cursor-pointer">
                   Orders &amp; Payment History
                 </button>
+                <button type="button" onClick={() => handleGo('transactions', 'invoices')} className="flex min-h-[44px] w-full items-center rounded-md px-3 text-left text-ink hover:bg-surface-hover cursor-pointer">
+                  Open Invoices
+                </button>
                 <button type="button" onClick={() => handleGo('transactions', 'favorites')} className="flex min-h-[44px] w-full items-center rounded-md px-3 text-left text-ink hover:bg-surface-hover cursor-pointer">
                   Saved Pi Wallets
                 </button>

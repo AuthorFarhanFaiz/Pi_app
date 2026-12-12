@@ -13,6 +13,7 @@ import type { WorkerRuntimeConfig } from '../config.ts';
 import {
   generateId,
   hmacSha256HexAsync,
+  inspectAndVerifyGuestCheckoutTokenAsync,
   isSafeEvidenceRefOrUrl,
   timingSafeStringEqualAsync,
   verifyGuestCheckoutTokenAsync,
@@ -91,6 +92,115 @@ export function createPaymentsRoutes(
       c.req.header('x-guest-checkout-token')?.trim() ||
       c.req.query('guestCheckoutToken')?.trim() ||
       ''
+    );
+  }
+
+  async function precheckOrderOrPaymentCredentials(
+    c: AppContext,
+    options: { requireCsrfOnSession?: boolean } = {}
+  ): Promise<
+    | { ok: true; via: 'GUEST_TOKEN' | 'AUTH'; tokenOrderId?: string }
+    | { ok: false; status: 401 | 403 | 503; error: string; message: string }
+  > {
+    const auth = c.get('auth');
+    const sessionAuthError = c.get('sessionAuthError');
+    const rawGuestToken = extractGuestCheckoutToken(c);
+
+    if (rawGuestToken) {
+      const inspected = await inspectAndVerifyGuestCheckoutTokenAsync(
+        rawGuestToken,
+        c.get('runtimeConfig').sessionSecret
+      );
+      if (inspected.valid && inspected.orderId) {
+        return { ok: true, via: 'GUEST_TOKEN', tokenOrderId: inspected.orderId };
+      }
+      if (!auth) {
+        return {
+          ok: false,
+          status: 401,
+          error: 'INVALID_CHECKOUT_TOKEN',
+          message: 'Guest checkout token is invalid or expired.',
+        };
+      }
+    }
+
+    if (!auth) {
+      if (sessionAuthError === 'AUTH_SERVICE_UNAVAILABLE') {
+        return {
+          ok: false,
+          status: 503,
+          error: 'AUTH_SERVICE_UNAVAILABLE',
+          message: 'Unable to verify session right now. Please retry shortly.',
+        };
+      }
+      if (sessionAuthError === 'SESSION_IDLE_EXPIRED') {
+        return {
+          ok: false,
+          status: 401,
+          error: 'SESSION_IDLE_EXPIRED',
+          message: 'Your session expired due to inactivity. Please sign in again.',
+        };
+      }
+      return {
+        ok: false,
+        status: 401,
+        error: 'AUTHENTICATION_OR_CHECKOUT_TOKEN_REQUIRED',
+        message: 'Authentication or a valid checkout token is required for this order.',
+      };
+    }
+
+    if (options.requireCsrfOnSession && auth.authType === 'SESSION') {
+      const csrfHeader = c.req.header('x-csrf-token') || '';
+      if (!csrfHeader || !auth.csrfToken || !(await timingSafeStringEqualAsync(csrfHeader, auth.csrfToken))) {
+        return {
+          ok: false,
+          status: 403,
+          error: 'CSRF_VALIDATION_FAILED',
+          message: 'Invalid or missing X-CSRF-Token header',
+        };
+      }
+      if (auth.sessionId && csrfHeader.includes('.')) {
+        const [nonce, sig] = csrfHeader.split('.');
+        const expectedSig = (
+          await hmacSha256HexAsync(c.get('runtimeConfig').sessionSecret, `${auth.sessionId}.${nonce}`)
+        ).slice(0, 32);
+        if (!sig || !(await timingSafeStringEqualAsync(sig, expectedSig))) {
+          return {
+            ok: false,
+            status: 403,
+            error: 'CSRF_VALIDATION_FAILED',
+            message: 'Session CSRF signature verification failed',
+          };
+        }
+      }
+    }
+
+    return { ok: true, via: 'AUTH' };
+  }
+
+  function respondMissingProtectedResource(
+    c: AppContext,
+    adminErrorCode: 'ORDER_NOT_FOUND' | 'PAYMENT_NOT_FOUND'
+  ) {
+    const auth = c.get('auth');
+    if (!auth) {
+      return c.json(
+        {
+          error: 'INVALID_CHECKOUT_TOKEN',
+          message: 'Guest checkout token is invalid or does not match this order.',
+        },
+        401
+      );
+    }
+    if (auth.role === 'ADMIN' || auth.role === 'SUPER_ADMIN') {
+      return c.json({ error: adminErrorCode }, 404);
+    }
+    return c.json(
+      {
+        error: 'FORBIDDEN',
+        message: 'Order or payment belongs to another buyer or merchant account.',
+      },
+      403
     );
   }
 
@@ -456,6 +566,11 @@ export function createPaymentsRoutes(
     if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
 
     const { orderId, piPaymentId, payerPiUid } = parsed.data;
+    const precheck = await precheckOrderOrPaymentCredentials(c, { requireCsrfOnSession: true });
+    if (!precheck.ok) {
+      return c.json({ error: precheck.error, message: precheck.message }, precheck.status);
+    }
+
     const piClient = getPiClient(c);
     const db = c.env.DB;
     const auth = c.get('auth');
@@ -495,7 +610,7 @@ export function createPaymentsRoutes(
       .bind(orderId, orderId)
       .first<Record<string, unknown>>();
 
-    if (!order) return c.json({ error: 'ORDER_NOT_FOUND' }, 404);
+    if (!order) return respondMissingProtectedResource(c, 'ORDER_NOT_FOUND');
     const authz = await authorizeOrderAccess(c, order, { requireCsrfOnSession: true });
     if (!authz.authorized) {
       return c.json({ error: authz.error, message: authz.message }, authz.status);
@@ -688,6 +803,11 @@ export function createPaymentsRoutes(
     const parsed = z.object({ piPaymentId: z.string().min(6) }).safeParse(body);
     if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
 
+    const precheck = await precheckOrderOrPaymentCredentials(c, { requireCsrfOnSession: true });
+    if (!precheck.ok) {
+      return c.json({ error: precheck.error, message: precheck.message }, precheck.status);
+    }
+
     const db = c.env.DB;
     const auth = c.get('auth');
     const piClient = getPiClient(c);
@@ -697,12 +817,12 @@ export function createPaymentsRoutes(
       .bind(parsed.data.piPaymentId)
       .first<Record<string, unknown>>();
 
-    if (!payment) return c.json({ error: 'PAYMENT_NOT_FOUND' }, 404);
+    if (!payment) return respondMissingProtectedResource(c, 'PAYMENT_NOT_FOUND');
     const order = await db
       .prepare('SELECT * FROM orders WHERE id = ?')
       .bind(String(payment.order_id))
       .first<Record<string, unknown>>();
-    if (!order) return c.json({ error: 'ORDER_NOT_FOUND' }, 404);
+    if (!order) return respondMissingProtectedResource(c, 'ORDER_NOT_FOUND');
 
     const authz = await authorizeOrderAccess(c, order, { requireCsrfOnSession: true });
     if (!authz.authorized) {
@@ -795,6 +915,11 @@ export function createPaymentsRoutes(
       .safeParse(body);
     if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
 
+    const precheck = await precheckOrderOrPaymentCredentials(c, { requireCsrfOnSession: true });
+    if (!precheck.ok) {
+      return c.json({ error: precheck.error, message: precheck.message }, precheck.status);
+    }
+
     const { piPaymentId, txid } = parsed.data;
     const db = c.env.DB;
     const auth = c.get('auth');
@@ -806,13 +931,13 @@ export function createPaymentsRoutes(
       .bind(piPaymentId)
       .first<Record<string, unknown>>();
 
-    if (!payment) return c.json({ error: 'PAYMENT_NOT_FOUND' }, 404);
+    if (!payment) return respondMissingProtectedResource(c, 'PAYMENT_NOT_FOUND');
 
     const order = await db
       .prepare('SELECT * FROM orders WHERE id = ?')
       .bind(String(payment.order_id))
       .first<Record<string, unknown>>();
-    if (!order) return c.json({ error: 'ORDER_NOT_FOUND' }, 404);
+    if (!order) return respondMissingProtectedResource(c, 'ORDER_NOT_FOUND');
 
     const authz = await authorizeOrderAccess(c, order, { requireCsrfOnSession: true });
     if (!authz.authorized) {
@@ -1036,6 +1161,11 @@ export function createPaymentsRoutes(
     const parsed = z.object({ piPaymentId: z.string().min(6), reason: z.string().max(200).optional() }).safeParse(body);
     if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
 
+    const precheck = await precheckOrderOrPaymentCredentials(c, { requireCsrfOnSession: true });
+    if (!precheck.ok) {
+      return c.json({ error: precheck.error, message: precheck.message }, precheck.status);
+    }
+
     const db = c.env.DB;
     const auth = c.get('auth');
     const piClient = getPiClient(c);
@@ -1044,13 +1174,13 @@ export function createPaymentsRoutes(
       .prepare('SELECT * FROM payments WHERE pi_payment_id = ?')
       .bind(parsed.data.piPaymentId)
       .first<Record<string, unknown>>();
-    if (!payment) return c.json({ error: 'PAYMENT_NOT_FOUND' }, 404);
+    if (!payment) return respondMissingProtectedResource(c, 'PAYMENT_NOT_FOUND');
 
     const order = await db
       .prepare('SELECT * FROM orders WHERE id = ?')
       .bind(String(payment.order_id))
       .first<Record<string, unknown>>();
-    if (!order) return c.json({ error: 'ORDER_NOT_FOUND' }, 404);
+    if (!order) return respondMissingProtectedResource(c, 'ORDER_NOT_FOUND');
 
     const authz = await authorizeOrderAccess(c, order, { requireCsrfOnSession: true });
     if (!authz.authorized) {
@@ -1528,6 +1658,11 @@ export function createPaymentsRoutes(
   });
 
   app.get('/:piPaymentId', async (c) => {
+    const precheck = await precheckOrderOrPaymentCredentials(c);
+    if (!precheck.ok) {
+      return c.json({ error: precheck.error, message: precheck.message }, precheck.status);
+    }
+
     const db = c.env.DB;
     const auth = c.get('auth');
     const idOrPiId = c.req.param('piPaymentId');
@@ -1543,7 +1678,7 @@ export function createPaymentsRoutes(
       .bind(idOrPiId, idOrPiId)
       .first<Record<string, unknown>>();
 
-    if (!payment) return c.json({ error: 'PAYMENT_NOT_FOUND' }, 404);
+    if (!payment) return respondMissingProtectedResource(c, 'PAYMENT_NOT_FOUND');
 
     const authz = await authorizeOrderAccess(c, {
       id: payment.order_id,

@@ -70,6 +70,7 @@ export interface AuthenticatedContext {
 
 export interface WorkerVariables {
   auth?: AuthenticatedContext;
+  sessionAuthError?: 'SESSION_IDLE_EXPIRED' | 'AUTH_SERVICE_UNAVAILABLE';
   requestId: string;
   runtimeConfig: WorkerRuntimeConfig;
 }

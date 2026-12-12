@@ -1,10 +1,9 @@
-
 /*
   X-Content-Type-Options: nosniff
   Referrer-Policy: strict-origin-when-cross-origin
   Permissions-Policy: camera=(self), microphone=(), geolocation=(), payment=(self)
   Cross-Origin-Opener-Policy: same-origin-allow-popups
-  Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline' https://sdk.minepi.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' https://api.minepi.com https://sdk.minepi.com https://socialchain.app; frame-ancestors https://minepi.com https://*.minepi.com https://pinet.com https://*.pinet.com;
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline' https://sdk.minepi.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' https://api.minepi.com https://sdk.minepi.com https://sandbox.minepi.com https://accounts.pinet.com https://api.testnet.minepi.com https://socialchain.app; frame-src 'self' https://sandbox.minepi.com https://app-cdn.minepi.com https://wallet.pinet.com https://accounts.pinet.com; frame-ancestors 'self' https://minepi.com https://*.minepi.com https://pinet.com https://*.pinet.com https://*.socialchain.app;
 
 /downloads/*
   X-Content-Type-Options: nosniff

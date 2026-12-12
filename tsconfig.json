@@ -32,6 +32,8 @@
     "tests/integration/worker-d1.test.ts",
     "tests/integration/ai-assistant.test.ts",
     "tests/security/testnet-completion-regression.test.ts",
-    "tests/security/auth-recovery-and-passkey-regression.test.ts"
+    "tests/security/auth-recovery-and-passkey-regression.test.ts",
+    "tests/security/phase1-4-remediation.test.ts",
+    "tests/security/testnet-readiness-e2e.test.ts"
   ]
 }

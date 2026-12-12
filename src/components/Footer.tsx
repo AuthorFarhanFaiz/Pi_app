@@ -63,7 +63,7 @@ export function Footer({ onNavigate }: FooterProps) {
 
         <div className="mt-12 flex flex-col gap-3 border-t border-subtle pt-8 text-xs text-ink-muted sm:flex-row sm:items-center sm:justify-between">
           <span>TRADE CONNECT PI · Apache-2.0 Open Architecture</span>
-          <span>Pi Network Testnet Sandbox · Non-custodial commerce infrastructure.</span>
+          <span>Pi Network Testnet · Non-custodial commerce infrastructure.</span>
         </div>
       </div>
     </footer>

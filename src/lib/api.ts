@@ -8,6 +8,35 @@ export function getCsrfToken(): string {
   return csrfTokenStore;
 }
 
+export interface AuthInvalidationEvent {
+  code: 'UNAUTHORIZED' | 'SESSION_IDLE_EXPIRED';
+  status: number;
+  path: string;
+}
+
+type AuthInvalidationListener = (event: AuthInvalidationEvent) => void;
+const authInvalidationListeners = new Set<AuthInvalidationListener>();
+
+export function onAuthInvalidation(listener: AuthInvalidationListener): () => void {
+  authInvalidationListeners.add(listener);
+  return () => {
+    authInvalidationListeners.delete(listener);
+  };
+}
+
+function isPublicOrLoginAuthPath(path: string): boolean {
+  const clean = path.split('?')[0];
+  return (
+    clean === '/api/v1/auth/login' ||
+    clean === '/api/v1/auth/register' ||
+    clean === '/api/v1/auth/pi-sdk' ||
+    clean === '/api/v1/auth/pi-oauth/complete' ||
+    clean === '/api/v1/auth/passkey/authenticate' ||
+    clean === '/api/v1/auth/logout'
+  );
+}
+
+
 const RAW_API_BASE =
   typeof import.meta !== 'undefined' && import.meta.env && typeof import.meta.env.VITE_API_BASE_URL === 'string'
     ? import.meta.env.VITE_API_BASE_URL.trim().replace(/\/+$/, '')
@@ -106,6 +135,20 @@ export async function apiRequest<T = unknown>(
       error?: string;
       reasons?: string[];
     };
+    if (
+      res.status === 401 &&
+      (errObj.error === 'UNAUTHORIZED' || errObj.error === 'SESSION_IDLE_EXPIRED') &&
+      !isPublicOrLoginAuthPath(path)
+    ) {
+      setCsrfToken('');
+      for (const listener of authInvalidationListeners) {
+        try {
+          listener({ code: errObj.error, status: res.status, path });
+        } catch {
+          // ignore listener errors
+        }
+      }
+    }
     const msg =
       (Array.isArray(errObj.reasons) && errObj.reasons.join('; ')) ||
       errObj.message ||

@@ -14,6 +14,7 @@ import { AlertBanner, Button, EmptyState, LoadingGrid, PageHeader, StatusText } 
 import { apiRequest, asArray, type AuthUser, type PageRoute } from '../lib/api';
 import { formatUserError } from '../lib/errors';
 import { formatInteger, formatPi, humanizeStatus } from '../lib/format';
+import { fetchPublicPiConfig } from '../lib/pi-sdk';
 
 interface PublicMetrics {
   merchantsRegistered: number;
@@ -33,6 +34,7 @@ interface CategoryItem {
 
 interface FeaturedListing {
   id: string;
+  category_id: string;
   title: string;
   description: string;
   price_stroops: number;
@@ -53,6 +55,7 @@ export function ExplorePage({
   const [categories, setCategories] = useState<CategoryItem[]>([]);
   const [featuredProducts, setFeaturedProducts] = useState<FeaturedListing[]>([]);
   const [selectedCat, setSelectedCat] = useState<string>('');
+  const [downloadsReady, setDownloadsReady] = useState<boolean | null>(null);
   const [loading, setLoading] = useState(true);
   const [apiError, setApiError] = useState('');
 
@@ -87,6 +90,12 @@ export function ExplorePage({
   useEffect(() => {
     void loadExplore(selectedCat);
   }, [selectedCat, loadExplore]);
+
+  useEffect(() => {
+    void fetchPublicPiConfig()
+      .then((cfg) => setDownloadsReady(Boolean(cfg.downloadsReady)))
+      .catch(() => setDownloadsReady(null));
+  }, []);
 
   const roleHubs = [
     {
@@ -124,8 +133,8 @@ export function ExplorePage({
   const connectors = [
     {
       title: 'WooCommerce Payment Gateway Plugin',
-      status: 'READY (ZIP)',
-      tone: 'good' as const,
+      status: downloadsReady === false ? 'BUILD PACKAGING PENDING' : 'READY (ZIP)',
+      tone: (downloadsReady === false ? 'warn' : 'good') as 'good' | 'warn',
       detail: 'WordPress 6.2+ & WooCommerce 8–9 plugin with Classic + Checkout Blocks support, HPOS storage compatibility, and signed webhook verification.',
       actionLabel: 'Install Guide & Download',
       page: 'woocommerce' as PageRoute,
@@ -342,7 +351,10 @@ export function ExplorePage({
                     </div>
                     <div className="text-[11px] text-ink-muted truncate max-w-[160px]">{p.business_name}</div>
                   </div>
-                  <Button size="sm" onClick={() => onNavigate('listings', 'catalog')}>
+                  <Button
+                    size="sm"
+                    onClick={() => onNavigate('listings', p.category_id ? `cat:${p.category_id}` : 'catalog')}
+                  >
                     <Wallet className="h-3.5 w-3.5" />
                     Order in Marketplace
                   </Button>

@@ -8,6 +8,7 @@ import {
   createGuestCheckoutTokenAsync,
   generateId,
   generateOpaqueToken,
+  inspectAndVerifyGuestCheckoutTokenAsync,
   verifyGuestCheckoutTokenAsync,
 } from '../crypto.ts';
 import { buildAuditInsertStatement, getClientIp, requireAuth, requireRole } from '../security.ts';
@@ -67,14 +68,15 @@ export function createCommerceRoutes() {
   });
 
   app.get('/listings', async (c) => {
-    const categoryId = c.req.query('categoryId') || null;
+    const categoryId = (c.req.query('categoryId') || '').trim() || null;
+    const categorySlug = (c.req.query('category') || '').trim().toLowerCase() || null;
     const search = (c.req.query('q') || '').trim().toLowerCase();
     const db = c.env.DB;
 
     const [productsRes, servicesRes] = await Promise.all([
       db
         .prepare(
-          `SELECT p.*, i.quantity_available, m.business_name, m.verification_status, m.reputation_avg_x100, m.country, m.plan_tier, c.name as category_name
+          `SELECT p.*, i.quantity_available, m.business_name, m.verification_status, m.reputation_avg_x100, m.country, m.plan_tier, c.name as category_name, c.slug as category_slug
            FROM products p
            JOIN inventory i ON i.product_id = p.id
            JOIN merchants m ON m.id = p.merchant_id
@@ -85,7 +87,7 @@ export function createCommerceRoutes() {
         .all<Record<string, unknown>>(),
       db
         .prepare(
-          `SELECT s.*, m.business_name, m.verification_status, m.reputation_avg_x100, m.country, m.plan_tier, c.name as category_name
+          `SELECT s.*, m.business_name, m.verification_status, m.reputation_avg_x100, m.country, m.plan_tier, c.name as category_name, c.slug as category_slug
            FROM services s
            JOIN merchants m ON m.id = s.merchant_id
            JOIN categories c ON c.id = s.category_id
@@ -95,10 +97,22 @@ export function createCommerceRoutes() {
         .all<Record<string, unknown>>(),
     ]);
 
+    const matchesCategory = (row: Record<string, unknown>) => {
+      if (categoryId && String(row.category_id) !== categoryId) return false;
+      if (
+        categorySlug &&
+        String(row.category_slug || '').toLowerCase() !== categorySlug &&
+        String(row.category_id || '').toLowerCase() !== categorySlug
+      ) {
+        return false;
+      }
+      return true;
+    };
+
     const filteredProducts = (productsRes.results || [])
       .filter(
         (p) =>
-          (!categoryId || p.category_id === categoryId) &&
+          matchesCategory(p) &&
           (!search || String(p.title).toLowerCase().includes(search) || String(p.description).toLowerCase().includes(search))
       )
       .map((p) => ({
@@ -110,7 +124,7 @@ export function createCommerceRoutes() {
     const filteredServices = (servicesRes.results || [])
       .filter(
         (s) =>
-          (!categoryId || s.category_id === categoryId) &&
+          matchesCategory(s) &&
           (!search || String(s.title).toLowerCase().includes(search) || String(s.description).toLowerCase().includes(search))
       )
       .map((s) => ({
@@ -635,7 +649,53 @@ export function createCommerceRoutes() {
   app.get('/orders/:id', async (c) => {
     const db = c.env.DB;
     const auth = c.get('auth');
+    const sessionAuthError = c.get('sessionAuthError');
     const idOrRef = c.req.param('id');
+    const guestToken =
+      c.req.header('x-guest-checkout-token')?.trim() ||
+      c.req.query('guestCheckoutToken')?.trim() ||
+      '';
+
+    const inspectedGuest = guestToken
+      ? await inspectAndVerifyGuestCheckoutTokenAsync(guestToken, c.get('runtimeConfig').sessionSecret)
+      : { valid: false as const };
+
+    if (!inspectedGuest.valid && !auth) {
+      if (sessionAuthError === 'AUTH_SERVICE_UNAVAILABLE') {
+        return c.json(
+          {
+            error: 'AUTH_SERVICE_UNAVAILABLE',
+            message: 'Unable to verify session right now. Please retry shortly.',
+          },
+          503
+        );
+      }
+      if (guestToken) {
+        return c.json(
+          {
+            error: 'INVALID_CHECKOUT_TOKEN',
+            message: 'Guest checkout token is invalid or expired.',
+          },
+          401
+        );
+      }
+      if (sessionAuthError === 'SESSION_IDLE_EXPIRED') {
+        return c.json(
+          {
+            error: 'SESSION_IDLE_EXPIRED',
+            message: 'Your session expired due to inactivity. Please sign in again.',
+          },
+          401
+        );
+      }
+      return c.json(
+        {
+          error: 'AUTHENTICATION_OR_CHECKOUT_TOKEN_REQUIRED',
+          message: 'Sign in or provide a valid guest checkout token to view order details.',
+        },
+        401
+      );
+    }
 
     const order = await db
       .prepare(
@@ -647,16 +707,29 @@ export function createCommerceRoutes() {
       .bind(idOrRef, idOrRef)
       .first<Record<string, unknown>>();
 
-    if (!order) return c.json({ error: 'ORDER_NOT_FOUND' }, 404);
+    if (!order) {
+      if (!auth) {
+        return c.json(
+          {
+            error: 'INVALID_CHECKOUT_TOKEN',
+            message: 'Guest checkout token is invalid or does not match this order.',
+          },
+          401
+        );
+      }
+      if (auth.role === UserRole.ADMIN || auth.role === UserRole.SUPER_ADMIN) {
+        return c.json({ error: 'ORDER_NOT_FOUND' }, 404);
+      }
+      return c.json({ error: 'FORBIDDEN', message: 'You do not have permission to view this order.' }, 403);
+    }
 
-    const guestToken =
-      c.req.header('x-guest-checkout-token')?.trim() ||
-      c.req.query('guestCheckoutToken')?.trim();
-    const guestCheck = await verifyGuestCheckoutTokenAsync(
-      guestToken,
-      String(order.id),
-      c.get('runtimeConfig').sessionSecret
-    );
+    const guestCheck = inspectedGuest.valid
+      ? await verifyGuestCheckoutTokenAsync(
+          guestToken,
+          String(order.id),
+          c.get('runtimeConfig').sessionSecret
+        )
+      : { valid: false };
 
     const isAuthorizedDetailViewer =
       guestCheck.valid ||
@@ -674,8 +747,8 @@ export function createCommerceRoutes() {
       if (!auth) {
         return c.json(
           {
-            error: 'AUTHENTICATION_OR_CHECKOUT_TOKEN_REQUIRED',
-            message: 'Sign in or provide a valid guest checkout token to view order details.',
+            error: 'INVALID_CHECKOUT_TOKEN',
+            message: 'Guest checkout token is invalid or does not match this order.',
           },
           401
         );

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Clock, LogOut, ShieldAlert, ShieldCheck } from 'lucide-react';
-import { apiRequest, type AuthUser } from '../lib/api';
+import { ApiError, apiRequest, type AuthUser } from '../lib/api';
 
 export interface IdlePolicy {
   timeoutSeconds: number;
@@ -137,6 +137,7 @@ export function IdleSessionManager({
   const [warningOpen, setWarningOpen] = useState(false);
   const [secondsLeft, setSecondsLeft] = useState(serverPolicy.warningSeconds);
   const [keepingAlive, setKeepingAlive] = useState(false);
+  const [keepaliveError, setKeepaliveError] = useState('');
 
   const lastActivityRef = useRef<number>(Date.now());
   const lastServerKeepaliveRef = useRef<number>(Date.now());
@@ -201,19 +202,27 @@ export function IdleSessionManager({
 
   const handleStaySignedIn = async () => {
     setKeepingAlive(true);
+    setKeepaliveError('');
     const now = Date.now();
-    lastActivityRef.current = now;
-    lastServerKeepaliveRef.current = now;
     try {
-      window.localStorage.setItem(LAST_ACTIVITY_KEY, String(now));
       await apiRequest('/api/v1/auth/session/keepalive', {
         method: 'POST',
         body: JSON.stringify({}),
       });
+      lastActivityRef.current = now;
+      lastServerKeepaliveRef.current = now;
+      try {
+        window.localStorage.setItem(LAST_ACTIVITY_KEY, String(now));
+      } catch {
+        // ignore
+      }
       setWarningOpen(false);
-    } catch {
-      // If keepalive returns 401 (server already expired session), log out immediately
-      await performLogout('IDLE_TIMEOUT');
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        await performLogout('IDLE_TIMEOUT');
+        return;
+      }
+      setKeepaliveError('Unable to reach server right now. Tap Stay Signed In again to retry.');
     } finally {
       setKeepingAlive(false);
     }
@@ -371,6 +380,12 @@ export function IdleSessionManager({
             />
           </div>
         </div>
+
+        {keepaliveError && (
+          <div className="rounded-md border border-bad-border bg-bad-soft px-3 py-2 text-xs text-bad">
+            {keepaliveError}
+          </div>
+        )}
 
         <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
           <button

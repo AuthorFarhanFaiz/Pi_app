@@ -57,6 +57,7 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
   app.use(
     '*',
     secureHeaders({
+      xFrameOptions: false,
       crossOriginOpenerPolicy: 'same-origin-allow-popups',
       referrerPolicy: 'strict-origin-when-cross-origin',
       permissionsPolicy: {
@@ -71,8 +72,30 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
         styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
         fontSrc: ["'self'", 'https://fonts.gstatic.com'],
         imgSrc: ["'self'", 'data:', 'blob:'],
-        connectSrc: ["'self'", 'https://api.minepi.com', 'https://sdk.minepi.com'],
-        frameAncestors: ["'self'"],
+        connectSrc: [
+          "'self'",
+          'https://api.minepi.com',
+          'https://sdk.minepi.com',
+          'https://sandbox.minepi.com',
+          'https://accounts.pinet.com',
+          'https://api.testnet.minepi.com',
+          'https://socialchain.app',
+        ],
+        frameSrc: [
+          "'self'",
+          'https://sandbox.minepi.com',
+          'https://app-cdn.minepi.com',
+          'https://wallet.pinet.com',
+          'https://accounts.pinet.com',
+        ],
+        frameAncestors: [
+          "'self'",
+          'https://minepi.com',
+          'https://*.minepi.com',
+          'https://pinet.com',
+          'https://*.pinet.com',
+          'https://*.socialchain.app',
+        ],
       },
     })
   );
@@ -137,7 +160,8 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
       cfg,
       c.env.DB,
       piClient.getMode(),
-      piClient.isSandboxHarnessActive()
+      piClient.isSandboxHarnessActive(),
+      c.env
     );
     return c.json(pub);
   });
@@ -150,7 +174,8 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
       cfg,
       c.env.DB,
       piClient.getMode(),
-      piClient.isSandboxHarnessActive()
+      piClient.isSandboxHarnessActive(),
+      c.env
     );
     const diag = await buildConfigDiagnostics(
       cfg,
@@ -171,6 +196,9 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
       piAppIdConfigured: pub.piCredentialsConfigured.appId,
       highValuePaymentsEnabled: pub.highValuePaymentsEnabled,
       custodialA2uPayoutsEnabled: pub.custodialA2uPayoutsEnabled,
+      downloadsReady: pub.downloadsReady,
+      emailDeliveryConfigured: pub.emailDeliveryConfigured,
+      aiProviderConfigured: pub.aiProviderConfigured,
       configReady: diag.overallReady,
       bindings: diag.runtime.bindings,
       timestamp: new Date().toISOString(),
@@ -182,7 +210,7 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
   });
 
   app.route('/api/v1/auth', createAuthRoutes(resolvePiClient));
-  app.route('/api/v1/merchants', createMerchantsRoutes());
+  app.route('/api/v1/merchants', createMerchantsRoutes(resolvePiClient));
   app.route('/api/v1/commerce', createCommerceRoutes());
   app.route('/api/v1/payments', createPaymentsRoutes(resolvePiClient));
   app.route('/api/v1/admin', createAdminRoutes(resolvePiClient));

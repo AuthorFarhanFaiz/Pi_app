@@ -12,9 +12,13 @@ import {
   ShoppingBag,
   Store,
 } from 'lucide-react';
+import { calculateCommission } from '../../packages/payment-core/src/commission-engine';
+import { piToStroops } from '../../packages/payment-core/src/decimal-money';
+import { PlanTier } from '../../packages/shared/src/types';
 import { apiRequest, asArray, triggerVerifiedDownload, type PageRoute } from '../lib/api';
 import { formatUserError } from '../lib/errors';
 import { formatInteger, formatPi, humanizeNetworkMode } from '../lib/format';
+import { fetchPublicPiConfig } from '../lib/pi-sdk';
 import { AlertBanner, Button, PageHeader, StatusText } from '../components/ui';
 import { heroCommerceNetworkImg, woocommerceIntegrationImg } from '../assets/images';
 
@@ -123,7 +127,7 @@ export function HomePage({ onNavigate }: { onNavigate: (p: PageRoute, subTab?: s
               <span>
                 Environment:{' '}
                 <span className="font-mono font-medium text-ink">
-                  {humanizeNetworkMode(health?.piNetworkMode || 'testnet_sandbox')}
+                  {health ? humanizeNetworkMode(health.piNetworkMode) : 'Pi Network Testnet'}
                 </span>
               </span>
               <span aria-hidden="true">·</span>
@@ -459,9 +463,21 @@ export function HowItWorksPage({ onNavigate }: { onNavigate: (p: PageRoute, subT
 export function WooCommercePage({ onNavigate }: { onNavigate: (p: PageRoute, subTab?: string) => void }) {
   const [downloadStatus, setDownloadStatus] = useState('');
   const [downloading, setDownloading] = useState(false);
+  const [downloadsReady, setDownloadsReady] = useState<boolean | null>(null);
   const [imgFailed, setImgFailed] = useState(false);
 
+  useEffect(() => {
+    let active = true;
+    void fetchPublicPiConfig().then((cfg) => {
+      if (active) setDownloadsReady(Boolean(cfg.downloadsReady));
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const handleDownloadPlugin = async () => {
+    if (downloadsReady === false) return;
     setDownloadStatus('');
     setDownloading(true);
     const res = await triggerVerifiedDownload(
@@ -486,14 +502,25 @@ export function WooCommercePage({ onNavigate }: { onNavigate: (p: PageRoute, sub
             Upload the standalone WordPress plugin ZIP directly inside WordPress Admin with zero coding required. Works with both Classic Checkout and WooCommerce Checkout Blocks, High-Performance Order Storage (HPOS), and HMAC-signed webhooks.
           </p>
           <div className="flex flex-wrap gap-3 pt-1">
-            <Button disabled={downloading} onClick={handleDownloadPlugin}>
+            <Button disabled={downloading || downloadsReady === false} onClick={handleDownloadPlugin}>
               <Download className="h-4 w-4" />
-              {downloading ? 'Checking Archive...' : 'Download WooCommerce Plugin ZIP'}
+              {downloadsReady === false
+                ? 'Plugin ZIP Unavailable (R2 Pending)'
+                : downloading
+                ? 'Checking Archive...'
+                : 'Download WooCommerce Plugin ZIP'}
             </Button>
             <Button variant="secondary" onClick={() => onNavigate('merchant-dashboard', 'developers')}>
               Generate Store API Key
             </Button>
           </div>
+          {downloadsReady === false && (
+            <AlertBanner
+              variant="warning"
+              title="Downloadable archive not published on this environment yet"
+              message="Cloudflare R2 storage (STORAGE_BUCKET) is not provisioned yet on this deployment. Once the verified WooCommerce plugin ZIP is uploaded to R2, direct downloads will activate automatically."
+            />
+          )}
           {downloadStatus && (
             <AlertBanner variant="warning" message={downloadStatus} onDismiss={() => setDownloadStatus('')} />
           )}
@@ -547,6 +574,17 @@ export function WooCommercePage({ onNavigate }: { onNavigate: (p: PageRoute, sub
 export function ApiDocsPage({ onNavigate }: { onNavigate?: (p: PageRoute, subTab?: string) => void }) {
   const [copiedId, setCopiedId] = useState('');
   const [downloadStatus, setDownloadStatus] = useState('');
+  const [downloadsReady, setDownloadsReady] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void fetchPublicPiConfig().then((cfg) => {
+      if (active) setDownloadsReady(Boolean(cfg.downloadsReady));
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const createOrderSnippet = `POST /api/v1/commerce/orders
 Authorization: Bearer ptc_test_your_merchant_key
@@ -581,6 +619,7 @@ const expected = crypto
   };
 
   const handleDownloadComplete = async () => {
+    if (downloadsReady === false) return;
     setDownloadStatus('');
     const res = await triggerVerifiedDownload(
       '/downloads/PI-TRADE-CONNECT-COMPLETE.zip',
@@ -665,14 +704,21 @@ const expected = crypto
       <div className="rounded-lg border border-subtle bg-surface p-6 space-y-3 shadow-xs">
         <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
           <div>
-            <div className="text-sm font-semibold text-ink">Complete Source &amp; Documentation Package</div>
-            <div className="text-xs text-ink-2">Includes JS SDK, PHP SDK, WooCommerce Plugin, migrations, tests, and full docs.</div>
+            <div className="text-sm font-semibold text-ink">SDK &amp; Integration Archive Package</div>
+            <div className="text-xs text-ink-2">Includes JS SDK, PHP SDK, and WooCommerce plugin deliverables served from verified R2 object storage.</div>
           </div>
-          <Button variant="secondary" onClick={handleDownloadComplete}>
+          <Button variant="secondary" disabled={downloadsReady === false} onClick={handleDownloadComplete}>
             <Download className="h-4 w-4" />
-            Download Complete Archive ZIP
+            {downloadsReady === false ? 'Archive Unavailable (R2 Pending)' : 'Download Complete Archive ZIP'}
           </Button>
         </div>
+        {downloadsReady === false && (
+          <AlertBanner
+            variant="warning"
+            title="R2 archive storage is not provisioned yet"
+            message="Downloadable ZIP deliverables are currently disabled on this deployment until Cloudflare R2 (STORAGE_BUCKET) is bound and populated with verified release artifacts."
+          />
+        )}
         {downloadStatus && (
           <AlertBanner variant="warning" message={downloadStatus} onDismiss={() => setDownloadStatus('')} />
         )}
@@ -686,7 +732,7 @@ export function PricingPage({ onNavigate }: { onNavigate: (p: PageRoute, subTab?
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [calcAmount, setCalcAmount] = useState('100');
-  const [calcRateBps, setCalcRateBps] = useState(100);
+  const [calcTier, setCalcTier] = useState<PlanTier>(PlanTier.STARTER);
 
   const loadPlans = useCallback(async () => {
     setLoading(true);
@@ -706,10 +752,22 @@ export function PricingPage({ onNavigate }: { onNavigate: (p: PageRoute, subTab?
     void loadPlans();
   }, [loadPlans]);
 
-  const parsedNum = Number(calcAmount);
-  const validAmount = Number.isFinite(parsedNum) && parsedNum > 0 ? parsedNum : 0;
-  const feeEst = Math.round(validAmount * (calcRateBps / 10000) * 1e7) / 1e7;
-  const netEst = Math.max(0, Math.round((validAmount - feeEst) * 1e7) / 1e7);
+  const calcBreakdown = (() => {
+    const parsedNum = Number(calcAmount);
+    if (!Number.isFinite(parsedNum) || parsedNum <= 0) {
+      return { feePi: '0', netSellerPi: '0', effectiveRateBps: 0 };
+    }
+    try {
+      const grossStroops = piToStroops(parsedNum.toFixed(7));
+      if (grossStroops <= 0) {
+        return { feePi: '0', netSellerPi: '0', effectiveRateBps: 0 };
+      }
+      const b = calculateCommission({ grossStroops, planTier: calcTier });
+      return { feePi: b.feePi, netSellerPi: b.netSellerPi, effectiveRateBps: b.effectiveRateBps };
+    } catch {
+      return { feePi: '0', netSellerPi: '0', effectiveRateBps: 0 };
+    }
+  })();
 
   return (
     <div className="mx-auto max-w-7xl space-y-12 px-4 sm:px-6 py-10 sm:py-14">
@@ -800,25 +858,34 @@ export function PricingPage({ onNavigate }: { onNavigate: (p: PageRoute, subTab?
           <label className="space-y-1.5 text-xs text-ink-2">
             <span>Merchant Plan Tier</span>
             <select
-              value={calcRateBps}
-              onChange={(e) => setCalcRateBps(Number(e.target.value))}
+              value={calcTier}
+              onChange={(e) => setCalcTier(e.target.value as PlanTier)}
               className="w-full min-h-[44px] rounded-md border border-strong bg-surface-alt px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none"
             >
-              <option value={150}>FREE (1.50%)</option>
-              <option value={100}>STARTER (1.00%)</option>
-              <option value={75}>PROFESSIONAL (0.75%)</option>
-              <option value={50}>ENTERPRISE (0.50%)</option>
+              <option value={PlanTier.FREE}>FREE (1.50% · min 0.001 Pi · max 50 Pi)</option>
+              <option value={PlanTier.STARTER}>STARTER (1.00% · min 0.001 Pi · max 35 Pi)</option>
+              <option value={PlanTier.PROFESSIONAL}>PROFESSIONAL (0.75% · min 0.001 Pi · max 25 Pi)</option>
+              <option value={PlanTier.ENTERPRISE}>ENTERPRISE (0.50% · min 0.001 Pi · max 15 Pi)</option>
             </select>
           </label>
           <div className="rounded-md border border-subtle bg-surface-alt p-3">
-            <div className="text-xs text-ink-muted">Estimated Platform Fee</div>
-            <div className="font-mono text-lg font-semibold text-accent tabular-nums">{formatPi(feeEst, 4)}</div>
+            <div className="text-xs text-ink-muted">
+              Estimated Platform Fee ({(calcBreakdown.effectiveRateBps / 100).toFixed(2)}% eff.)
+            </div>
+            <div className="font-mono text-lg font-semibold text-accent tabular-nums">
+              {formatPi(calcBreakdown.feePi, 4)}
+            </div>
           </div>
           <div className="rounded-md border border-subtle bg-surface-alt p-3">
             <div className="text-xs text-ink-muted">Seller Allocation</div>
-            <div className="font-mono text-lg font-semibold text-ink tabular-nums">{formatPi(netEst, 4)}</div>
+            <div className="font-mono text-lg font-semibold text-ink tabular-nums">
+              {formatPi(calcBreakdown.netSellerPi, 4)}
+            </div>
           </div>
         </div>
+        <p className="text-[11px] text-ink-muted">
+          Computed with the exact server-side stroop commission engine, including plan minimum fee floors, maximum fee caps, and the 20% microtransaction viability safeguard.
+        </p>
       </div>
     </div>
   );
@@ -902,7 +969,7 @@ export function HelpCenterPage({ onNavigate }: { onNavigate: (p: PageRoute, subT
   const faqs = [
     {
       q: 'How do I test purchases or store checkouts safely before Mainnet?',
-      a: 'This deployment operates exclusively in Pi Testnet Sandbox mode (PI_NETWORK_MODE=testnet_sandbox). High-value commercial tiers and automated custodial payouts are disabled (ENABLE_HIGH_VALUE_PAYMENTS=false, ENABLE_CUSTODIAL_A2U_PAYOUTS=false). You can walk through full order creation, payment approval, and receipt generation without transferring real Mainnet Pi.',
+      a: 'This deployment operates exclusively on Pi Network Testnet (PI_NETWORK_MODE=testnet_live). High-value commercial tiers and automated custodial payouts remain disabled (ENABLE_HIGH_VALUE_PAYMENTS=false, ENABLE_CUSTODIAL_A2U_PAYOUTS=false). You can walk through full order creation, Pi Browser Test-Pi payment approval, and verified receipt generation without transferring real Mainnet Pi.',
     },
     {
       q: 'How do password confirmation and Forgot / Reset Password recovery work?',
@@ -990,7 +1057,7 @@ export function HelpCenterPage({ onNavigate }: { onNavigate: (p: PageRoute, subT
 const privacySections: Array<{ title: string; paragraphs: string[]; bullets?: string[] }> = [
   { title: '1. Who We Are and Scope', paragraphs: [
     'TRADE CONNECT PI (the “Platform”, “we”, “us” or “our”) is a global commerce and Pi payment-integration service intended to help buyers discover sellers and merchants, and help merchants connect eligible online stores and commerce workflows. This Policy explains how personal information is handled when you visit the Platform, create or use an account, publish or purchase an offering, contact support, connect a store, or interact with a payment or integration feature.',
-    'This Policy applies to the Platform website, account areas, marketplace features, merchant tools, APIs, and integrations that expressly link to it. The active review deployment operates in Pi Testnet Sandbox mode (PI_NETWORK_MODE=testnet_sandbox). A third-party website, marketplace, wallet, browser, or service may have its own privacy notice and acts under its own terms.'
+    'This Policy applies to the Platform website, account areas, marketplace features, merchant tools, APIs, and integrations that expressly link to it. The active review deployment operates on Pi Network Testnet (PI_NETWORK_MODE=testnet_live). A third-party website, marketplace, wallet, browser, or service may have its own privacy notice and acts under its own terms.'
   ]},
   { title: '2. Information We Collect', paragraphs: [
     'The information collected depends on the features you use, the choices you make, and the information supplied by other participants or service providers. We aim to collect information relevant to operating, securing, and supporting the requested service.'
@@ -1026,7 +1093,7 @@ const privacySections: Array<{ title: string; paragraphs: string[]; bullets?: st
   { title: '6. Pi Network, Wallets and Blockchain', paragraphs: [
     'The Platform interacts with Pi Network services, Pi OAuth (using strictly identity scopes username and wallet_address), and the Pi Browser SDK (where payment permissions are explicitly confirmed inside Pi Browser). We separate OAuth identity linking from in-browser payment signing.',
     'A blockchain transaction may be publicly visible, persistent, and difficult or impossible to alter or erase. If a transaction identifier or public wallet address is associated with your order, that information may be used to verify or explain the transaction. We cannot delete or modify information stored on a public blockchain, and blockchain data may be accessible to independent network participants.',
-    'A payment shown as submitted, approved, pending, completed, failed, or refunded in the Platform is subject to the actual payment protocol and verification records. In Testnet Sandbox mode, transactions represent Testnet simulation or Testnet credits with zero Mainnet monetary value.'
+    'A payment shown as submitted, approved, pending, completed, failed, or refunded in the Platform is subject to the actual payment protocol and verification records. On Pi Network Testnet, transactions use Test-Pi with zero Mainnet monetary value.'
   ]},
   { title: '7. Cookies, Local Storage and Similar Technologies', paragraphs: [
     'The Platform uses strictly necessary HttpOnly session cookies, CSRF security tokens, and minimal browser preferences to keep you signed in securely, remember your selected appearance theme (ptc_theme — Light Paper default or Dark Obsidian), remember amount-masking preference (ptc_privacy_mode), and maintain session idle timeout warnings.',
@@ -1106,8 +1173,8 @@ const termsSections: Array<{ title: string; paragraphs: string[]; bullets?: stri
     'Never disclose your Pi passphrase, seed phrase, or private keys. TRADE CONNECT PI does not need those secrets to verify a transaction. You are responsible for confirming the recipient, amount, network, and transaction details shown in your wallet before authorizing a payment.',
     'A Pi username, public wallet address, or account link is not proof that a user owns a particular off-platform identity, business, or asset unless an applicable verification process expressly establishes that fact.'
   ]},
-  { title: '8. Testnet Sandbox Boundaries, Payments & Finality', paragraphs: [
-    'This deployment operates strictly in Pi Testnet Sandbox mode (PI_NETWORK_MODE=testnet_sandbox). High-value commercial payment tiers (ENABLE_HIGH_VALUE_PAYMENTS=false) and automated platform App-to-User custodial payouts (ENABLE_CUSTODIAL_A2U_PAYOUTS=false) remain disabled. Testnet transactions and sandbox checkout proofs have zero Mainnet monetary or exchange value and must never be represented as Mainnet settlement.',
+  { title: '8. Pi Network Testnet Boundaries, Payments & Finality', paragraphs: [
+    'This deployment operates strictly on Pi Network Testnet (PI_NETWORK_MODE=testnet_live). High-value commercial payment tiers (ENABLE_HIGH_VALUE_PAYMENTS=false) and automated platform App-to-User custodial payouts (ENABLE_CUSTODIAL_A2U_PAYOUTS=false) remain disabled. Test-Pi transactions have zero Mainnet monetary or exchange value and must never be represented as Mainnet settlement.',
     'An order is recognized as paid only after server-side validation confirms matching totals and transaction status against backend rules and Pi Network APIs. Network congestion, outages, wallet issues, incorrect details, or third-party service failures may delay or prevent processing.',
     'Blockchain transactions may be irreversible or practically irreversible once confirmed on a live network. A Platform refund record, merchant promise, or dispute decision does not itself reverse an on-chain transfer.'
   ]},
@@ -1242,21 +1309,45 @@ export function LegalPage({
 }
 
 export function ContactSupportPage({ onNavigate }: { onNavigate?: (p: PageRoute, subTab?: string) => void }) {
-  const [submitted, setSubmitted] = useState(false);
+  const [prepared, setPrepared] = useState(false);
+  const [copied, setCopied] = useState(false);
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [topic, setTopic] = useState('WooCommerce Integration');
   const [message, setMessage] = useState('');
   const [formError, setFormError] = useState('');
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const supportRecipient = 'author.farhanfaiz@gmail.com';
+  const formattedSubject = `[TRADE CONNECT PI — ${topic}] Support Request from ${name.trim() || 'User'}`;
+  const formattedBody = [
+    `Name: ${name.trim()}`,
+    `Reply-To Email: ${email.trim()}`,
+    `Topic: ${topic}`,
+    `Environment: Pi Network Testnet`,
+    '',
+    'Message:',
+    message.trim(),
+  ].join('\n');
+  const mailtoHref = `mailto:${supportRecipient}?subject=${encodeURIComponent(formattedSubject)}&body=${encodeURIComponent(formattedBody)}`;
+
+  const handlePrepare = (e: React.FormEvent) => {
     e.preventDefault();
     setFormError('');
     if (!name.trim() || !email.includes('@') || message.trim().length < 10) {
       setFormError('Enter your full name, a valid email address, and at least 10 characters describing how we can help.');
       return;
     }
-    setSubmitted(true);
+    setPrepared(true);
+    setCopied(false);
+  };
+
+  const handleCopySummary = async () => {
+    try {
+      await navigator.clipboard.writeText(`To: ${supportRecipient}\nSubject: ${formattedSubject}\n\n${formattedBody}`);
+      setCopied(true);
+    } catch {
+      setFormError('Could not copy automatically. Use the email button or copy manually.');
+    }
   };
 
   return (
@@ -1272,27 +1363,60 @@ export function ContactSupportPage({ onNavigate }: { onNavigate?: (p: PageRoute,
         onNavigate={onNavigate}
       />
 
-      {formError && <AlertBanner variant="error" message={formError} />}
+      <AlertBanner
+        variant="info"
+        title="Direct Email & In-App Dispute Channels on Testnet"
+        message={`Automated server-side support email ticketing is not active on this Testnet deployment. Use this builder to prepare a pre-filled email to ${supportRecipient}, or submit tracked order disputes directly inside My Orders & Receipts.`}
+      />
 
-      {submitted ? (
-        <div className="rounded-lg border border-good-border bg-good-soft p-6 space-y-3 text-sm text-good">
-          <div>
-            Support intake summary prepared for <span className="font-mono font-semibold">{email}</span> regarding{' '}
-            <span className="font-semibold">{topic}</span>. For dispute resolution linked directly to a verified transaction ID, sign in and submit evidence inside My Orders &amp; Receipts.
+      {formError && <AlertBanner variant="error" message={formError} onDismiss={() => setFormError('')} />}
+
+      {prepared ? (
+        <div className="rounded-lg border border-subtle bg-surface p-6 space-y-4 text-sm text-ink shadow-xs">
+          <div className="space-y-1">
+            <div className="font-semibold text-ink">Support Message Ready to Send</div>
+            <p className="text-xs text-ink-2">
+              This draft has NOT been sent automatically from our server. Open your email client below or copy the message to send to{' '}
+              <span className="font-mono font-semibold text-accent">{supportRecipient}</span>.
+            </p>
           </div>
-          <Button
-            type="button"
-            variant="secondary"
-            onClick={() => {
-              setSubmitted(false);
-              setMessage('');
-            }}
-          >
-            Submit Another Question
-          </Button>
+          <pre className="rounded-md border border-subtle bg-surface-alt p-3 font-mono text-xs text-ink-2 whitespace-pre-wrap break-words">
+{`To: ${supportRecipient}
+Subject: ${formattedSubject}
+
+${formattedBody}`}
+          </pre>
+          <div className="flex flex-wrap items-center gap-3">
+            <a
+              href={mailtoHref}
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-md bg-accent-fill px-4 py-2 text-xs font-semibold text-[#0B0D12] hover:opacity-95"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              Open in Email Client
+            </a>
+            <Button type="button" variant="secondary" onClick={() => void handleCopySummary()}>
+              <Copy className="h-3.5 w-3.5" />
+              {copied ? 'Copied to Clipboard' : 'Copy Support Message'}
+            </Button>
+            {onNavigate && (
+              <Button type="button" variant="ghost" onClick={() => onNavigate('transactions')}>
+                Open My Orders &amp; Disputes
+              </Button>
+            )}
+            <Button
+              type="button"
+              variant="ghost"
+              onClick={() => {
+                setPrepared(false);
+                setCopied(false);
+              }}
+            >
+              Edit Draft
+            </Button>
+          </div>
         </div>
       ) : (
-        <form onSubmit={handleSubmit} className="rounded-lg border border-subtle bg-surface p-6 space-y-4 shadow-xs">
+        <form onSubmit={handlePrepare} className="rounded-lg border border-subtle bg-surface p-6 space-y-4 shadow-xs">
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <label className="space-y-1.5 text-xs font-medium text-ink-2">
               <span>Full Name</span>
@@ -1316,7 +1440,14 @@ export function ContactSupportPage({ onNavigate }: { onNavigate?: (p: PageRoute,
             <span>How can we help? (min 10 characters)</span>
             <textarea required minLength={10} rows={4} value={message} onChange={(e) => setMessage(e.target.value)} className="w-full rounded-md border border-strong bg-surface-alt px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none" />
           </label>
-          <Button type="submit">Submit Support Request</Button>
+          <div className="flex flex-wrap items-center gap-3">
+            <Button type="submit">Prepare Support Email</Button>
+            {onNavigate && (
+              <Button type="button" variant="secondary" onClick={() => onNavigate('transactions')}>
+                File Order Dispute Instead
+              </Button>
+            )}
+          </div>
         </form>
       )}
     </div>

@@ -1,0 +1,622 @@
+import { describe, it, expect } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import http from 'node:http';
+import Database from 'better-sqlite3';
+import { createApiApp } from '../../apps/api/src/app.ts';
+import { createWorkerApp } from '../../apps/worker/src/index.ts';
+import { openConfiguredDatabase } from '../../packages/payment-core/src/db.ts';
+import { calculateCommission } from '../../packages/payment-core/src/commission-engine.ts';
+import { piToStroops } from '../../packages/payment-core/src/decimal-money.ts';
+import { PlanTier } from '../../packages/shared/src/types.ts';
+import type { WorkerEnv } from '../../apps/worker/src/types.ts';
+
+const WORKER_SECRETS = {
+  SESSION_SECRET: 'testnet-e2e-session-secret-32-chars-0001',
+  COOKIE_SECRET: 'testnet-e2e-cookie-secret-32-chars-0002',
+  WEBHOOK_SIGNING_SECRET: 'testnet-e2e-webhook-secret-32-chars-0003',
+  CREDENTIAL_ENCRYPTION_KEY: 'testnet-e2e-cred-key-32-chars-00000004',
+};
+
+function createWorkerD1(): { sqlite: Database.Database; d1: D1Database } {
+  const sqlite = new Database(':memory:');
+  sqlite.pragma('foreign_keys = ON');
+  const migrationsDir = path.resolve(process.cwd(), 'database/d1/migrations');
+  const files = fs
+    .readdirSync(migrationsDir)
+    .filter((f) => f.endsWith('.sql'))
+    .sort((a, b) => parseInt(a, 10) - parseInt(b, 10));
+  for (const f of files) {
+    sqlite.exec(fs.readFileSync(path.join(migrationsDir, f), 'utf8'));
+  }
+
+  function makePrepared(sql: string, boundArgs: unknown[] = []): D1PreparedStatement {
+    return {
+      bind(...values: unknown[]) {
+        return makePrepared(sql, values);
+      },
+      async first<T = Record<string, unknown>>(colName?: string): Promise<T | null> {
+        const row = sqlite.prepare(sql).get(...boundArgs) as Record<string, unknown> | undefined;
+        if (!row) return null;
+        if (colName) return (row[colName] ?? null) as T | null;
+        return row as T;
+      },
+      async all<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+        const rows = sqlite.prepare(sql).all(...boundArgs) as T[];
+        return {
+          success: true,
+          results: rows,
+          meta: {
+            duration: 0.1,
+            size_after: 0,
+            rows_read: rows.length,
+            rows_written: 0,
+            last_row_id: 0,
+            changed_db: false,
+            changes: 0,
+          },
+        };
+      },
+      async run<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+        const info = sqlite.prepare(sql).run(...boundArgs);
+        return {
+          success: true,
+          results: [] as T[],
+          meta: {
+            duration: 0.1,
+            size_after: 0,
+            rows_read: 0,
+            rows_written: info.changes,
+            last_row_id: Number(info.lastInsertRowid || 0),
+            changed_db: info.changes > 0,
+            changes: info.changes,
+          },
+        };
+      },
+      raw: (async () => sqlite.prepare(sql).raw().all(...boundArgs)) as D1PreparedStatement['raw'],
+    };
+  }
+
+  const d1: D1Database = {
+    prepare: (q: string) => makePrepared(q),
+    async batch<T = unknown>(stmts: D1PreparedStatement[]): Promise<D1Result<T>[]> {
+      sqlite.exec('BEGIN');
+      try {
+        const res: D1Result<T>[] = [];
+        for (const s of stmts) res.push(await s.run<T>());
+        sqlite.exec('COMMIT');
+        return res;
+      } catch (err) {
+        sqlite.exec('ROLLBACK');
+        throw err;
+      }
+    },
+    async exec(q: string) {
+      sqlite.exec(q);
+      return { count: 1, duration: 0.1 };
+    },
+    withSession() {
+      return d1 as unknown as D1DatabaseSession;
+    },
+    async dump() {
+      return new ArrayBuffer(0);
+    },
+  };
+
+  return { sqlite, d1 };
+}
+
+function makeWorkerEnv(d1: D1Database, overrides: Partial<WorkerEnv> = {}): WorkerEnv {
+  return {
+    DB: d1,
+    ENVIRONMENT: 'test',
+    APP_URL: 'https://testnet.pi-trade-connect.site',
+    ALLOWED_ORIGINS: 'https://testnet.pi-trade-connect.site',
+    PI_NETWORK_MODE: 'testnet_sandbox',
+    PI_APP_ID: 'trade-connect-pi-bcay',
+    ...WORKER_SECRETS,
+    ...overrides,
+  };
+}
+
+function extractSessionCookie(res: Response): string {
+  const raw = res.headers.get('set-cookie') || '';
+  const match = raw.match(/ptc_session=[^;]+/);
+  return match ? match[0] : '';
+}
+
+async function withExpressServer<T>(
+  app: http.RequestListener,
+  fn: (baseUrl: string) => Promise<T>
+): Promise<T> {
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address();
+  const baseUrl =
+    addr && typeof addr === 'object' ? `http://127.0.0.1:${addr.port}` : 'http://127.0.0.1';
+  try {
+    return await fn(baseUrl);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}
+
+async function registerWorkerUser(
+  app: ReturnType<typeof createWorkerApp>,
+  env: WorkerEnv,
+  sqlite: Database.Database,
+  opts: { email: string; role: 'BUYER' | 'MERCHANT'; businessName?: string }
+): Promise<{ cookie: string; csrf: string; userId: string }> {
+  const res = await app.request(
+    'https://testnet.pi-trade-connect.site/api/v1/auth/register',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: opts.email,
+        password: 'TestnetUser123!',
+        confirmPassword: 'TestnetUser123!',
+        fullName: opts.role === 'MERCHANT' ? 'Merchant Tester' : 'Buyer Tester',
+        accountType: opts.role,
+        businessName: opts.businessName,
+        country: 'US',
+      }),
+    },
+    env
+  );
+  expect(res.status).toBe(201);
+  const body = (await res.json()) as { user: { id: string }; csrfToken: string };
+  if (opts.role === 'MERCHANT') {
+    sqlite.prepare('UPDATE users SET mfa_enabled = 1 WHERE id = ?').run(body.user.id);
+  }
+  return { cookie: extractSessionCookie(res), csrf: body.csrfToken, userId: body.user.id };
+}
+
+describe('TRADE CONNECT PI — Testnet E2E Readiness & Parity Suite', () => {
+  it('supports category slug & ID filtering and full merchant catalog edit/pause/IDOR protection on Worker', async () => {
+    const { sqlite, d1 } = createWorkerD1();
+    const env = makeWorkerEnv(d1);
+    const app = createWorkerApp();
+
+    const m1 = await registerWorkerUser(app, env, sqlite, {
+      email: 'merchant1@example.com',
+      role: 'MERCHANT',
+      businessName: 'Alpha Pi Goods',
+    });
+    const m2 = await registerWorkerUser(app, env, sqlite, {
+      email: 'merchant2@example.com',
+      role: 'MERCHANT',
+      businessName: 'Beta Pi Goods',
+    });
+
+    // Publish product & service as Merchant 1
+    const createProd = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/merchants/products',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: m1.cookie,
+          'X-CSRF-Token': m1.csrf,
+        },
+        body: JSON.stringify({
+          sku: 'TEST-SKU-01',
+          categoryId: 'cat_electronics',
+          title: 'Pi Hardware Node Kit',
+          description: 'Compact pre-configured node enclosure with thermal cooling and guide.',
+          pricePi: '25.5',
+          stock: 8,
+          discountBps: 0,
+          deliveryRegions: ['GLOBAL'],
+        }),
+      },
+      env
+    );
+    expect(createProd.status).toBe(201);
+    const { productId } = (await createProd.json()) as { productId: string };
+
+    const createSrv = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/merchants/services',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: m1.cookie,
+          'X-CSRF-Token': m1.csrf,
+        },
+        body: JSON.stringify({
+          serviceCode: 'SRV-PI-01',
+          categoryId: 'cat_services',
+          title: 'WooCommerce Pi Store Setup',
+          description: 'End-to-end WordPress WooCommerce plugin installation and webhook testing.',
+          ratePi: '40',
+          billingUnit: 'FIXED',
+          deliveryDays: 3,
+          deliveryRegions: ['GLOBAL'],
+        }),
+      },
+      env
+    );
+    expect(createSrv.status).toBe(201);
+    const { serviceId } = (await createSrv.json()) as { serviceId: string };
+
+    // Verify category slug filtering (?category=electronics-hardware) & category_slug field
+    const bySlug = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/commerce/listings?category=electronics-hardware',
+      {},
+      env
+    );
+    expect(bySlug.status).toBe(200);
+    const bySlugBody = (await bySlug.json()) as {
+      products: Array<{ id: string; category_slug: string }>;
+      services: Array<{ id: string }>;
+    };
+    expect(bySlugBody.products.some((p) => p.id === productId && p.category_slug === 'electronics-hardware')).toBe(true);
+    expect(bySlugBody.services.some((s) => s.id === serviceId)).toBe(false);
+
+    // Merchant 2 cannot edit Merchant 1's product or service (strict ownership)
+    const idorProd = await app.request(
+      `https://testnet.pi-trade-connect.site/api/v1/merchants/products/${productId}`,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: m2.cookie,
+          'X-CSRF-Token': m2.csrf,
+        },
+        body: JSON.stringify({ pricePi: '0.01' }),
+      },
+      env
+    );
+    expect(idorProd.status).toBe(404);
+
+    const idorSrv = await app.request(
+      `https://testnet.pi-trade-connect.site/api/v1/merchants/services/${serviceId}`,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: m2.cookie,
+          'X-CSRF-Token': m2.csrf,
+        },
+        body: JSON.stringify({ ratePi: '0.01' }),
+      },
+      env
+    );
+    expect(idorSrv.status).toBe(404);
+
+    // Merchant 1 edits and pauses product
+    const patchProd = await app.request(
+      `https://testnet.pi-trade-connect.site/api/v1/merchants/products/${productId}`,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: m1.cookie,
+          'X-CSRF-Token': m1.csrf,
+        },
+        body: JSON.stringify({
+          title: 'Pi Hardware Node Kit v2',
+          pricePi: '30.25',
+          stock: 15,
+          isActive: false,
+        }),
+      },
+      env
+    );
+    expect(patchProd.status).toBe(200);
+    const patchProdBody = (await patchProd.json()) as { pricePi: string; stock: number; isActive: boolean };
+    expect(patchProdBody.pricePi).toBe('30.25');
+    expect(patchProdBody.stock).toBe(15);
+    expect(patchProdBody.isActive).toBe(false);
+
+    // Paused product is hidden from public marketplace, but still visible in /merchants/catalog
+    const pubAfterPause = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/commerce/listings?category=electronics-hardware',
+      {},
+      env
+    );
+    const pubAfterPauseBody = (await pubAfterPause.json()) as { products: Array<{ id: string }> };
+    expect(pubAfterPauseBody.products.some((p) => p.id === productId)).toBe(false);
+
+    const ownCatalog = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/merchants/catalog',
+      { headers: { Cookie: m1.cookie } },
+      env
+    );
+    expect(ownCatalog.status).toBe(200);
+    const ownCatalogBody = (await ownCatalog.json()) as {
+      products: Array<{ id: string; title: string; is_active: number; pricePi: string }>;
+      services: Array<{ id: string }>;
+    };
+    const found = ownCatalogBody.products.find((p) => p.id === productId);
+    expect(found).toBeTruthy();
+    expect(found?.title).toBe('Pi Hardware Node Kit v2');
+    expect(found?.is_active).toBe(0);
+    expect(found?.pricePi).toBe('30.25');
+
+    // Merchant 1 updates service
+    const patchSrv = await app.request(
+      `https://testnet.pi-trade-connect.site/api/v1/merchants/services/${serviceId}`,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: m1.cookie,
+          'X-CSRF-Token': m1.csrf,
+        },
+        body: JSON.stringify({ ratePi: '55', deliveryDays: 2, billingUnit: 'MILESTONE' }),
+      },
+      env
+    );
+    expect(patchSrv.status).toBe(200);
+
+    sqlite.close();
+  });
+
+  it('delivers user-scoped notifications with cross-user isolation on Worker and Express', async () => {
+    const { sqlite, d1 } = createWorkerD1();
+    const env = makeWorkerEnv(d1);
+    const app = createWorkerApp();
+
+    const buyerA = await registerWorkerUser(app, env, sqlite, { email: 'buyera@example.com', role: 'BUYER' });
+    const buyerB = await registerWorkerUser(app, env, sqlite, { email: 'buyerb@example.com', role: 'BUYER' });
+
+    sqlite
+      .prepare("INSERT INTO notifications (id, user_id, category, title, body) VALUES (?, ?, 'REFUND_SETTLED', ?, ?)")
+      .run('ntf_a_1', buyerA.userId, 'Refund Verified', 'Your refund of 5 Pi was confirmed.');
+    sqlite
+      .prepare("INSERT INTO notifications (id, user_id, category, title, body) VALUES (?, ?, 'DISPUTE', ?, ?)")
+      .run('ntf_a_2', buyerA.userId, 'Merchant Responded', 'Seller posted shipment proof.');
+
+    // Buyer A sees 2 unread notifications
+    const listA = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/auth/notifications',
+      { headers: { Cookie: buyerA.cookie } },
+      env
+    );
+    expect(listA.status).toBe(200);
+    const listABody = (await listA.json()) as { notifications: Array<{ id: string }>; unreadCount: number };
+    expect(listABody.notifications).toHaveLength(2);
+    expect(listABody.unreadCount).toBe(2);
+
+    // Buyer B sees 0 notifications and cannot mark Buyer A's notification read
+    const listB = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/auth/notifications',
+      { headers: { Cookie: buyerB.cookie } },
+      env
+    );
+    expect(((await listB.json()) as { notifications: unknown[] }).notifications).toHaveLength(0);
+
+    const crossMark = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/auth/notifications/ntf_a_1/read',
+      {
+        method: 'POST',
+        headers: { Cookie: buyerB.cookie, 'X-CSRF-Token': buyerB.csrf },
+      },
+      env
+    );
+    expect(crossMark.status).toBe(200);
+    expect(((await crossMark.json()) as { updated: boolean }).updated).toBe(false);
+
+    // Buyer A marks one read, then marks all read
+    const markOne = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/auth/notifications/ntf_a_1/read',
+      {
+        method: 'POST',
+        headers: { Cookie: buyerA.cookie, 'X-CSRF-Token': buyerA.csrf },
+      },
+      env
+    );
+    expect(((await markOne.json()) as { updated: boolean }).updated).toBe(true);
+
+    const markAll = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/auth/notifications/read-all',
+      {
+        method: 'POST',
+        headers: { Cookie: buyerA.cookie, 'X-CSRF-Token': buyerA.csrf },
+      },
+      env
+    );
+    expect(((await markAll.json()) as { updatedCount: number }).updatedCount).toBe(1);
+
+    sqlite.close();
+
+    // Express parity check
+    const db = openConfiguredDatabase(':memory:');
+    const { app: expressApp } = createApiApp({ db });
+    await withExpressServer(expressApp, async (baseUrl) => {
+      const reg = await fetch(`${baseUrl}/api/v1/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'express.buyer@example.com',
+          password: 'TestnetUser123!',
+          confirmPassword: 'TestnetUser123!',
+          fullName: 'Express Buyer',
+          accountType: 'BUYER',
+        }),
+      });
+      expect(reg.status).toBe(201);
+      const cookie = extractSessionCookie(reg);
+      const { user, csrfToken } = (await reg.json()) as { user: { id: string }; csrfToken: string };
+      db.prepare("INSERT INTO notifications (id, user_id, category, title, body) VALUES (?, ?, 'INVOICE', ?, ?)").run(
+        'ntf_exp_1',
+        user.id,
+        'New Invoice',
+        'Invoice INV-01 ready.'
+      );
+      const nRes = await fetch(`${baseUrl}/api/v1/auth/notifications`, { headers: { Cookie: cookie } });
+      expect(nRes.status).toBe(200);
+      expect(((await nRes.json()) as { unreadCount: number }).unreadCount).toBe(1);
+
+      const readAll = await fetch(`${baseUrl}/api/v1/auth/notifications/read-all`, {
+        method: 'POST',
+        headers: { Cookie: cookie, 'X-CSRF-Token': csrfToken },
+      });
+      expect(readAll.status).toBe(200);
+      expect(((await readAll.json()) as { updatedCount: number }).updatedCount).toBe(1);
+    });
+    db.close();
+  });
+
+  it('cancels guest checkout payments cleanly when authorized and rejects forged tokens', async () => {
+    const { sqlite, d1 } = createWorkerD1();
+    const env = makeWorkerEnv(d1);
+    const app = createWorkerApp();
+
+    const merchant = await registerWorkerUser(app, env, sqlite, {
+      email: 'cancel.merchant@example.com',
+      role: 'MERCHANT',
+      businessName: 'Cancel Test Shop',
+    });
+    const prodRes = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/merchants/products',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: merchant.cookie, 'X-CSRF-Token': merchant.csrf },
+        body: JSON.stringify({
+          sku: 'CAN-01',
+          categoryId: 'cat_electronics',
+          title: 'Cancellable Test Gadget',
+          description: 'Product used to verify clean payment cancellation workflow.',
+          pricePi: '10',
+          stock: 5,
+          deliveryRegions: ['GLOBAL'],
+        }),
+      },
+      env
+    );
+    const { productId } = (await prodRes.json()) as { productId: string };
+
+    const orderRes = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/commerce/orders',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          listingType: 'PRODUCT',
+          listingId: productId,
+          quantity: 1,
+          buyerEmail: 'guest@example.com',
+        }),
+      },
+      env
+    );
+    expect(orderRes.status).toBe(201);
+    const { order: orderData } = (await orderRes.json()) as {
+      order: { id: string; guestCheckoutToken: string };
+    };
+    const piPaymentId = 'pi_cancel_test_001';
+
+    const payCreate = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/payments/create',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Guest-Checkout-Token': orderData.guestCheckoutToken,
+        },
+        body: JSON.stringify({ orderId: orderData.id, piPaymentId }),
+      },
+      env
+    );
+    expect(payCreate.status).toBe(201);
+
+    // Forged guest token cannot cancel
+    const forgedCancel = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/payments/cancel',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Guest-Checkout-Token': 'forged_token_invalid',
+        },
+        body: JSON.stringify({ piPaymentId, reason: 'Forged attempt' }),
+      },
+      env
+    );
+    expect([401, 403]).toContain(forgedCancel.status);
+
+    // Legitimate guest token cancels cleanly
+    const validCancel = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/payments/cancel',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Guest-Checkout-Token': orderData.guestCheckoutToken,
+        },
+        body: JSON.stringify({ piPaymentId, reason: 'Buyer cancelled in Pi Wallet' }),
+      },
+      env
+    );
+    expect(validCancel.status).toBe(200);
+    const cancelBody = (await validCancel.json()) as { status: string };
+    expect(cancelBody.status).toBe('CANCELLED');
+
+    const orderRow = sqlite
+      .prepare('SELECT status FROM orders WHERE id = ?')
+      .get(orderData.id) as { status: string };
+    expect(orderRow.status).toBe('CANCELLED');
+
+    sqlite.close();
+  });
+
+  it('computes exact stroop fees honoring min/max bounds and microtransaction safety', () => {
+    // FREE tier 0.05 Pi -> 1.5% is 0.00075 Pi, floor is 0.001 Pi (10,000 stroops)
+    const floorCase = calculateCommission({
+      grossStroops: piToStroops('0.05'),
+      planTier: PlanTier.FREE,
+    });
+    expect(floorCase.feeStroops).toBe(10_000);
+    expect(floorCase.feeStroops + floorCase.netSellerStroops).toBe(floorCase.grossStroops);
+
+    // Microtransaction viability: 0.002 Pi (20,000 stroops) -> 20% cap = 4,000 stroops instead of 10,000 floor
+    const microCase = calculateCommission({
+      grossStroops: piToStroops('0.002'),
+      planTier: PlanTier.FREE,
+    });
+    expect(microCase.feeStroops).toBe(4_000);
+    expect(microCase.microtransactionViable).toBe(true);
+
+    // Large order max fee cap on STARTER (max 35 Pi = 350,000,000 stroops)
+    const capCase = calculateCommission({
+      grossStroops: piToStroops('10000'),
+      planTier: PlanTier.STARTER,
+    });
+    expect(capCase.feeStroops).toBe(350_000_000);
+    expect(capCase.feeStroops + capCase.netSellerStroops).toBe(capCase.grossStroops);
+  });
+
+  it('enforces Testnet deployment config, Pi domain validation, CSP origins, and non-destructive D1 migrations', () => {
+    const wranglerToml = fs.readFileSync(path.resolve(process.cwd(), 'wrangler.toml'), 'utf8');
+    expect(wranglerToml).toContain('PI_NETWORK_MODE = "testnet_live"');
+    expect(wranglerToml).toContain('PI_APP_ID = "trade-connect-pi-bcay"');
+    expect(wranglerToml).toContain('ENABLE_HIGH_VALUE_PAYMENTS = "false"');
+    expect(wranglerToml).toContain('ENABLE_CUSTODIAL_A2U_PAYOUTS = "false"');
+
+    const validationKey = fs.readFileSync(path.resolve(process.cwd(), 'public/validation-key.txt'), 'utf8').trim();
+    expect(validationKey.length).toBeGreaterThanOrEqual(32);
+
+    const headersFile = fs.readFileSync(path.resolve(process.cwd(), 'public/_headers'), 'utf8');
+    expect(headersFile).toContain('https://socialchain.app');
+    expect(headersFile).toContain('https://api.testnet.minepi.com');
+    expect(headersFile).toContain('https://*.minepi.com');
+    expect(headersFile).toContain('https://*.pinet.com');
+    expect(headersFile).not.toContain('X-Frame-Options');
+
+    // Verify all D1 migrations are purely additive & non-destructive (stripping SQL comments)
+    const migrationsDir = path.resolve(process.cwd(), 'database/d1/migrations');
+    const files = fs.readdirSync(migrationsDir).filter((f) => f.endsWith('.sql'));
+    expect(files.length).toBeGreaterThanOrEqual(11);
+    for (const f of files) {
+      const sql = fs
+        .readFileSync(path.join(migrationsDir, f), 'utf8')
+        .replace(/--[^\n]*/g, '');
+      expect(sql).not.toMatch(/\bDROP\s+TABLE\b/i);
+      expect(sql).not.toMatch(/\bTRUNCATE\b/i);
+      expect(sql).not.toMatch(/\bDELETE\s+FROM\b/i);
+    }
+  });
+});

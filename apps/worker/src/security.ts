@@ -463,26 +463,47 @@ export const attachAuthMiddleware: AppMiddleware = async (c, next) => {
           Number.isFinite(lastActivityMs) && Date.now() - lastActivityMs > timeoutSeconds * 1000;
 
         if (isIdleExpired) {
-          await db.prepare('DELETE FROM sessions WHERE id = ?').bind(sessionRow.session_id).run();
-          await writeAuditLog(db, {
-            actorUserId: sessionRow.user_id,
-            actorRole: sessionRow.role,
-            action: 'SESSION_IDLE_EXPIRED',
-            entityType: 'session',
-            entityId: sessionRow.session_id,
-            natureOfChange: `Session automatically revoked after ${timeoutSeconds}s of inactivity`,
-            ipAddress: getClientIp(c.req.raw.headers),
-          });
+          c.set('sessionAuthError', 'SESSION_IDLE_EXPIRED');
+          try {
+            await db.prepare('DELETE FROM sessions WHERE id = ?').bind(sessionRow.session_id).run();
+            await writeAuditLog(db, {
+              actorUserId: sessionRow.user_id,
+              actorRole: sessionRow.role,
+              action: 'SESSION_IDLE_EXPIRED',
+              entityType: 'session',
+              entityId: sessionRow.session_id,
+              natureOfChange: `Session automatically revoked after ${timeoutSeconds}s of inactivity`,
+              ipAddress: getClientIp(c.req.raw.headers),
+            });
+          } catch (cleanupErr) {
+            logStructured('warn', 'session_idle_cleanup_failed', {
+              requestId: c.get('requestId'),
+              sessionId: sessionRow.session_id,
+              message: cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr),
+            });
+          }
           clearSessionCookie(c);
           await next();
           return;
         }
 
-        if (c.req.header('x-session-passive') !== '1' && c.req.path !== '/api/v1/auth/logout') {
-          await db
-            .prepare("UPDATE sessions SET last_activity_at = datetime('now') WHERE id = ?")
-            .bind(sessionRow.session_id)
-            .run();
+        if (
+          c.req.header('x-session-passive') !== '1' &&
+          c.req.path !== '/api/v1/auth/logout' &&
+          (!Number.isFinite(lastActivityMs) || Date.now() - lastActivityMs >= 60_000)
+        ) {
+          try {
+            await db
+              .prepare("UPDATE sessions SET last_activity_at = datetime('now') WHERE id = ?")
+              .bind(sessionRow.session_id)
+              .run();
+          } catch (hbErr) {
+            logStructured('warn', 'session_heartbeat_update_failed', {
+              requestId: c.get('requestId'),
+              sessionId: sessionRow.session_id,
+              message: hbErr instanceof Error ? hbErr.message : String(hbErr),
+            });
+          }
         }
 
         c.set('auth', {
@@ -498,8 +519,13 @@ export const attachAuthMiddleware: AppMiddleware = async (c, next) => {
         });
       }
     }
-  } catch {
-    // Allow unauthenticated fallback cleanly on lookup error
+  } catch (err) {
+    logStructured('error', 'session_lookup_failed', {
+      requestId: c.get('requestId'),
+      path: c.req.path,
+      message: err instanceof Error ? err.message : String(err),
+    });
+    c.set('sessionAuthError', 'AUTH_SERVICE_UNAVAILABLE');
   }
   await next();
 };
@@ -507,6 +533,25 @@ export const attachAuthMiddleware: AppMiddleware = async (c, next) => {
 export const requireAuth: AppMiddleware = async (c, next) => {
   const auth = c.get('auth');
   if (!auth) {
+    const authErr = c.get('sessionAuthError');
+    if (authErr === 'AUTH_SERVICE_UNAVAILABLE') {
+      return c.json(
+        {
+          error: 'AUTH_SERVICE_UNAVAILABLE',
+          message: 'Unable to verify your active session due to a temporary database error. Please retry shortly.',
+        },
+        503
+      );
+    }
+    if (authErr === 'SESSION_IDLE_EXPIRED') {
+      return c.json(
+        {
+          error: 'SESSION_IDLE_EXPIRED',
+          message: 'You were signed out automatically due to inactivity. Please sign in again.',
+        },
+        401
+      );
+    }
     return c.json({ error: 'UNAUTHORIZED', message: 'Authentication required' }, 401);
   }
   if (auth.authType === 'SESSION' && !['GET', 'HEAD', 'OPTIONS'].includes(c.req.method)) {
@@ -536,6 +581,25 @@ export function requireRole(...roles: UserRole[]): AppMiddleware {
   return async (c, next) => {
     const auth = c.get('auth');
     if (!auth) {
+      const authErr = c.get('sessionAuthError');
+      if (authErr === 'AUTH_SERVICE_UNAVAILABLE') {
+        return c.json(
+          {
+            error: 'AUTH_SERVICE_UNAVAILABLE',
+            message: 'Unable to verify your active session due to a temporary database error. Please retry shortly.',
+          },
+          503
+        );
+      }
+      if (authErr === 'SESSION_IDLE_EXPIRED') {
+        return c.json(
+          {
+            error: 'SESSION_IDLE_EXPIRED',
+            message: 'You were signed out automatically due to inactivity. Please sign in again.',
+          },
+          401
+        );
+      }
       return c.json({ error: 'UNAUTHORIZED', message: 'Authentication required' }, 401);
     }
     if (!roles.includes(auth.role)) {

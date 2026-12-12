@@ -22,7 +22,8 @@ import {
   startAuthentication,
   startRegistration,
 } from '@simplewebauthn/browser';
-import { ApiError, apiRequest, asArray, type AuthUser, type PageRoute } from '../lib/api';
+import { SUBSCRIPTION_PLANS } from '../../packages/shared/src/pi-constants';
+import { ApiError, apiRequest, asArray, setCsrfToken, type AuthUser, type PageRoute } from '../lib/api';
 import { formatUserError, formatWebAuthnBrowserError } from '../lib/errors';
 import { formatDateTime, formatInteger, formatPi, humanizeStatus } from '../lib/format';
 import { detectWebAuthnCapabilities, type WebAuthnCapabilities } from '../lib/pi-sdk';
@@ -67,10 +68,15 @@ interface MerchantListingSummary {
   merchant_id: string;
   listingType: 'PRODUCT' | 'SERVICE';
   title: string;
+  description?: string;
+  category_id?: string;
   pricePi: string;
   category_name: string;
   quantity_available?: number;
-  billing_unit?: string;
+  discount_bps?: number;
+  billing_unit?: 'FIXED' | 'HOURLY' | 'MILESTONE';
+  delivery_days?: number;
+  is_active?: number;
 }
 
 function downloadMerchantRecoveryCodes(codes: string[], merchantName: string) {
@@ -163,6 +169,17 @@ export function MerchantDashboardPage({
   const [srvBillingUnit, setSrvBillingUnit] = useState<'FIXED' | 'HOURLY' | 'MILESTONE'>('FIXED');
   const [srvDeliveryDays, setSrvDeliveryDays] = useState(5);
 
+  // Inline listing edit state
+  const [editingListingId, setEditingListingId] = useState<string | null>(null);
+  const [editListingType, setEditListingType] = useState<'PRODUCT' | 'SERVICE'>('PRODUCT');
+  const [editTitle, setEditTitle] = useState('');
+  const [editDesc, setEditDesc] = useState('');
+  const [editPricePi, setEditPricePi] = useState('');
+  const [editStock, setEditStock] = useState(0);
+  const [editBillingUnit, setEditBillingUnit] = useState<'FIXED' | 'HOURLY' | 'MILESTONE'>('FIXED');
+  const [editDeliveryDays, setEditDeliveryDays] = useState(5);
+  const [editBusy, setEditBusy] = useState(false);
+
   // API key & Webhook
   const [keyLabel, setKeyLabel] = useState('WooCommerce Production Key');
   const [newPlaintextKey, setNewPlaintextKey] = useState('');
@@ -173,6 +190,9 @@ export function MerchantDashboardPage({
   const [kybDoc, setKybDoc] = useState('');
   const [kybJurisdiction, setKybJurisdiction] = useState('US');
   const [planBusy, setPlanBusy] = useState(false);
+  const [refundNotes, setRefundNotes] = useState<Record<string, string>>({});
+  const [refundTxids, setRefundTxids] = useState<Record<string, string>>({});
+  const [refundBusyId, setRefundBusyId] = useState('');
   const [mfaSecret, setMfaSecret] = useState('');
   const [mfaQrUrl, setMfaQrUrl] = useState('');
   const [mfaOtpAuthUrl, setMfaOtpAuthUrl] = useState('');
@@ -242,7 +262,7 @@ export function MerchantDashboardPage({
           stepUpActive: false,
         })),
         apiRequest<{ categories?: CategoryItem[] }>('/api/v1/commerce/categories').catch(() => ({ categories: [] })),
-        apiRequest<{ products?: MerchantListingSummary[]; services?: MerchantListingSummary[] }>('/api/v1/commerce/listings').catch(() => ({
+        apiRequest<{ products?: MerchantListingSummary[]; services?: MerchantListingSummary[] }>('/api/v1/merchants/catalog').catch(() => ({
           products: [],
           services: [],
         })),
@@ -261,13 +281,10 @@ export function MerchantDashboardPage({
         setMfaEnabledState(res.mfaEnabled);
       }
       const m = (res.merchant && typeof res.merchant === 'object' ? res.merchant : {}) as Record<string, unknown>;
-      const mId = String(m.id || '');
-      if (mId) {
-        const own = [...asArray<MerchantListingSummary>(listRes.products), ...asArray<MerchantListingSummary>(listRes.services)].filter(
-          (l) => l.merchant_id === mId
-        );
-        setMyListings(own);
-      }
+      setMyListings([
+        ...asArray<MerchantListingSummary>(listRes.products),
+        ...asArray<MerchantListingSummary>(listRes.services),
+      ]);
       setProfSupportEmail((prev) => prev || String(m.support_email || ''));
       setProfWebsiteUrl((prev) => prev || String(m.website_url || ''));
       setProfWalletPublic((prev) => prev || String(m.pi_app_wallet_public || ''));
@@ -310,6 +327,7 @@ export function MerchantDashboardPage({
   const webhooks = asArray<Record<string, unknown>>(data?.webhooks);
   const webhookLogs = asArray<Record<string, unknown>>(data?.webhookLogs);
   const recentOrders = asArray<Record<string, unknown>>(data?.recentOrders);
+  const refunds = asArray<Record<string, unknown>>(data?.refunds);
   const disputes = asArray<Record<string, unknown>>(data?.disputes);
   const notifications = asArray<Record<string, unknown>>(data?.notifications);
   const recurringPlans = asArray<Record<string, unknown>>(data?.recurringPlans);
@@ -809,7 +827,9 @@ export function MerchantDashboardPage({
         method: 'DELETE',
       });
       if (r.revokedCurrent) {
-        onNavigate('register');
+        setCsrfToken('');
+        onAuthChange?.(null);
+        onNavigate('register', 'login');
         return;
       }
       setNotice('Device session signed out.');
@@ -825,6 +845,76 @@ export function MerchantDashboardPage({
       await loadDashboard();
     } catch (e) {
       setError(formatUserError(e));
+    }
+  };
+
+  const startEditListing = (l: MerchantListingSummary) => {
+    setEditingListingId(l.id);
+    setEditListingType(l.listingType);
+    setEditTitle(l.title);
+    setEditDesc(l.description || '');
+    setEditPricePi(l.pricePi);
+    setEditStock(l.quantity_available ?? 0);
+    setEditBillingUnit(l.billing_unit || 'FIXED');
+    setEditDeliveryDays(l.delivery_days ?? 5);
+  };
+
+  const handleSaveEditListing = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingListingId) return;
+    setError('');
+    setNotice('');
+    setEditBusy(true);
+    try {
+      if (editListingType === 'PRODUCT') {
+        await apiRequest(`/api/v1/merchants/products/${encodeURIComponent(editingListingId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            title: editTitle.trim(),
+            description: editDesc.trim(),
+            pricePi: editPricePi,
+            stock: Math.max(0, Number(editStock) || 0),
+          }),
+        });
+      } else {
+        await apiRequest(`/api/v1/merchants/services/${encodeURIComponent(editingListingId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            title: editTitle.trim(),
+            description: editDesc.trim(),
+            ratePi: editPricePi,
+            billingUnit: editBillingUnit,
+            deliveryDays: Math.max(1, Number(editDeliveryDays) || 1),
+          }),
+        });
+      }
+      setEditingListingId(null);
+      setNotice('Listing updated and saved.');
+      await loadDashboard();
+    } catch (err) {
+      setError(formatUserError(err));
+    } finally {
+      setEditBusy(false);
+    }
+  };
+
+  const handleToggleListingActive = async (l: MerchantListingSummary) => {
+    setError('');
+    setNotice('');
+    const nextActive = !(l.is_active === undefined || Number(l.is_active) === 1);
+    try {
+      const endpoint =
+        l.listingType === 'PRODUCT'
+          ? `/api/v1/merchants/products/${encodeURIComponent(l.id)}`
+          : `/api/v1/merchants/services/${encodeURIComponent(l.id)}`;
+      await apiRequest(endpoint, {
+        method: 'PATCH',
+        body: JSON.stringify({ isActive: nextActive }),
+      });
+      setNotice(nextActive ? `"${l.title}" reactivated on marketplace.` : `"${l.title}" paused from public marketplace.`);
+      await loadDashboard();
+    } catch (err) {
+      setError(formatUserError(err));
     }
   };
 
@@ -846,6 +936,55 @@ export function MerchantDashboardPage({
       await loadDashboard();
     } catch (e) {
       setError(formatUserError(e));
+    }
+  };
+
+  const handleResolveRefund = async (
+    refundId: string,
+    action: 'APPROVE_FOR_SETTLEMENT' | 'CONFIRM_SETTLED' | 'REJECT'
+  ) => {
+    const notes = (refundNotes[refundId] || '').trim();
+    const refundTxid = (refundTxids[refundId] || '').trim();
+    if (action === 'REJECT' && notes.length < 5) {
+      setError('Enter a rejection reason (at least 5 characters) before rejecting a refund request.');
+      return;
+    }
+    if (action === 'CONFIRM_SETTLED' && refundTxid.length < 16) {
+      setError('Enter the verified Pi blockchain refund transaction ID (txid) before marking a refund settled.');
+      return;
+    }
+    setError('');
+    setNotice('');
+    setRefundBusyId(refundId);
+    try {
+      const res = await apiRequest<{ status: string; message?: string; refundTxid?: string }>(
+        `/api/v1/merchants/refunds/${encodeURIComponent(refundId)}/resolve`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            action,
+            notes: notes || undefined,
+            refundTxid: action === 'CONFIRM_SETTLED' ? refundTxid : undefined,
+          }),
+        }
+      );
+      if (action === 'APPROVE_FOR_SETTLEMENT') {
+        setNotice(
+          res.message ||
+            'Refund approved for settlement. Order and payment remain REFUND_PENDING until a verified Pi refund txid is confirmed.'
+        );
+      } else if (action === 'CONFIRM_SETTLED') {
+        setNotice(`Refund verified on Pi Network and marked REFUNDED (TXID: ${res.refundTxid || refundTxid}).`);
+        setRefundTxids((prev) => ({ ...prev, [refundId]: '' }));
+      } else {
+        setNotice('Refund request rejected and order restored to PAID.');
+      }
+      setRefundNotes((prev) => ({ ...prev, [refundId]: '' }));
+      await loadDashboard();
+    } catch (e) {
+      setError(formatUserError(e));
+    } finally {
+      setRefundBusyId('');
     }
   };
 
@@ -1656,9 +1795,9 @@ export function MerchantDashboardPage({
               </div>
 
               <div className="rounded-lg border border-subtle bg-surface p-6 space-y-3">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="font-display text-base font-semibold text-ink">
-                    Your Active Marketplace Listings
+                    Your Marketplace Catalog ({formatInteger(myListings.length)})
                   </h3>
                   <Button type="button" variant="ghost" size="sm" onClick={() => onNavigate('listings')}>
                     View Public Storefront &rarr;
@@ -1671,22 +1810,149 @@ export function MerchantDashboardPage({
                   </div>
                 ) : (
                   <div className="divide-y divide-subtle text-xs">
-                    {myListings.map((l) => (
-                      <div key={l.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
-                        <div className="space-y-0.5">
-                          <div className="font-semibold text-ink">{l.title}</div>
-                          <div className="text-ink-2">
-                            {l.listingType === 'SERVICE' ? 'Service' : 'Product'} · {l.category_name} ·{' '}
-                            {l.listingType === 'PRODUCT'
-                              ? `${formatInteger(l.quantity_available ?? 0)} in stock`
-                              : l.billing_unit || 'Fixed'}
+                    {myListings.map((l) => {
+                      const isActive = l.is_active === undefined || Number(l.is_active) === 1;
+                      const isEditing = editingListingId === l.id;
+                      return (
+                        <div key={l.id} className="py-3 space-y-3">
+                          <div className="flex flex-wrap items-center justify-between gap-3">
+                            <div className="space-y-0.5 min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-semibold text-ink">{l.title}</span>
+                                <StatusText tone={isActive ? 'good' : 'warn'}>
+                                  {isActive ? 'ACTIVE' : 'PAUSED'}
+                                </StatusText>
+                              </div>
+                              <div className="text-ink-2">
+                                {l.listingType === 'SERVICE' ? 'Service' : 'Product'} · {l.category_name || 'General'} ·{' '}
+                                {l.listingType === 'PRODUCT'
+                                  ? `${formatInteger(l.quantity_available ?? 0)} in stock`
+                                  : `${l.billing_unit || 'FIXED'} · ${l.delivery_days ?? 7}d delivery`}
+                              </div>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2 shrink-0">
+                              <span className="font-mono font-semibold text-accent tabular-nums mr-1">
+                                {formatPi(l.pricePi)}
+                              </span>
+                              <Button
+                                type="button"
+                                variant="secondary"
+                                size="sm"
+                                onClick={() => (isEditing ? setEditingListingId(null) : startEditListing(l))}
+                              >
+                                {isEditing ? 'Close' : 'Edit'}
+                              </Button>
+                              <Button
+                                type="button"
+                                variant={isActive ? 'ghost' : 'secondary'}
+                                size="sm"
+                                onClick={() => void handleToggleListingActive(l)}
+                              >
+                                {isActive ? 'Pause' : 'Reactivate'}
+                              </Button>
+                            </div>
                           </div>
+
+                          {isEditing && (
+                            <form
+                              onSubmit={handleSaveEditListing}
+                              className="rounded-md border border-subtle bg-surface-alt p-4 space-y-3"
+                            >
+                              <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                                <label className="block space-y-1 text-xs text-ink-2 md:col-span-2">
+                                  <span>Title</span>
+                                  <input
+                                    required
+                                    minLength={3}
+                                    value={editTitle}
+                                    onChange={(e) => setEditTitle(e.target.value)}
+                                    className={inputClass}
+                                  />
+                                </label>
+                                <label className="block space-y-1 text-xs text-ink-2">
+                                  <span>{editListingType === 'PRODUCT' ? 'Unit Price (Pi)' : 'Service Rate (Pi)'}</span>
+                                  <input
+                                    required
+                                    type="number"
+                                    step="0.01"
+                                    min="0.01"
+                                    value={editPricePi}
+                                    onChange={(e) => setEditPricePi(e.target.value)}
+                                    className={`${inputClass} font-mono`}
+                                  />
+                                </label>
+                                {editListingType === 'PRODUCT' ? (
+                                  <label className="block space-y-1 text-xs text-ink-2">
+                                    <span>Available Stock</span>
+                                    <input
+                                      required
+                                      type="number"
+                                      min="0"
+                                      value={editStock}
+                                      onChange={(e) => setEditStock(Number(e.target.value))}
+                                      className={`${inputClass} font-mono`}
+                                    />
+                                  </label>
+                                ) : (
+                                  <>
+                                    <label className="block space-y-1 text-xs text-ink-2">
+                                      <span>Billing Unit</span>
+                                      <select
+                                        value={editBillingUnit}
+                                        onChange={(e) =>
+                                          setEditBillingUnit(e.target.value as 'FIXED' | 'HOURLY' | 'MILESTONE')
+                                        }
+                                        className={inputClass}
+                                      >
+                                        <option value="FIXED">Fixed Price</option>
+                                        <option value="HOURLY">Hourly Rate</option>
+                                        <option value="MILESTONE">Per Milestone</option>
+                                      </select>
+                                    </label>
+                                    <label className="block space-y-1 text-xs text-ink-2">
+                                      <span>Delivery Days</span>
+                                      <input
+                                        required
+                                        type="number"
+                                        min="1"
+                                        max="365"
+                                        value={editDeliveryDays}
+                                        onChange={(e) => setEditDeliveryDays(Number(e.target.value))}
+                                        className={`${inputClass} font-mono`}
+                                      />
+                                    </label>
+                                  </>
+                                )}
+                              </div>
+                              <label className="block space-y-1 text-xs text-ink-2">
+                                <span>Description (min 10 chars)</span>
+                                <textarea
+                                  required
+                                  minLength={10}
+                                  rows={2}
+                                  value={editDesc}
+                                  onChange={(e) => setEditDesc(e.target.value)}
+                                  className="w-full rounded-md border border-strong bg-surface px-3 py-2 text-xs text-ink focus:border-accent focus:outline-none"
+                                />
+                              </label>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <Button type="submit" size="sm" disabled={editBusy}>
+                                  {editBusy ? 'Saving...' : 'Save Changes'}
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="sm"
+                                  onClick={() => setEditingListingId(null)}
+                                >
+                                  Cancel
+                                </Button>
+                              </div>
+                            </form>
+                          )}
                         </div>
-                        <div className="font-mono font-semibold text-accent tabular-nums">
-                          {formatPi(l.pricePi)}
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -1742,6 +2008,119 @@ export function MerchantDashboardPage({
                       </table>
                     </div>
                   </>
+                )}
+              </div>
+
+              <div className="rounded-lg border border-subtle bg-surface p-6 space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="font-display text-base font-semibold text-ink">Refund Requests &amp; Verified Settlement</h3>
+                    <p className="text-xs text-ink-2">
+                      Approving a refund authorizes manual settlement only. Orders and payments are marked REFUNDED only after a real Pi refund transaction ID is verified on-chain.
+                    </p>
+                  </div>
+                  <span className="font-mono text-xs text-accent tabular-nums">{refunds.length} total</span>
+                </div>
+                {refunds.length === 0 ? (
+                  <p className="text-xs text-ink-muted">No buyer refund requests recorded for your store.</p>
+                ) : (
+                  <div className="divide-y divide-subtle">
+                    {refunds.map((r) => {
+                      const rid = String(r.id);
+                      const rStatus = String(r.status || 'REFUND_PENDING');
+                      const isActionable =
+                        rStatus === 'REFUND_PENDING' || rStatus === 'APPROVED_FOR_MANUAL_EXECUTION';
+                      const busy = refundBusyId === rid;
+                      return (
+                        <div key={rid} className="py-4 space-y-3 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="space-y-0.5">
+                              <div className="font-mono font-semibold text-ink">
+                                <PrivacyMask>{String(r.order_reference || r.order_id)}</PrivacyMask> ·{' '}
+                                <PrivacyMask>{formatPi(String(r.amountPi || '0'))}</PrivacyMask> ·{' '}
+                                {String(r.network_environment || 'TESTNET')}
+                              </div>
+                              <div className="text-ink-2">Buyer: {String(r.buyer_email || 'Customer')}</div>
+                            </div>
+                            <StatusText
+                              tone={
+                                rStatus === 'REFUNDED'
+                                  ? 'good'
+                                  : rStatus === 'REJECTED'
+                                  ? 'bad'
+                                  : 'warn'
+                              }
+                            >
+                              {humanizeStatus(rStatus)}
+                            </StatusText>
+                          </div>
+                          <div className="rounded-md border border-subtle bg-surface-alt p-3 text-ink-2">
+                            Reason: {String(r.reason || 'Buyer refund request')}
+                          </div>
+                          {Boolean(r.notes) && (
+                            <div className="text-ink-muted">Notes: {String(r.notes)}</div>
+                          )}
+                          {Boolean(r.a2u_txid) && (
+                            <div className="font-mono text-[11px] text-good break-all">
+                              Verified Refund TXID: {String(r.a2u_txid)}
+                            </div>
+                          )}
+                          {isActionable && (
+                            <div className="space-y-2.5 rounded-md border border-subtle bg-surface-alt p-3">
+                              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                                <input
+                                  placeholder="Merchant notes / rejection reason..."
+                                  value={refundNotes[rid] || ''}
+                                  onChange={(e) =>
+                                    setRefundNotes((prev) => ({ ...prev, [rid]: e.target.value }))
+                                  }
+                                  className="min-h-[38px] rounded-md border border-strong bg-surface px-3 py-1.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
+                                />
+                                <input
+                                  placeholder="Verified Pi Refund TXID (required to mark REFUNDED)"
+                                  value={refundTxids[rid] || ''}
+                                  onChange={(e) =>
+                                    setRefundTxids((prev) => ({ ...prev, [rid]: e.target.value }))
+                                  }
+                                  className="min-h-[38px] rounded-md border border-strong bg-surface px-3 py-1.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
+                                />
+                              </div>
+                              <div className="flex flex-wrap gap-2">
+                                {rStatus === 'REFUND_PENDING' && (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="secondary"
+                                    disabled={busy}
+                                    onClick={() => void handleResolveRefund(rid, 'APPROVE_FOR_SETTLEMENT')}
+                                  >
+                                    Approve for Settlement
+                                  </Button>
+                                )}
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  disabled={busy || !(refundTxids[rid] || '').trim()}
+                                  onClick={() => void handleResolveRefund(rid, 'CONFIRM_SETTLED')}
+                                >
+                                  Verify TXID &amp; Mark Refunded
+                                </Button>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="danger"
+                                  disabled={busy}
+                                  onClick={() => void handleResolveRefund(rid, 'REJECT')}
+                                >
+                                  Reject Request
+                                </Button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
                 )}
               </div>
 
@@ -2542,31 +2921,29 @@ export function MerchantDashboardPage({
                   </div>
                 </div>
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                  {(
-                    [
-                      { id: 'FREE', name: 'Free', fee: '2.0% fee', price: '$0/mo' },
-                      { id: 'STARTER', name: 'Starter', fee: '1.25% fee', price: '$19/mo' },
-                      { id: 'PROFESSIONAL', name: 'Professional', fee: '0.75% fee', price: '$49/mo' },
-                      { id: 'ENTERPRISE', name: 'Enterprise', fee: '0.40% fee', price: 'Custom' },
-                    ] as const
-                  ).map((tier) => {
-                    const isCurrent = String(merchant.plan_tier || 'FREE') === tier.id;
+                  {Object.values(SUBSCRIPTION_PLANS).map((plan) => {
+                    const isCurrent = String(merchant.plan_tier || 'FREE') === plan.planTier;
+                    const feeLabel = `${(plan.feePercentageBps / 100).toFixed(2)}% fee`;
+                    const priceLabel =
+                      plan.monthlyFeeUsdCents === 0
+                        ? '$0/mo'
+                        : `$${Math.round(plan.monthlyFeeUsdCents / 100)}/mo`;
                     return (
                       <div
-                        key={tier.id}
+                        key={plan.planTier}
                         className={`rounded-md border p-4 space-y-2 ${
                           isCurrent ? 'border-accent bg-accent-soft' : 'border-subtle bg-surface-alt'
                         }`}
                       >
-                        <div className="font-display text-sm font-semibold text-ink">{tier.name}</div>
-                        <div className="font-mono text-xs text-accent">{tier.fee}</div>
-                        <div className="text-xs text-ink-2">{tier.price}</div>
+                        <div className="font-display text-sm font-semibold text-ink">{plan.name}</div>
+                        <div className="font-mono text-xs text-accent">{feeLabel}</div>
+                        <div className="text-xs text-ink-2">{priceLabel}</div>
                         <Button
                           type="button"
                           variant={isCurrent ? 'secondary' : 'primary'}
                           size="sm"
                           disabled={isCurrent || planBusy}
-                          onClick={() => handleChangePlanTier(tier.id)}
+                          onClick={() => handleChangePlanTier(plan.planTier)}
                           className="w-full mt-2"
                         >
                           {isCurrent ? 'Current Plan' : 'Select Plan'}

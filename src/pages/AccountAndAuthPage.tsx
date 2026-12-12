@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { startAuthentication, startRegistration } from '@simplewebauthn/browser';
 import {
+  Bell,
   CheckCircle2,
   Copy,
   Download,
@@ -34,10 +35,13 @@ import { apiRequest, ApiError, asArray, setCsrfToken, type AuthUser, type PageRo
 import { formatUserError, formatWebAuthnBrowserError } from '../lib/errors';
 import { formatDateTime, humanizeRole } from '../lib/format';
 import {
+  buildIncompletePaymentHandler,
   detectWebAuthnCapabilities,
   ensurePiSdkInitialized,
   fetchPublicPiConfig,
   getWindowPi,
+  isPiBrowserEnvironment,
+  waitForWindowPi,
   type PublicPiConfig,
   type WebAuthnCapabilities,
 } from '../lib/pi-sdk';
@@ -110,6 +114,7 @@ export function AuthRegisterPage({
   const [forgotEmail, setForgotEmail] = useState('');
   const [forgotBusy, setForgotBusy] = useState(false);
   const [forgotSentMsg, setForgotSentMsg] = useState('');
+  const [forgotEmailUnavailable, setForgotEmailUnavailable] = useState(false);
   const [resetTokenInput, setResetTokenInput] = useState('');
   const [resetNewPassword, setResetNewPassword] = useState('');
   const [resetConfirmPassword, setResetConfirmPassword] = useState('');
@@ -137,6 +142,9 @@ export function AuthRegisterPage({
   const [deviceLabel, setDeviceLabel] = useState('Primary Biometric Passkey');
   const [sessions, setSessions] = useState<
     Array<{ id: string; ipAddress: string; userAgent: string; createdAt: string; isCurrent: boolean }>
+  >([]);
+  const [userNotifications, setUserNotifications] = useState<
+    Array<{ id: string; category: string; title: string; body: string; is_read: number; created_at: string }>
   >([]);
 
   // Signed-in Change / Set Password state
@@ -183,7 +191,7 @@ export function AuthRegisterPage({
 
   useEffect(() => {
     void fetchPublicPiConfig().then(setPublicConfig);
-    setHasPiBrowser(Boolean(getWindowPi()));
+    setHasPiBrowser(isPiBrowserEnvironment());
     void detectWebAuthnCapabilities().then(setWebauthnCaps);
   }, []);
 
@@ -202,12 +210,16 @@ export function AuthRegisterPage({
   const loadAccountSecurity = useCallback(async () => {
     if (!user) return;
     try {
-      const [credsRes, sessRes] = await Promise.all([
+      const [credsRes, sessRes, notifRes] = await Promise.all([
         apiRequest<{ credentials: typeof webauthnCreds }>('/api/v1/auth/webauthn/credentials'),
         apiRequest<{ sessions: typeof sessions }>('/api/v1/auth/sessions'),
+        apiRequest<{ notifications: typeof userNotifications }>('/api/v1/auth/notifications').catch(() => ({
+          notifications: [],
+        })),
       ]);
       setWebauthnCreds(asArray(credsRes.credentials));
       setSessions(asArray(sessRes.sessions));
+      setUserNotifications(asArray(notifRes.notifications));
     } catch {
       // Non-fatal
     }
@@ -313,6 +325,7 @@ export function AuthRegisterPage({
     e.preventDefault();
     setError('');
     setForgotSentMsg('');
+    setForgotEmailUnavailable(false);
     setForgotBusy(true);
     try {
       const res = await apiRequest<{
@@ -328,8 +341,9 @@ export function AuthRegisterPage({
         setForgotSentMsg(`${res.message} Sandbox preview reset code populated below.`);
         setResetTokenInput(res.resetTokenPreview);
       } else if (res.emailDeliveryConfigured === false) {
+        setForgotEmailUnavailable(true);
         setForgotSentMsg(
-          `${res.message} Note: outbound SMTP email delivery is not configured on this Testnet server, so reset emails are not dispatched automatically.`
+          'Outbound password-reset email delivery is currently unavailable on this server (no email was sent). Use a recovery code, passkey, or contact administrator support if you do not have your reset token.'
         );
       } else {
         setForgotSentMsg(res.message);
@@ -386,13 +400,22 @@ export function AuthRegisterPage({
     try {
       const cfg = publicConfig ?? (await fetchPublicPiConfig());
 
-      // Inside Pi Browser WebView, authenticate natively via Pi.authenticate and create a real session
-      const pi = getWindowPi();
-      if (pi && typeof pi.authenticate === 'function') {
+      // ONLY inside the Pi Browser WebView, authenticate natively via Pi.authenticate and create a real session.
+      // Standard browsers (Chrome, Safari, Edge, Firefox) must always use Official Pi OAuth redirect even though window.Pi exists.
+      if (isPiBrowserEnvironment()) {
         setBusy(true);
         try {
+          const pi = getWindowPi() ?? (await waitForWindowPi(6000));
+          if (!pi || typeof pi.authenticate !== 'function') {
+            throw new Error(
+              'Pi Browser SDK did not finish initializing. Please reload this page inside the Pi Browser app.'
+            );
+          }
           ensurePiSdkInitialized(cfg);
-          const authRes = await pi.authenticate(['username', 'wallet_address']);
+          const authRes = await pi.authenticate(
+            ['username', 'wallet_address'],
+            buildIncompletePaymentHandler()
+          );
           if (!authRes?.accessToken) {
             throw new Error('Pi Network authentication did not return an access token.');
           }
@@ -447,12 +470,16 @@ export function AuthRegisterPage({
         }
       }
 
-      if (!cfg.piOauthConfigured && !cfg.piOauthClientId) {
-        if (!cfg.sandboxHarnessActive) {
-          throw new Error(
-            'Official Pi OAuth client ID is not configured on this server yet. Use Email & Password or Passkey sign-in, or open inside Pi Browser.'
-          );
-        }
+      const oauthCanStart = Boolean(
+        cfg.piOauthConfigured ||
+          cfg.piOauthClientId ||
+          cfg.piOauthReady ||
+          (cfg.piOauthReady === undefined && cfg.sandboxHarnessActive)
+      );
+      if (!oauthCanStart) {
+        throw new Error(
+          'Official Pi OAuth client ID is not configured on this server yet. Use Email & Password or Passkey sign-in, or open inside Pi Browser.'
+        );
       }
 
       const startRes = await apiRequest<{
@@ -853,6 +880,27 @@ export function AuthRegisterPage({
     await apiRequest('/api/v1/auth/logout-all', { method: 'POST' }).catch(() => {});
     setCsrfToken('');
     onAuthChange(null);
+  };
+
+  const handleMarkUserNotificationRead = async (id: string) => {
+    setError('');
+    try {
+      await apiRequest(`/api/v1/auth/notifications/${encodeURIComponent(id)}/read`, { method: 'POST' });
+      await loadAccountSecurity();
+    } catch (err) {
+      setError(formatUserError(err));
+    }
+  };
+
+  const handleMarkAllUserNotificationsRead = async () => {
+    setError('');
+    try {
+      await apiRequest('/api/v1/auth/notifications/read-all', { method: 'POST' });
+      await loadAccountSecurity();
+      setMessage('All account notifications marked as read.');
+    } catch (err) {
+      setError(formatUserError(err));
+    }
   };
 
   const copyAllRecoveryCodes = async () => {
@@ -1472,6 +1520,60 @@ export function AuthRegisterPage({
           </div>
         </div>
 
+        {/* Account Notifications Feed (Buyers, Merchants, and Admins) */}
+        <Card className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Bell className="h-4 w-4 text-accent shrink-0" />
+              <h2 className="font-display text-base font-semibold text-ink">Account Notifications</h2>
+              <span className="font-mono text-xs text-accent tabular-nums">
+                ({userNotifications.filter((n) => !n.is_read).length} unread)
+              </span>
+            </div>
+            {userNotifications.some((n) => !n.is_read) && (
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={() => void handleMarkAllUserNotificationsRead()}
+              >
+                Mark All Read
+              </Button>
+            )}
+          </div>
+          {userNotifications.length === 0 ? (
+            <p className="text-xs text-ink-muted">
+              No notifications yet. Order updates, refund verifications, dispute responses, and invoices will appear here.
+            </p>
+          ) : (
+            <div className="divide-y divide-subtle text-xs">
+              {userNotifications.map((n) => (
+                <div key={n.id} className="flex flex-wrap items-start justify-between gap-3 py-2.5">
+                  <div className="space-y-0.5 min-w-0">
+                    <div className={n.is_read ? 'font-medium text-ink-2' : 'font-semibold text-ink'}>
+                      {n.title}
+                    </div>
+                    <div className="text-ink-2">{n.body}</div>
+                    <div className="text-[11px] text-ink-muted">
+                      {n.category} · {formatDateTime(n.created_at)}
+                    </div>
+                  </div>
+                  {!n.is_read && (
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => void handleMarkUserNotificationRead(n.id)}
+                    >
+                      Mark Read
+                    </Button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </Card>
+
         {/* Unlink Pi Modal */}
         <Modal
           open={unlinkModalOpen}
@@ -1716,7 +1818,9 @@ export function AuthRegisterPage({
                   </Button>
                 </form>
 
-                {forgotSentMsg && <AlertBanner variant="info" message={forgotSentMsg} />}
+                {forgotSentMsg && (
+                  <AlertBanner variant={forgotEmailUnavailable ? 'warning' : 'info'} message={forgotSentMsg} />
+                )}
 
                 <form onSubmit={handleResetPassword} className="space-y-3 border-t border-subtle pt-4">
                   <InputField
@@ -1787,7 +1891,7 @@ export function AuthRegisterPage({
               publicConfig &&
               !publicConfig.piOauthConfigured &&
               !publicConfig.piOauthClientId &&
-              !publicConfig.sandboxHarnessActive && (
+              (publicConfig.piOauthReady === false || !publicConfig.sandboxHarnessActive) && (
                 <AlertBanner
                   variant="info"
                   message="Standard browser Pi OAuth is waiting for PI_OAUTH_CLIENT_ID to be set in the Pi Developer Portal. Sign in with Email & Password, Passkey, or open inside Pi Browser."
@@ -2034,7 +2138,7 @@ export function PiOAuthCallbackPage({
 
     if (!accessToken || !state) {
       setStatus('error');
-      setCanRetryInPiBrowser(Boolean(getWindowPi()));
+      setCanRetryInPiBrowser(isPiBrowserEnvironment());
       setErrorMsg('Missing Pi authorization token or security state. Start Pi Sign-In again.');
       return;
     }
@@ -2081,7 +2185,7 @@ export function PiOAuthCallbackPage({
           return;
         }
         setStatus('error');
-        if (err instanceof ApiError && err.code === 'INVALID_OAUTH_STATE' && Boolean(getWindowPi())) {
+        if (err instanceof ApiError && err.code === 'INVALID_OAUTH_STATE' && isPiBrowserEnvironment()) {
           setCanRetryInPiBrowser(true);
           setErrorMsg(
             'Your browser OAuth state cookie was not present inside Pi Browser (expected when Chrome hands off to Pi Browser). Tap "Complete Sign-In Directly in Pi Browser" below to finish signing in.'
@@ -2097,8 +2201,12 @@ export function PiOAuthCallbackPage({
     setSdkRetryBusy(true);
     try {
       const cfg = await fetchPublicPiConfig();
+      await waitForWindowPi(6000);
       const pi = ensurePiSdkInitialized(cfg);
-      const authRes = await pi.authenticate(['username', 'wallet_address']);
+      const authRes = await pi.authenticate(
+        ['username', 'wallet_address'],
+        buildIncompletePaymentHandler()
+      );
       if (!authRes?.accessToken) {
         throw new Error('Pi Browser authentication did not return an access token.');
       }

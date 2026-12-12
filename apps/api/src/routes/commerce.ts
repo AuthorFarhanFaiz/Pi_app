@@ -6,7 +6,11 @@ import { piToStroops, stroopsToPi, multiplyBpsStroops, subStroops } from '../../
 import { calculateCommission } from '../../../../packages/payment-core/src/commission-engine.ts';
 import { matchPurchaseRequestToListings } from '../../../../packages/matching-engine/src/matcher.ts';
 import { PlanTier, UserRole } from '../../../../packages/shared/src/types.ts';
-import { createGuestCheckoutToken, verifyGuestCheckoutToken } from '../../../../packages/security/src/crypto.ts';
+import {
+  createGuestCheckoutToken,
+  inspectAndVerifyGuestCheckoutToken,
+  verifyGuestCheckoutToken,
+} from '../../../../packages/security/src/crypto.ts';
 import { getSessionSecret } from '../config/env.ts';
 import { requireAuth, requireRole, writeAuditLog } from '../middleware/security.ts';
 
@@ -15,8 +19,8 @@ export function createCommerceRouter(db: Database.Database): Router {
 
   // Public overview statistics (100% genuine database counts — never fabricated)
   router.get('/public-metrics', (_req, res) => {
-    const merchants = db.prepare('SELECT COUNT(*) as total, SUM(CASE WHEN verification_status = "VERIFIED" THEN 1 ELSE 0 END) as verified FROM merchants').get() as { total: number; verified: number };
-    const stores = db.prepare('SELECT COUNT(*) as total FROM merchant_stores WHERE integration_status = "CONNECTED"').get() as { total: number };
+    const merchants = db.prepare("SELECT COUNT(*) as total, SUM(CASE WHEN verification_status = 'VERIFIED' THEN 1 ELSE 0 END) as verified FROM merchants").get() as { total: number; verified: number };
+    const stores = db.prepare("SELECT COUNT(*) as total FROM merchant_stores WHERE integration_status = 'CONNECTED'").get() as { total: number };
     const products = db.prepare('SELECT COUNT(*) as total FROM products WHERE is_active = 1').get() as { total: number };
     const services = db.prepare('SELECT COUNT(*) as total FROM services WHERE is_active = 1').get() as { total: number };
     const payments = db.prepare("SELECT COUNT(*) as completed_count, COALESCE(SUM(amount_stroops), 0) as volume_stroops FROM payments WHERE status = 'COMPLETED'").get() as { completed_count: number; volume_stroops: number };
@@ -37,12 +41,13 @@ export function createCommerceRouter(db: Database.Database): Router {
   });
 
   router.get('/listings', (req, res) => {
-    const categoryId = typeof req.query.categoryId === 'string' ? req.query.categoryId : null;
+    const categoryId = typeof req.query.categoryId === 'string' && req.query.categoryId.trim() ? req.query.categoryId.trim() : null;
+    const categorySlug = typeof req.query.category === 'string' && req.query.category.trim() ? req.query.category.trim().toLowerCase() : null;
     const search = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
 
     const products = db
       .prepare(
-        `SELECT p.*, i.quantity_available, m.business_name, m.verification_status, m.reputation_avg_x100, m.country, m.plan_tier, c.name as category_name
+        `SELECT p.*, i.quantity_available, m.business_name, m.verification_status, m.reputation_avg_x100, m.country, m.plan_tier, c.name as category_name, c.slug as category_slug
          FROM products p
          JOIN inventory i ON i.product_id = p.id
          JOIN merchants m ON m.id = p.merchant_id
@@ -54,7 +59,7 @@ export function createCommerceRouter(db: Database.Database): Router {
 
     const services = db
       .prepare(
-        `SELECT s.*, m.business_name, m.verification_status, m.reputation_avg_x100, m.country, m.plan_tier, c.name as category_name
+        `SELECT s.*, m.business_name, m.verification_status, m.reputation_avg_x100, m.country, m.plan_tier, c.name as category_name, c.slug as category_slug
          FROM services s
          JOIN merchants m ON m.id = s.merchant_id
          JOIN categories c ON c.id = s.category_id
@@ -63,8 +68,20 @@ export function createCommerceRouter(db: Database.Database): Router {
       )
       .all() as Array<Record<string, unknown>>;
 
+    const matchesCategory = (row: Record<string, unknown>) => {
+      if (categoryId && String(row.category_id) !== categoryId) return false;
+      if (
+        categorySlug &&
+        String(row.category_slug || '').toLowerCase() !== categorySlug &&
+        String(row.category_id || '').toLowerCase() !== categorySlug
+      ) {
+        return false;
+      }
+      return true;
+    };
+
     const filteredProducts = products
-      .filter((p) => (!categoryId || p.category_id === categoryId) && (!search || String(p.title).toLowerCase().includes(search) || String(p.description).toLowerCase().includes(search)))
+      .filter((p) => matchesCategory(p) && (!search || String(p.title).toLowerCase().includes(search) || String(p.description).toLowerCase().includes(search)))
       .map((p) => ({
         ...p,
         listingType: 'PRODUCT',
@@ -72,7 +89,7 @@ export function createCommerceRouter(db: Database.Database): Router {
       }));
 
     const filteredServices = services
-      .filter((s) => (!categoryId || s.category_id === categoryId) && (!search || String(s.title).toLowerCase().includes(search) || String(s.description).toLowerCase().includes(search)))
+      .filter((s) => matchesCategory(s) && (!search || String(s.title).toLowerCase().includes(search) || String(s.description).toLowerCase().includes(search)))
       .map((s) => ({
         ...s,
         listingType: 'SERVICE',
@@ -552,6 +569,43 @@ export function createCommerceRouter(db: Database.Database): Router {
   });
 
   router.get('/orders/:id', (req, res) => {
+    const rawGuestToken =
+      (typeof req.headers['x-guest-checkout-token'] === 'string'
+        ? req.headers['x-guest-checkout-token'].trim()
+        : '') ||
+      (typeof req.query.guestCheckoutToken === 'string'
+        ? req.query.guestCheckoutToken.trim()
+        : '');
+
+    const inspectedGuest = rawGuestToken
+      ? inspectAndVerifyGuestCheckoutToken(rawGuestToken, getSessionSecret())
+      : { valid: false as const };
+
+    if (!inspectedGuest.valid && !req.auth) {
+      if (req.sessionAuthError === 'AUTH_SERVICE_UNAVAILABLE') {
+        return res.status(503).json({
+          error: 'AUTH_SERVICE_UNAVAILABLE',
+          message: 'Unable to verify session right now. Please retry shortly.',
+        });
+      }
+      if (rawGuestToken) {
+        return res.status(401).json({
+          error: 'INVALID_CHECKOUT_TOKEN',
+          message: 'Guest checkout token is invalid or expired.',
+        });
+      }
+      if (req.sessionAuthError === 'SESSION_IDLE_EXPIRED') {
+        return res.status(401).json({
+          error: 'SESSION_IDLE_EXPIRED',
+          message: 'Your session expired due to inactivity. Please sign in again.',
+        });
+      }
+      return res.status(401).json({
+        error: 'AUTHENTICATION_OR_CHECKOUT_TOKEN_REQUIRED',
+        message: 'Sign in or provide a valid guest checkout token to view order details.',
+      });
+    }
+
     const order = db
       .prepare(
         `SELECT o.*, m.business_name, m.verification_status, m.country, m.support_email
@@ -561,16 +615,25 @@ export function createCommerceRouter(db: Database.Database): Router {
       )
       .get(req.params.id, req.params.id) as Record<string, unknown> | undefined;
 
-    if (!order) return res.status(404).json({ error: 'ORDER_NOT_FOUND' });
+    if (!order) {
+      if (!req.auth) {
+        return res.status(401).json({
+          error: 'INVALID_CHECKOUT_TOKEN',
+          message: 'Guest checkout token is invalid or does not match this order.',
+        });
+      }
+      if (req.auth.role === UserRole.ADMIN || req.auth.role === UserRole.SUPER_ADMIN) {
+        return res.status(404).json({ error: 'ORDER_NOT_FOUND' });
+      }
+      return res.status(403).json({
+        error: 'FORBIDDEN',
+        message: 'You do not have permission to view this order.',
+      });
+    }
 
-    const rawGuestToken =
-      (typeof req.headers['x-guest-checkout-token'] === 'string'
-        ? req.headers['x-guest-checkout-token'].trim()
-        : undefined) ||
-      (typeof req.query.guestCheckoutToken === 'string'
-        ? req.query.guestCheckoutToken.trim()
-        : undefined);
-    const guestCheck = verifyGuestCheckoutToken(rawGuestToken, String(order.id), getSessionSecret());
+    const guestCheck = inspectedGuest.valid
+      ? verifyGuestCheckoutToken(rawGuestToken, String(order.id), getSessionSecret())
+      : { valid: false };
 
     const isAuthorizedDetailViewer =
       guestCheck.valid ||
@@ -587,8 +650,8 @@ export function createCommerceRouter(db: Database.Database): Router {
     if (!isAuthorizedDetailViewer) {
       if (!req.auth) {
         return res.status(401).json({
-          error: 'AUTHENTICATION_OR_CHECKOUT_TOKEN_REQUIRED',
-          message: 'Sign in or provide a valid guest checkout token to view order details.',
+          error: 'INVALID_CHECKOUT_TOKEN',
+          message: 'Guest checkout token is invalid or does not match this order.',
         });
       }
       return res.status(403).json({

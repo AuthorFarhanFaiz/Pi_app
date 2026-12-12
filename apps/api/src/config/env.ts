@@ -92,6 +92,7 @@ export interface PublicClientConfig {
   piAppId: string;
   piOauthClientId: string;
   piOauthConfigured: boolean;
+  piOauthReady: boolean;
   piOauthCallbackUrl: string;
   piNetworkMode: PiNetworkMode;
   piSdkSandboxMode: boolean;
@@ -103,6 +104,9 @@ export interface PublicClientConfig {
   };
   highValuePaymentsEnabled: boolean;
   custodialA2uPayoutsEnabled: boolean;
+  downloadsReady: boolean;
+  emailDeliveryConfigured: boolean;
+  aiProviderConfigured: boolean;
 }
 
 // Per-process ephemeral secrets when non-production env lacks explicit secrets.
@@ -261,7 +265,8 @@ export function buildPublicClientConfig(
   config: RuntimeConfig,
   db?: Database.Database,
   overridePiMode?: PiNetworkMode,
-  overrideSandboxHarness?: boolean
+  overrideSandboxHarness?: boolean,
+  options?: { downloadsReady?: boolean; env?: Record<string, string | undefined> }
 ): PublicClientConfig {
   const { effectiveMode } = resolveEffectivePiMode(config, db);
   const mode = overridePiMode || effectiveMode;
@@ -291,12 +296,21 @@ export function buildPublicClientConfig(
       ? overrideSandboxHarness
       : mode === 'testnet_sandbox' && !config.piApiKey;
 
+  const envSrc = options?.env ?? process.env;
+  const rawGeminiKey = envSrc.GEMINI_API_KEY?.trim() || '';
+  const rawAiKey = envSrc.AI_API_KEY?.trim() || '';
+  const aiProviderConfigured = Boolean(
+    (rawGeminiKey && !isPlaceholderSecretValue(rawGeminiKey)) ||
+      (rawAiKey && !isPlaceholderSecretValue(rawAiKey))
+  );
+
   return {
     version: '1.0.1',
     appUrl: config.appUrl,
     piAppId: config.piAppId,
     piOauthClientId: config.piOauthClientId,
     piOauthConfigured: Boolean(config.piOauthClientId),
+    piOauthReady: Boolean(config.piOauthClientId) || (!config.isProduction && sandboxHarnessActive),
     piOauthCallbackUrl: `${config.appUrl}/signin/callback`,
     piNetworkMode: mode,
     piSdkSandboxMode,
@@ -308,6 +322,9 @@ export function buildPublicClientConfig(
     },
     highValuePaymentsEnabled,
     custodialA2uPayoutsEnabled,
+    downloadsReady: Boolean(options?.downloadsReady),
+    emailDeliveryConfigured: false,
+    aiProviderConfigured,
   };
 }
 
@@ -318,7 +335,7 @@ export function buildConfigDiagnostics(
   overridePiMode?: PiNetworkMode,
   overrideSandboxHarness?: boolean
 ): ConfigDiagnosticsReport {
-  const publicCfg = buildPublicClientConfig(config, db, overridePiMode, overrideSandboxHarness);
+  const publicCfg = buildPublicClientConfig(config, db, overridePiMode, overrideSandboxHarness, { env });
   const { dbMode } = resolveEffectivePiMode(config, db);
   const errors: string[] = [];
   const warnings: string[] = [];

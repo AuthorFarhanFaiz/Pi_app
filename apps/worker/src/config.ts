@@ -93,6 +93,7 @@ export interface PublicClientConfig {
   piAppId: string;
   piOauthClientId: string;
   piOauthConfigured: boolean;
+  piOauthReady: boolean;
   piOauthCallbackUrl: string;
   piNetworkMode: PiNetworkMode;
   piSdkSandboxMode: boolean;
@@ -104,6 +105,9 @@ export interface PublicClientConfig {
   };
   highValuePaymentsEnabled: boolean;
   custodialA2uPayoutsEnabled: boolean;
+  downloadsReady: boolean;
+  emailDeliveryConfigured: boolean;
+  aiProviderConfigured: boolean;
   runtimeArchitecture: 'cloudflare-workers-hono-d1';
 }
 
@@ -267,7 +271,8 @@ export async function buildPublicClientConfig(
   config: WorkerRuntimeConfig,
   db?: D1Database,
   overridePiMode?: PiNetworkMode,
-  overrideSandboxHarness?: boolean
+  overrideSandboxHarness?: boolean,
+  env?: Partial<WorkerEnv>
 ): Promise<PublicClientConfig> {
   const { effectiveMode } = await resolveEffectivePiMode(config, db);
   const mode = overridePiMode || effectiveMode;
@@ -293,12 +298,20 @@ export async function buildPublicClientConfig(
       ? overrideSandboxHarness
       : mode === 'testnet_sandbox' && !config.piApiKey;
 
+  const rawGeminiKey = strVal(env?.GEMINI_API_KEY);
+  const rawAiKey = strVal(env?.AI_API_KEY);
+  const aiProviderConfigured = Boolean(
+    (rawGeminiKey && !isPlaceholderSecretValue(rawGeminiKey)) ||
+      (rawAiKey && !isPlaceholderSecretValue(rawAiKey))
+  );
+
   return {
     version: '1.0.1',
     appUrl: config.appUrl,
     piAppId: config.piAppId,
     piOauthClientId: config.piOauthClientId,
     piOauthConfigured: Boolean(config.piOauthClientId),
+    piOauthReady: Boolean(config.piOauthClientId) || (!config.isProduction && sandboxHarnessActive),
     piOauthCallbackUrl: `${config.appUrl}/signin/callback`,
     piNetworkMode: mode,
     piSdkSandboxMode,
@@ -310,6 +323,9 @@ export async function buildPublicClientConfig(
     },
     highValuePaymentsEnabled,
     custodialA2uPayoutsEnabled,
+    downloadsReady: Boolean(env?.STORAGE_BUCKET),
+    emailDeliveryConfigured: false,
+    aiProviderConfigured,
     runtimeArchitecture: 'cloudflare-workers-hono-d1',
   };
 }
@@ -321,7 +337,7 @@ export async function buildConfigDiagnostics(
   overridePiMode?: PiNetworkMode,
   overrideSandboxHarness?: boolean
 ): Promise<ConfigDiagnosticsReport> {
-  const publicCfg = await buildPublicClientConfig(config, db, overridePiMode, overrideSandboxHarness);
+  const publicCfg = await buildPublicClientConfig(config, db, overridePiMode, overrideSandboxHarness, env);
   const { dbMode } = await resolveEffectivePiMode(config, db);
   const errors: string[] = [];
   const warnings: string[] = [];

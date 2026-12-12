@@ -2,8 +2,10 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { calculateCommission } from '../../../../packages/payment-core/src/commission-engine.ts';
 import { piToStroops, stroopsToPi } from '../../../../packages/payment-core/src/decimal-money.ts';
+import { assertValidPaymentTransition } from '../../../../packages/payment-core/src/state-machine.ts';
 import { SUBSCRIPTION_PLANS } from '../../../../packages/shared/src/pi-constants.ts';
-import { PlanTier, UserRole } from '../../../../packages/shared/src/types.ts';
+import { PaymentStatus, PlanTier, UserRole } from '../../../../packages/shared/src/types.ts';
+import type { WorkerRuntimeConfig } from '../config.ts';
 import {
   encryptSecretAsync,
   generateApiKeyPairAsync,
@@ -13,6 +15,7 @@ import {
   isSafeWebhookUrl,
   sha256HexAsync,
 } from '../crypto.ts';
+import { WorkerPiNetworkClient } from '../pi-client.ts';
 import {
   buildAuditInsertStatement,
   checkHighValueWebAuthnRequirement,
@@ -43,8 +46,19 @@ function computeNextBillingIso(interval: string): string {
   return now.toISOString().replace('T', ' ').slice(0, 19);
 }
 
-export function createMerchantsRoutes() {
+export function createMerchantsRoutes(
+  getPiClient?: (c: { env: WorkerEnv; get: (k: 'runtimeConfig') => WorkerRuntimeConfig }) => WorkerPiNetworkClient
+) {
   const app = new Hono<{ Bindings: WorkerEnv; Variables: WorkerVariables }>();
+  const resolvePiClient = (c: { env: WorkerEnv; get: (k: 'runtimeConfig') => WorkerRuntimeConfig }): WorkerPiNetworkClient => {
+    if (getPiClient) return getPiClient(c);
+    const cfg = c.get('runtimeConfig');
+    return new WorkerPiNetworkClient({
+      mode: cfg.piNetworkMode,
+      apiBaseUrl: cfg.piApiBaseUrl,
+      apiKey: cfg.piApiKey,
+    });
+  };
 
   app.use('*', requireAuth, requireRole(UserRole.MERCHANT, UserRole.ADMIN, UserRole.SUPER_ADMIN));
 
@@ -130,7 +144,18 @@ export function createMerchantsRoutes() {
         )
         .bind(merchantId)
         .all(),
-      db.prepare('SELECT * FROM refunds WHERE merchant_id = ? ORDER BY created_at DESC LIMIT 20').bind(merchantId).all(),
+      db
+        .prepare(
+          `SELECT r.*, o.order_reference, o.buyer_email, p.pi_payment_id, p.pi_txid as original_pi_txid, p.network_environment
+           FROM refunds r
+           JOIN orders o ON o.id = r.order_id
+           JOIN payments p ON p.id = r.payment_id
+           WHERE r.merchant_id = ?
+           ORDER BY r.created_at DESC
+           LIMIT 25`
+        )
+        .bind(merchantId)
+        .all<Record<string, unknown>>(),
       db
         .prepare(
           `SELECT d.*, o.order_reference, o.buyer_email, p.pi_payment_id, p.amount_stroops
@@ -229,7 +254,10 @@ export function createMerchantsRoutes() {
         netSellerPi: stroopsToPi(feeTotals?.total_net || 0),
       },
       recentOrders: recentOrdersRes.results || [],
-      refunds: refundsRes.results || [],
+      refunds: (refundsRes.results || []).map((r) => ({
+        ...r,
+        amountPi: stroopsToPi(Number(r.amount_stroops || 0)),
+      })),
       disputes: (disputesRes.results || []).map((d) => ({
         ...d,
         amountPi: stroopsToPi(Number(d.amount_stroops || 0)),
@@ -848,6 +876,478 @@ export function createMerchantsRoutes() {
     ]);
 
     return c.json({ serviceId, rateStroops }, 201);
+  });
+
+  app.get('/catalog', async (c) => {
+    const auth = c.get('auth')!;
+    const merchantId = auth.merchantId;
+    if (!merchantId) return c.json({ error: 'MERCHANT_NOT_FOUND' }, 404);
+
+    const db = c.env.DB;
+    const [productsRes, servicesRes] = await Promise.all([
+      db
+        .prepare(
+          `SELECT p.*, i.quantity_available, c.name as category_name
+           FROM products p
+           LEFT JOIN inventory i ON i.product_id = p.id
+           LEFT JOIN categories c ON c.id = p.category_id
+           WHERE p.merchant_id = ?
+           ORDER BY p.created_at DESC`
+        )
+        .bind(merchantId)
+        .all<Record<string, unknown>>(),
+      db
+        .prepare(
+          `SELECT s.*, c.name as category_name
+           FROM services s
+           LEFT JOIN categories c ON c.id = s.category_id
+           WHERE s.merchant_id = ?
+           ORDER BY s.created_at DESC`
+        )
+        .bind(merchantId)
+        .all<Record<string, unknown>>(),
+    ]);
+
+    return c.json({
+      products: (productsRes.results || []).map((p) => ({
+        ...p,
+        listingType: 'PRODUCT',
+        pricePi: stroopsToPi(Number(p.price_stroops || 0)),
+      })),
+      services: (servicesRes.results || []).map((s) => ({
+        ...s,
+        listingType: 'SERVICE',
+        pricePi: stroopsToPi(Number(s.rate_stroops || 0)),
+      })),
+    });
+  });
+
+  app.patch('/products/:id', async (c) => {
+    const auth = c.get('auth')!;
+    const merchantId = auth.merchantId;
+    if (!merchantId) return c.json({ error: 'MERCHANT_NOT_FOUND' }, 404);
+
+    const productId = c.req.param('id');
+    const body = await c.req.json().catch(() => null);
+    const parsed = z
+      .object({
+        title: z.string().trim().min(3).max(160).optional(),
+        description: z.string().trim().min(10).max(2000).optional(),
+        categoryId: z.string().min(2).optional(),
+        pricePi: z.union([z.string(), z.number()]).optional(),
+        stock: z.number().int().min(0).max(1_000_000).optional(),
+        discountBps: z.number().int().min(0).max(5000).optional(),
+        deliveryRegions: z.array(z.string().min(1)).min(1).optional(),
+        imageUrl: z.string().max(300).optional(),
+        isActive: z.boolean().optional(),
+      })
+      .safeParse(body);
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+
+    if (parsed.data.imageUrl && parsed.data.imageUrl.trim()) {
+      const imgCheck = isSafeHttpUrl(parsed.data.imageUrl);
+      if (!imgCheck.valid) {
+        return c.json({ error: 'INVALID_IMAGE_URL', message: imgCheck.reason }, 400);
+      }
+    }
+
+    const db = c.env.DB;
+    const existing = await db
+      .prepare(
+        `SELECT p.*, i.quantity_available
+         FROM products p
+         LEFT JOIN inventory i ON i.product_id = p.id
+         WHERE p.id = ? AND p.merchant_id = ?`
+      )
+      .bind(productId, merchantId)
+      .first<Record<string, unknown>>();
+    if (!existing) return c.json({ error: 'PRODUCT_NOT_FOUND' }, 404);
+
+    let nextPriceStroops = Number(existing.price_stroops);
+    if (parsed.data.pricePi !== undefined) {
+      try {
+        nextPriceStroops = piToStroops(parsed.data.pricePi);
+        if (nextPriceStroops <= 0) throw new Error('Product price must be greater than zero.');
+      } catch (e) {
+        return c.json({ error: 'INVALID_PI_PRICE', message: (e as Error).message }, 400);
+      }
+    }
+
+    const nextTitle = parsed.data.title ?? String(existing.title);
+    const nextDesc = parsed.data.description ?? String(existing.description);
+    const nextCat = parsed.data.categoryId ?? String(existing.category_id);
+    const nextDiscountBps = parsed.data.discountBps ?? Number(existing.discount_bps || 0);
+    const nextRegions = parsed.data.deliveryRegions
+      ? JSON.stringify(parsed.data.deliveryRegions)
+      : String(existing.delivery_regions_json || '["GLOBAL"]');
+    const nextImage =
+      parsed.data.imageUrl !== undefined ? parsed.data.imageUrl.trim() || null : (existing.image_url ?? null);
+    const nextActive = parsed.data.isActive !== undefined ? (parsed.data.isActive ? 1 : 0) : Number(existing.is_active ?? 1);
+    const nextStock = parsed.data.stock ?? Number(existing.quantity_available ?? 0);
+
+    const auditStmt = await buildAuditInsertStatement(db, {
+      actorUserId: auth.userId,
+      actorRole: auth.role,
+      action: 'PRODUCT_UPDATED',
+      entityType: 'product',
+      entityId: productId,
+      natureOfChange: `Updated product "${nextTitle}" (${stroopsToPi(nextPriceStroops)} Pi, stock=${nextStock}, active=${nextActive === 1})`,
+      metadata: { priceStroops: nextPriceStroops, stock: nextStock, isActive: nextActive === 1 },
+      ipAddress: getClientIp(c.req.raw.headers),
+    });
+
+    const stmts: D1PreparedStatement[] = [
+      db
+        .prepare(
+          `UPDATE products
+           SET title = ?, description = ?, category_id = ?, price_stroops = ?, discount_bps = ?,
+               delivery_regions_json = ?, image_url = ?, is_active = ?, updated_at = datetime('now')
+           WHERE id = ? AND merchant_id = ?`
+        )
+        .bind(nextTitle, nextDesc, nextCat, nextPriceStroops, nextDiscountBps, nextRegions, nextImage, nextActive, productId, merchantId),
+      auditStmt.statement,
+    ];
+    if (parsed.data.stock !== undefined) {
+      stmts.push(
+        db
+          .prepare("UPDATE inventory SET quantity_available = ?, updated_at = datetime('now') WHERE product_id = ?")
+          .bind(nextStock, productId)
+      );
+    }
+
+    await db.batch(stmts);
+    return c.json({
+      updated: true,
+      productId,
+      pricePi: stroopsToPi(nextPriceStroops),
+      stock: nextStock,
+      isActive: nextActive === 1,
+    });
+  });
+
+  app.patch('/services/:id', async (c) => {
+    const auth = c.get('auth')!;
+    const merchantId = auth.merchantId;
+    if (!merchantId) return c.json({ error: 'MERCHANT_NOT_FOUND' }, 404);
+
+    const serviceId = c.req.param('id');
+    const body = await c.req.json().catch(() => null);
+    const parsed = z
+      .object({
+        title: z.string().trim().min(3).max(160).optional(),
+        description: z.string().trim().min(10).max(2000).optional(),
+        categoryId: z.string().min(2).optional(),
+        ratePi: z.union([z.string(), z.number()]).optional(),
+        billingUnit: z.enum(['FIXED', 'HOURLY', 'MILESTONE']).optional(),
+        deliveryDays: z.number().int().min(1).max(365).optional(),
+        deliveryRegions: z.array(z.string().min(1)).min(1).optional(),
+        imageUrl: z.string().max(300).optional(),
+        isActive: z.boolean().optional(),
+      })
+      .safeParse(body);
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+
+    if (parsed.data.imageUrl && parsed.data.imageUrl.trim()) {
+      const imgCheck = isSafeHttpUrl(parsed.data.imageUrl);
+      if (!imgCheck.valid) {
+        return c.json({ error: 'INVALID_IMAGE_URL', message: imgCheck.reason }, 400);
+      }
+    }
+
+    const db = c.env.DB;
+    const existing = await db
+      .prepare('SELECT * FROM services WHERE id = ? AND merchant_id = ?')
+      .bind(serviceId, merchantId)
+      .first<Record<string, unknown>>();
+    if (!existing) return c.json({ error: 'SERVICE_NOT_FOUND' }, 404);
+
+    let nextRateStroops = Number(existing.rate_stroops);
+    if (parsed.data.ratePi !== undefined) {
+      try {
+        nextRateStroops = piToStroops(parsed.data.ratePi);
+        if (nextRateStroops <= 0) throw new Error('Service rate must be greater than zero.');
+      } catch (e) {
+        return c.json({ error: 'INVALID_PI_RATE', message: (e as Error).message }, 400);
+      }
+    }
+
+    const nextTitle = parsed.data.title ?? String(existing.title);
+    const nextDesc = parsed.data.description ?? String(existing.description);
+    const nextCat = parsed.data.categoryId ?? String(existing.category_id);
+    const nextUnit = parsed.data.billingUnit ?? String(existing.billing_unit || 'FIXED');
+    const nextDays = parsed.data.deliveryDays ?? Number(existing.delivery_days || 7);
+    const nextRegions = parsed.data.deliveryRegions
+      ? JSON.stringify(parsed.data.deliveryRegions)
+      : String(existing.delivery_regions_json || '["GLOBAL"]');
+    const nextImage =
+      parsed.data.imageUrl !== undefined ? parsed.data.imageUrl.trim() || null : (existing.image_url ?? null);
+    const nextActive = parsed.data.isActive !== undefined ? (parsed.data.isActive ? 1 : 0) : Number(existing.is_active ?? 1);
+
+    const auditStmt = await buildAuditInsertStatement(db, {
+      actorUserId: auth.userId,
+      actorRole: auth.role,
+      action: 'SERVICE_UPDATED',
+      entityType: 'service',
+      entityId: serviceId,
+      natureOfChange: `Updated service "${nextTitle}" (${stroopsToPi(nextRateStroops)} Pi, active=${nextActive === 1})`,
+      metadata: { rateStroops: nextRateStroops, billingUnit: nextUnit, isActive: nextActive === 1 },
+      ipAddress: getClientIp(c.req.raw.headers),
+    });
+
+    await db.batch([
+      db
+        .prepare(
+          `UPDATE services
+           SET title = ?, description = ?, category_id = ?, rate_stroops = ?, billing_unit = ?,
+               delivery_days = ?, delivery_regions_json = ?, image_url = ?, is_active = ?, updated_at = datetime('now')
+           WHERE id = ? AND merchant_id = ?`
+        )
+        .bind(nextTitle, nextDesc, nextCat, nextRateStroops, nextUnit, nextDays, nextRegions, nextImage, nextActive, serviceId, merchantId),
+      auditStmt.statement,
+    ]);
+
+    return c.json({
+      updated: true,
+      serviceId,
+      pricePi: stroopsToPi(nextRateStroops),
+      isActive: nextActive === 1,
+    });
+  });
+
+  app.get('/catalog', async (c) => {
+    const auth = c.get('auth')!;
+    const merchantId = auth.merchantId;
+    if (!merchantId) return c.json({ error: 'MERCHANT_NOT_FOUND' }, 404);
+
+    const db = c.env.DB;
+    const [productsRes, servicesRes] = await Promise.all([
+      db
+        .prepare(
+          `SELECT p.*, i.quantity_available, c.name as category_name
+           FROM products p
+           LEFT JOIN inventory i ON i.product_id = p.id
+           LEFT JOIN categories c ON c.id = p.category_id
+           WHERE p.merchant_id = ?
+           ORDER BY p.created_at DESC`
+        )
+        .bind(merchantId)
+        .all<Record<string, unknown>>(),
+      db
+        .prepare(
+          `SELECT s.*, c.name as category_name
+           FROM services s
+           LEFT JOIN categories c ON c.id = s.category_id
+           WHERE s.merchant_id = ?
+           ORDER BY s.created_at DESC`
+        )
+        .bind(merchantId)
+        .all<Record<string, unknown>>(),
+    ]);
+
+    return c.json({
+      products: (productsRes.results || []).map((p) => ({
+        ...p,
+        listingType: 'PRODUCT',
+        pricePi: stroopsToPi(Number(p.price_stroops || 0)),
+      })),
+      services: (servicesRes.results || []).map((s) => ({
+        ...s,
+        listingType: 'SERVICE',
+        pricePi: stroopsToPi(Number(s.rate_stroops || 0)),
+      })),
+    });
+  });
+
+  app.patch('/products/:id', async (c) => {
+    const auth = c.get('auth')!;
+    const merchantId = auth.merchantId;
+    if (!merchantId) return c.json({ error: 'MERCHANT_NOT_FOUND' }, 404);
+
+    const productId = c.req.param('id');
+    const body = await c.req.json().catch(() => null);
+    const parsed = z
+      .object({
+        title: z.string().trim().min(3).max(160).optional(),
+        description: z.string().trim().min(10).max(2000).optional(),
+        categoryId: z.string().min(2).optional(),
+        pricePi: z.union([z.string(), z.number()]).optional(),
+        stock: z.number().int().min(0).max(1_000_000).optional(),
+        discountBps: z.number().int().min(0).max(5000).optional(),
+        deliveryRegions: z.array(z.string().min(1)).min(1).optional(),
+        imageUrl: z.string().max(300).optional(),
+        isActive: z.boolean().optional(),
+      })
+      .safeParse(body);
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+
+    if (parsed.data.imageUrl && parsed.data.imageUrl.trim()) {
+      const imgCheck = isSafeHttpUrl(parsed.data.imageUrl);
+      if (!imgCheck.valid) {
+        return c.json({ error: 'INVALID_IMAGE_URL', message: imgCheck.reason }, 400);
+      }
+    }
+
+    const db = c.env.DB;
+    const existing = await db
+      .prepare(
+        `SELECT p.*, i.quantity_available
+         FROM products p
+         LEFT JOIN inventory i ON i.product_id = p.id
+         WHERE p.id = ? AND p.merchant_id = ?`
+      )
+      .bind(productId, merchantId)
+      .first<Record<string, unknown>>();
+    if (!existing) return c.json({ error: 'PRODUCT_NOT_FOUND' }, 404);
+
+    let nextPriceStroops = Number(existing.price_stroops);
+    if (parsed.data.pricePi !== undefined) {
+      try {
+        nextPriceStroops = piToStroops(parsed.data.pricePi);
+        if (nextPriceStroops <= 0) throw new Error('Product price must be greater than zero.');
+      } catch (e) {
+        return c.json({ error: 'INVALID_PI_PRICE', message: (e as Error).message }, 400);
+      }
+    }
+
+    const nextTitle = parsed.data.title ?? String(existing.title);
+    const nextDesc = parsed.data.description ?? String(existing.description);
+    const nextCat = parsed.data.categoryId ?? String(existing.category_id);
+    const nextDiscountBps = parsed.data.discountBps ?? Number(existing.discount_bps || 0);
+    const nextRegions = parsed.data.deliveryRegions
+      ? JSON.stringify(parsed.data.deliveryRegions)
+      : String(existing.delivery_regions_json || '["GLOBAL"]');
+    const nextImage =
+      parsed.data.imageUrl !== undefined ? parsed.data.imageUrl.trim() || null : (existing.image_url ?? null);
+    const nextActive = parsed.data.isActive !== undefined ? (parsed.data.isActive ? 1 : 0) : Number(existing.is_active ?? 1);
+    const nextStock = parsed.data.stock ?? Number(existing.quantity_available ?? 0);
+
+    const auditStmt = await buildAuditInsertStatement(db, {
+      actorUserId: auth.userId,
+      actorRole: auth.role,
+      action: 'PRODUCT_UPDATED',
+      entityType: 'product',
+      entityId: productId,
+      natureOfChange: `Updated product "${nextTitle}" (${stroopsToPi(nextPriceStroops)} Pi, stock=${nextStock}, active=${nextActive === 1})`,
+      metadata: { priceStroops: nextPriceStroops, stock: nextStock, isActive: nextActive === 1 },
+      ipAddress: getClientIp(c.req.raw.headers),
+    });
+
+    const stmts: D1PreparedStatement[] = [
+      db
+        .prepare(
+          `UPDATE products
+           SET title = ?, description = ?, category_id = ?, price_stroops = ?, discount_bps = ?,
+               delivery_regions_json = ?, image_url = ?, is_active = ?, updated_at = datetime('now')
+           WHERE id = ? AND merchant_id = ?`
+        )
+        .bind(nextTitle, nextDesc, nextCat, nextPriceStroops, nextDiscountBps, nextRegions, nextImage, nextActive, productId, merchantId),
+      auditStmt.statement,
+    ];
+    if (parsed.data.stock !== undefined) {
+      stmts.push(
+        db
+          .prepare("UPDATE inventory SET quantity_available = ?, updated_at = datetime('now') WHERE product_id = ?")
+          .bind(nextStock, productId)
+      );
+    }
+
+    await db.batch(stmts);
+    return c.json({
+      updated: true,
+      productId,
+      pricePi: stroopsToPi(nextPriceStroops),
+      stock: nextStock,
+      isActive: nextActive === 1,
+    });
+  });
+
+  app.patch('/services/:id', async (c) => {
+    const auth = c.get('auth')!;
+    const merchantId = auth.merchantId;
+    if (!merchantId) return c.json({ error: 'MERCHANT_NOT_FOUND' }, 404);
+
+    const serviceId = c.req.param('id');
+    const body = await c.req.json().catch(() => null);
+    const parsed = z
+      .object({
+        title: z.string().trim().min(3).max(160).optional(),
+        description: z.string().trim().min(10).max(2000).optional(),
+        categoryId: z.string().min(2).optional(),
+        ratePi: z.union([z.string(), z.number()]).optional(),
+        billingUnit: z.enum(['FIXED', 'HOURLY', 'MILESTONE']).optional(),
+        deliveryDays: z.number().int().min(1).max(365).optional(),
+        deliveryRegions: z.array(z.string().min(1)).min(1).optional(),
+        imageUrl: z.string().max(300).optional(),
+        isActive: z.boolean().optional(),
+      })
+      .safeParse(body);
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+
+    if (parsed.data.imageUrl && parsed.data.imageUrl.trim()) {
+      const imgCheck = isSafeHttpUrl(parsed.data.imageUrl);
+      if (!imgCheck.valid) {
+        return c.json({ error: 'INVALID_IMAGE_URL', message: imgCheck.reason }, 400);
+      }
+    }
+
+    const db = c.env.DB;
+    const existing = await db
+      .prepare('SELECT * FROM services WHERE id = ? AND merchant_id = ?')
+      .bind(serviceId, merchantId)
+      .first<Record<string, unknown>>();
+    if (!existing) return c.json({ error: 'SERVICE_NOT_FOUND' }, 404);
+
+    let nextRateStroops = Number(existing.rate_stroops);
+    if (parsed.data.ratePi !== undefined) {
+      try {
+        nextRateStroops = piToStroops(parsed.data.ratePi);
+        if (nextRateStroops <= 0) throw new Error('Service rate must be greater than zero.');
+      } catch (e) {
+        return c.json({ error: 'INVALID_PI_RATE', message: (e as Error).message }, 400);
+      }
+    }
+
+    const nextTitle = parsed.data.title ?? String(existing.title);
+    const nextDesc = parsed.data.description ?? String(existing.description);
+    const nextCat = parsed.data.categoryId ?? String(existing.category_id);
+    const nextUnit = parsed.data.billingUnit ?? String(existing.billing_unit || 'FIXED');
+    const nextDays = parsed.data.deliveryDays ?? Number(existing.delivery_days || 7);
+    const nextRegions = parsed.data.deliveryRegions
+      ? JSON.stringify(parsed.data.deliveryRegions)
+      : String(existing.delivery_regions_json || '["GLOBAL"]');
+    const nextImage =
+      parsed.data.imageUrl !== undefined ? parsed.data.imageUrl.trim() || null : (existing.image_url ?? null);
+    const nextActive = parsed.data.isActive !== undefined ? (parsed.data.isActive ? 1 : 0) : Number(existing.is_active ?? 1);
+
+    const auditStmt = await buildAuditInsertStatement(db, {
+      actorUserId: auth.userId,
+      actorRole: auth.role,
+      action: 'SERVICE_UPDATED',
+      entityType: 'service',
+      entityId: serviceId,
+      natureOfChange: `Updated service "${nextTitle}" (${stroopsToPi(nextRateStroops)} Pi, active=${nextActive === 1})`,
+      metadata: { rateStroops: nextRateStroops, billingUnit: nextUnit, isActive: nextActive === 1 },
+      ipAddress: getClientIp(c.req.raw.headers),
+    });
+
+    await db.batch([
+      db
+        .prepare(
+          `UPDATE services
+           SET title = ?, description = ?, category_id = ?, rate_stroops = ?, billing_unit = ?,
+               delivery_days = ?, delivery_regions_json = ?, image_url = ?, is_active = ?, updated_at = datetime('now')
+           WHERE id = ? AND merchant_id = ?`
+        )
+        .bind(nextTitle, nextDesc, nextCat, nextRateStroops, nextUnit, nextDays, nextRegions, nextImage, nextActive, serviceId, merchantId),
+      auditStmt.statement,
+    ]);
+
+    return c.json({
+      updated: true,
+      serviceId,
+      pricePi: stroopsToPi(nextRateStroops),
+      isActive: nextActive === 1,
+    });
   });
 
   app.post('/subscription', async (c) => {
@@ -1502,6 +2002,394 @@ export function createMerchantsRoutes() {
       },
       201
     );
+  });
+
+  app.post('/refunds/:refundId/resolve', async (c) => {
+    const auth = c.get('auth')!;
+    const merchantId = auth.merchantId;
+    if (!merchantId) return c.json({ error: 'MERCHANT_NOT_FOUND' }, 404);
+
+    const body = await c.req.json().catch(() => null);
+    const parsed = z
+      .object({
+        action: z.enum(['APPROVE_FOR_SETTLEMENT', 'CONFIRM_SETTLED', 'REJECT']),
+        notes: z.string().trim().max(500).optional(),
+        refundTxid: z.string().trim().max(160).optional(),
+        refundPiPaymentId: z.string().trim().max(160).optional(),
+      })
+      .safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+    }
+
+    const db = c.env.DB;
+    const cfg = c.get('runtimeConfig');
+    const refundId = c.req.param('refundId');
+
+    const refund = await db
+      .prepare(
+        `SELECT r.*, o.order_reference, o.buyer_user_id, o.buyer_email, o.status as order_status,
+                p.status as payment_status, p.pi_payment_id, p.pi_txid as original_pi_txid,
+                p.network_environment, p.amount_stroops as payment_amount_stroops
+         FROM refunds r
+         JOIN orders o ON o.id = r.order_id
+         JOIN payments p ON p.id = r.payment_id
+         WHERE r.id = ? AND r.merchant_id = ?`
+      )
+      .bind(refundId, merchantId)
+      .first<Record<string, unknown>>();
+
+    if (!refund) {
+      return c.json({ error: 'REFUND_NOT_FOUND', message: 'Refund request not found for this merchant.' }, 404);
+    }
+
+    const currentRefundStatus = String(refund.status);
+    const currentPaymentStatus = String(refund.payment_status) as PaymentStatus;
+    const { action, notes, refundTxid, refundPiPaymentId } = parsed.data;
+
+    if (action === 'APPROVE_FOR_SETTLEMENT') {
+      if (currentRefundStatus !== 'REFUND_PENDING' || currentPaymentStatus !== PaymentStatus.REFUND_PENDING) {
+        return c.json(
+          {
+            error: 'INVALID_REFUND_STATE',
+            message: `Cannot approve refund from status "${currentRefundStatus}" (payment "${currentPaymentStatus}").`,
+          },
+          409
+        );
+      }
+
+      const approvalNote =
+        notes ||
+        'Approved by merchant for manual Pi refund settlement. Payment remains REFUND_PENDING until blockchain txid is verified.';
+      const auditStmt = await buildAuditInsertStatement(db, {
+        actorUserId: auth.userId,
+        actorRole: auth.role,
+        action: 'REFUND_APPROVED_FOR_SETTLEMENT',
+        entityType: 'refund',
+        entityId: refundId,
+        natureOfChange: `Approved refund ${refundId} for settlement (awaiting verified Pi txid)`,
+        metadata: { orderId: refund.order_id, paymentId: refund.payment_id, notes: approvalNote },
+        ipAddress: getClientIp(c.req.raw.headers),
+      });
+
+      const batchStmts: D1PreparedStatement[] = [
+        db
+          .prepare(
+            "UPDATE refunds SET status = 'APPROVED_FOR_MANUAL_EXECUTION', notes = ?, updated_at = datetime('now') WHERE id = ? AND status = 'REFUND_PENDING'"
+          )
+          .bind(approvalNote, refundId),
+        db
+          .prepare(
+            `INSERT INTO payment_events (id, payment_id, previous_status, new_status, event_source, payload_json)
+             VALUES (?, ?, 'REFUND_PENDING', 'REFUND_PENDING', 'MERCHANT_REFUND_APPROVED_FOR_SETTLEMENT', ?)`
+          )
+          .bind(
+            generateId('pev'),
+            String(refund.payment_id),
+            JSON.stringify({ refundId, notes: approvalNote })
+          ),
+        auditStmt.statement,
+      ];
+
+      if (refund.buyer_user_id) {
+        batchStmts.push(
+          db
+            .prepare(
+              `INSERT INTO notifications (id, user_id, category, title, body)
+               VALUES (?, ?, 'REFUND_APPROVED', ?, ?)`
+            )
+            .bind(
+              generateId('ntf'),
+              String(refund.buyer_user_id),
+              `Refund Approved for Settlement (${String(refund.order_reference)})`,
+              'The merchant approved your refund request for Pi settlement. Final REFUNDED confirmation will post after the refund transaction is verified on the Pi network.'
+            )
+        );
+      }
+
+      await db.batch(batchStmts);
+      return c.json({
+        refundId,
+        status: 'APPROVED_FOR_MANUAL_EXECUTION',
+        paymentStatus: PaymentStatus.REFUND_PENDING,
+        orderStatus: String(refund.order_status),
+        settled: false,
+        message:
+          'Refund approved for Pi settlement. Payment and order remain REFUND_PENDING until a verified Pi refund transaction ID is submitted.',
+      });
+    }
+
+    if (action === 'REJECT') {
+      if (
+        !['REFUND_PENDING', 'APPROVED_FOR_MANUAL_EXECUTION'].includes(currentRefundStatus) ||
+        currentPaymentStatus !== PaymentStatus.REFUND_PENDING
+      ) {
+        return c.json(
+          {
+            error: 'INVALID_REFUND_STATE',
+            message: `Cannot reject refund from status "${currentRefundStatus}" (payment "${currentPaymentStatus}").`,
+          },
+          409
+        );
+      }
+      if (!notes || notes.length < 5) {
+        return c.json(
+          {
+            error: 'VALIDATION_ERROR',
+            message: 'A clear rejection reason (at least 5 characters) is required.',
+          },
+          400
+        );
+      }
+
+      assertValidPaymentTransition(currentPaymentStatus, PaymentStatus.COMPLETED);
+
+      const auditStmt = await buildAuditInsertStatement(db, {
+        actorUserId: auth.userId,
+        actorRole: auth.role,
+        action: 'REFUND_REJECTED',
+        entityType: 'refund',
+        entityId: refundId,
+        natureOfChange: `Rejected refund ${refundId} and restored payment to COMPLETED`,
+        metadata: { orderId: refund.order_id, paymentId: refund.payment_id, notes },
+        ipAddress: getClientIp(c.req.raw.headers),
+      });
+
+      const batchStmts: D1PreparedStatement[] = [
+        db
+          .prepare(
+            "UPDATE refunds SET status = 'REJECTED', notes = ?, updated_at = datetime('now') WHERE id = ? AND status IN ('REFUND_PENDING', 'APPROVED_FOR_MANUAL_EXECUTION')"
+          )
+          .bind(notes, refundId),
+        db
+          .prepare("UPDATE payments SET status = 'COMPLETED', updated_at = datetime('now') WHERE id = ? AND status = 'REFUND_PENDING'")
+          .bind(String(refund.payment_id)),
+        db
+          .prepare("UPDATE orders SET status = 'PAID', updated_at = datetime('now') WHERE id = ?")
+          .bind(String(refund.order_id)),
+        db
+          .prepare(
+            `INSERT INTO payment_events (id, payment_id, previous_status, new_status, event_source, payload_json)
+             VALUES (?, ?, 'REFUND_PENDING', 'COMPLETED', 'MERCHANT_REFUND_REJECTED', ?)`
+          )
+          .bind(generateId('pev'), String(refund.payment_id), JSON.stringify({ refundId, notes })),
+        auditStmt.statement,
+      ];
+
+      if (refund.buyer_user_id) {
+        batchStmts.push(
+          db
+            .prepare(
+              `INSERT INTO notifications (id, user_id, category, title, body)
+               VALUES (?, ?, 'REFUND_REJECTED', ?, ?)`
+            )
+            .bind(
+              generateId('ntf'),
+              String(refund.buyer_user_id),
+              `Refund Request Rejected (${String(refund.order_reference)})`,
+              `Merchant note: ${notes}`
+            )
+        );
+      }
+
+      await db.batch(batchStmts);
+      return c.json({
+        refundId,
+        status: 'REJECTED',
+        paymentStatus: PaymentStatus.COMPLETED,
+        orderStatus: 'PAID',
+        notes,
+      });
+    }
+
+    // action === 'CONFIRM_SETTLED'
+    if (
+      !['REFUND_PENDING', 'APPROVED_FOR_MANUAL_EXECUTION'].includes(currentRefundStatus) ||
+      currentPaymentStatus !== PaymentStatus.REFUND_PENDING
+    ) {
+      return c.json(
+        {
+          error: 'INVALID_REFUND_STATE',
+          message: `Cannot confirm refund settlement from status "${currentRefundStatus}" (payment "${currentPaymentStatus}").`,
+        },
+        409
+      );
+    }
+
+    if (!refundTxid || refundTxid.length < 16) {
+      return c.json(
+        {
+          error: 'REFUND_TXID_REQUIRED',
+          message: 'A verified Pi blockchain refund transaction ID (minimum 16 characters) is required before confirming REFUNDED.',
+        },
+        400
+      );
+    }
+
+    if (refund.original_pi_txid && String(refund.original_pi_txid) === refundTxid) {
+      return c.json(
+        {
+          error: 'DUPLICATE_REFUND_TXID',
+          message: 'Refund txid cannot reuse the original payment capture transaction ID.',
+        },
+        409
+      );
+    }
+
+    const [existingPaymentTx, existingRefundTx] = await Promise.all([
+      db.prepare('SELECT id FROM payments WHERE pi_txid = ?').bind(refundTxid).first(),
+      db.prepare('SELECT id FROM refunds WHERE a2u_txid = ? AND id != ?').bind(refundTxid, refundId).first(),
+    ]);
+    if (existingPaymentTx || existingRefundTx) {
+      return c.json(
+        {
+          error: 'DUPLICATE_REFUND_TXID',
+          message: 'This blockchain transaction ID is already recorded on another payment or refund.',
+        },
+        409
+      );
+    }
+
+    assertValidPaymentTransition(currentPaymentStatus, PaymentStatus.REFUNDED);
+
+    const piClient = resolvePiClient(c);
+    let verification;
+    try {
+      verification = await piClient.verifyRefundTransaction({
+        refundTxid,
+        refundPiPaymentId,
+        expectedAmountStroops: Number(refund.amount_stroops),
+        expectedNetwork: refund.network_environment === 'MAINNET' ? 'MAINNET' : 'TESTNET',
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Refund transaction verification failed.';
+      await db
+        .prepare(
+          `INSERT INTO payment_events (id, payment_id, previous_status, new_status, event_source, payload_json)
+           VALUES (?, ?, 'REFUND_PENDING', 'REFUND_PENDING', 'REFUND_VERIFICATION_FAILED', ?)`
+        )
+        .bind(
+          generateId('pev'),
+          String(refund.payment_id),
+          JSON.stringify({ refundId, refundTxid, error: msg })
+        )
+        .run();
+      return c.json(
+        {
+          error: 'REFUND_TX_VERIFICATION_FAILED',
+          message: msg,
+        },
+        400
+      );
+    }
+
+    const settlementNote =
+      notes || `Verified on ${verification.network} via ${verification.source} (txid: ${refundTxid}).`;
+    const auditStmt = await buildAuditInsertStatement(db, {
+      actorUserId: auth.userId,
+      actorRole: auth.role,
+      action: 'REFUND_SETTLED_VERIFIED',
+      entityType: 'refund',
+      entityId: refundId,
+      natureOfChange: `Confirmed verified Pi refund ${stroopsToPi(Number(refund.amount_stroops))} Pi (txid ${refundTxid})`,
+      metadata: {
+        orderId: refund.order_id,
+        paymentId: refund.payment_id,
+        refundTxid,
+        refundPiPaymentId: refundPiPaymentId || null,
+        verification,
+      },
+      ipAddress: getClientIp(c.req.raw.headers),
+    });
+
+    const amountStroops = Number(refund.amount_stroops);
+    const batchStmts: D1PreparedStatement[] = [
+      db
+        .prepare(
+          "UPDATE refunds SET status = 'REFUNDED', a2u_txid = ?, notes = ?, updated_at = datetime('now') WHERE id = ? AND status IN ('REFUND_PENDING', 'APPROVED_FOR_MANUAL_EXECUTION')"
+        )
+        .bind(refundTxid, settlementNote, refundId),
+      db
+        .prepare("UPDATE payments SET status = 'REFUNDED', updated_at = datetime('now') WHERE id = ? AND status = 'REFUND_PENDING'")
+        .bind(String(refund.payment_id)),
+      db
+        .prepare("UPDATE orders SET status = 'REFUNDED', updated_at = datetime('now') WHERE id = ?")
+        .bind(String(refund.order_id)),
+      db
+        .prepare(
+          `INSERT INTO transactions (id, payment_id, order_id, merchant_id, tx_type, gross_stroops, fee_stroops, net_stroops, blockchain_txid, settlement_mode)
+           VALUES (?, ?, ?, ?, 'REFUND_REVERSAL', ?, 0, ?, ?, 'DIRECT_MERCHANT_APP')`
+        )
+        .bind(
+          generateId('tx'),
+          String(refund.payment_id),
+          String(refund.order_id),
+          merchantId,
+          -amountStroops,
+          -amountStroops,
+          refundTxid
+        ),
+      db
+        .prepare(
+          `INSERT INTO payment_events (id, payment_id, previous_status, new_status, event_source, payload_json)
+           VALUES (?, ?, 'REFUND_PENDING', 'REFUNDED', 'MERCHANT_VERIFIED_REFUND', ?)`
+        )
+        .bind(
+          generateId('pev'),
+          String(refund.payment_id),
+          JSON.stringify({ refundId, refundTxid, verification })
+        ),
+      auditStmt.statement,
+    ];
+
+    if (refund.buyer_user_id) {
+      batchStmts.push(
+        db
+          .prepare(
+            `INSERT INTO notifications (id, user_id, category, title, body)
+             VALUES (?, ?, 'REFUND_SETTLED', ?, ?)`
+          )
+          .bind(
+            generateId('ntf'),
+            String(refund.buyer_user_id),
+            `Refund Verified & Completed (${String(refund.order_reference)})`,
+            `Your refund of ${stroopsToPi(amountStroops)} Pi has been verified on ${verification.network} (TXID: ${refundTxid}).`
+          )
+      );
+    }
+
+    await db.batch(batchStmts);
+
+    try {
+      await dispatchMerchantWebhook(
+        c.env,
+        cfg,
+        merchantId,
+        'payment.refunded',
+        {
+          refundId,
+          orderId: refund.order_id,
+          orderReference: refund.order_reference,
+          paymentId: refund.payment_id,
+          piPaymentId: refund.pi_payment_id,
+          refundTxid,
+          amountPi: stroopsToPi(amountStroops),
+          verification,
+        }
+      );
+    } catch {
+      // Non-blocking webhook dispatch
+    }
+
+    return c.json({
+      refundId,
+      status: 'REFUNDED',
+      paymentStatus: PaymentStatus.REFUNDED,
+      orderStatus: 'REFUNDED',
+      refundTxid,
+      amountPi: stroopsToPi(amountStroops),
+      verification,
+    });
   });
 
   return app;
