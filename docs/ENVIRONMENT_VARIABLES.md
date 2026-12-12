@@ -24,7 +24,7 @@ Inspect **Admin Dashboard → Production Environment & Live Pi Configuration Aud
 | `CREDENTIAL_ENCRYPTION_LEGACY_KEYS` | **Worker Secret** | Optional | Comma-separated prior encryption keys accepted during decryption for zero-downtime key rotation. |
 | `WEBAUTHN_RP_ID` | `WORKER_VAR` | **Required** | Relying Party domain (`testnet.pi-trade-connect.site`; never `localhost` in production). |
 | `WEBAUTHN_ORIGIN` | `WORKER_VAR` | **Required (HTTPS)** | Exact browser origin verified during WebAuthn passkey registration & step-up assertions. |
-| `PI_NETWORK_MODE` | `WORKER_VAR` | **Required** | Active network mode: `testnet_sandbox` (Testnet baseline), `testnet_live`, or `mainnet` (never enable Mainnet flags on Testnet). |
+| `PI_NETWORK_MODE` | `WORKER_VAR` | **Required** | Active network mode: `testnet_live` (active live Pi Testnet configuration in `wrangler.toml`), `testnet_sandbox` (local/CI sandbox harness only), or `mainnet` (never enable Mainnet flags on Testnet). |
 | `PI_API_BASE_URL` | `WORKER_VAR` | Optional | Official Pi Platform API v2 endpoint (`https://api.minepi.com/v2`). |
 | `PI_API_KEY` | **Worker Secret** | **Required for live Pi API verification** | Pi Developer Portal Server API Key (`Authorization: Key ...`). Verified server-side by `/pi-oauth/callback`, `/pi-sdk-login`, `/pi-verify`, and payment approval/completion. **Never expose to browser or `wrangler.toml [vars]`.** |
 | `PI_APP_ID` | `WORKER_VAR` | **Required for Pi Portal integration** | Registered Pi Developer Portal App ID/Slug safely exposed to frontend via `GET /api/v1/config/public`. |

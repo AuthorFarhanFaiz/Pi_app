@@ -1648,11 +1648,22 @@ export function TransactionHistoryPage({
   onStartCheckout?: (order: ActiveOrderState) => void;
   initialSubTab?: string;
 }) {
+  const activeView: 'all' | 'disputes' | 'invoices' | 'favorites' =
+    initialSubTab === 'disputes'
+      ? 'disputes'
+      : initialSubTab === 'invoices'
+        ? 'invoices'
+        : initialSubTab === 'favorites'
+          ? 'favorites'
+          : 'all';
+
   const [payments, setPayments] = useState<Array<Record<string, unknown>>>([]);
   const [favoriteWallets, setFavoriteWallets] = useState<Array<Record<string, unknown>>>([]);
   const [openInvoices, setOpenInvoices] = useState<Array<ActiveOrderState & { sourcePlatform?: string; createdAt?: string }>>([]);
   const [searchQuery, setSearchQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState(initialSubTab === 'disputes' ? 'DISPUTED' : 'ALL');
+  const [statusFilter, setStatusFilter] = useState(
+    initialSubTab === 'disputes' ? 'DISPUTES_AND_REFUNDS' : 'ALL'
+  );
   const [networkFilter, setNetworkFilter] = useState('ALL');
   const [favoritesOnly, setFavoritesOnly] = useState(initialSubTab === 'favorites');
   const [timeRange, setTimeRange] = useState<TimeRangeMode>('ALL');
@@ -1687,17 +1698,17 @@ export function TransactionHistoryPage({
   const [reviewedOrderIds, setReviewedOrderIds] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
-    if (initialSubTab === 'disputes') {
-      setStatusFilter('DISPUTED');
+    if (activeView === 'disputes') {
+      setStatusFilter('DISPUTES_AND_REFUNDS');
       setFavoritesOnly(false);
-    } else if (initialSubTab === 'favorites') {
+    } else if (activeView === 'favorites') {
       setFavoritesOnly(true);
       setStatusFilter('ALL');
-    } else if (initialSubTab === 'all') {
+    } else {
       setStatusFilter('ALL');
       setFavoritesOnly(false);
     }
-  }, [initialSubTab]);
+  }, [activeView]);
 
   const loadHistory = () => {
     if (!user) return;
@@ -1759,10 +1770,33 @@ export function TransactionHistoryPage({
     return new Set(favoriteWallets.map((f) => String(f.wallet_address || '').toLowerCase()).filter(Boolean));
   }, [favoriteWallets]);
 
+  const disputeStats = useMemo(() => {
+    let disputed = 0;
+    let refundPending = 0;
+    let refunded = 0;
+    for (const p of payments) {
+      const st = String(p.status || '').toUpperCase();
+      if (st === 'DISPUTED') disputed += 1;
+      else if (st === 'REFUND_PENDING') refundPending += 1;
+      else if (st === 'REFUNDED') refunded += 1;
+    }
+    return {
+      disputed,
+      refundPending,
+      refunded,
+      total: disputed + refundPending + refunded,
+    };
+  }, [payments]);
+
   const filteredPayments = useMemo(() => {
     const needle = searchQuery.trim().toLowerCase();
     const byAttributes = payments.filter((p) => {
-      if (statusFilter !== 'ALL' && String(p.status || '') !== statusFilter) return false;
+      const rowStatus = String(p.status || '').toUpperCase();
+      if (statusFilter === 'DISPUTES_AND_REFUNDS') {
+        if (!['DISPUTED', 'REFUND_PENDING', 'REFUNDED'].includes(rowStatus)) return false;
+      } else if (statusFilter !== 'ALL' && rowStatus !== statusFilter) {
+        return false;
+      }
       if (networkFilter !== 'ALL' && String(p.network_environment || '') !== networkFilter) return false;
       if (favoritesOnly) {
         const addr = String(p.recipient_address || p.merchant_support_email || '').toLowerCase();
@@ -1856,12 +1890,37 @@ export function TransactionHistoryPage({
   }, [exportCandidatePayments]);
 
   if (!user) {
+    const signedOutCopy =
+      activeView === 'disputes'
+        ? {
+            title: 'Sign in to view disputes & refunds',
+            description:
+              'Track open buyer disputes, merchant evidence responses, pending refunds, and on-chain verified Pi refund settlements.',
+          }
+        : activeView === 'invoices'
+          ? {
+              title: 'Sign in to view open invoices',
+              description:
+                'Review pending Pi invoices and subscription payment requests from verified merchants.',
+            }
+          : activeView === 'favorites'
+            ? {
+                title: 'Sign in to view saved sellers',
+                description:
+                  'Access your bookmarked Pi merchants and filter previous receipts by saved seller addresses.',
+              }
+            : {
+                title: 'Sign in to view your orders & receipts',
+                description:
+                  'Access verified Pi payment receipts, pay pending invoices, review completed orders, or manage disputes.',
+              };
+
     return (
       <div className="mx-auto max-w-2xl px-4 sm:px-6 py-20">
         <EmptyState
           icon={<FileText className="h-9 w-9" />}
-          title="Sign in to view your orders & receipts"
-          description="Access verified Pi payment receipts, pay pending invoices, review completed orders, or manage disputes."
+          title={signedOutCopy.title}
+          description={signedOutCopy.description}
           actionLabel="Sign In / Register"
           onAction={() => onNavigate('register')}
         />
@@ -2554,18 +2613,58 @@ export function TransactionHistoryPage({
     .filter(Boolean)
     .join(' · ');
 
+  const accountDisplay = user.email || (user.piUsername ? `@${user.piUsername}` : user.fullName);
+  const headerConfig =
+    activeView === 'disputes'
+      ? {
+          eyebrow: 'Buyer Protection & Refund Resolution',
+          title: 'Disputes & Refunds',
+          subtitle: `Open disputes, pending refunds, and on-chain verified Pi refund settlements for ${accountDisplay}`,
+          breadcrumbs: [
+            { label: 'Home', page: 'home' as PageRoute },
+            { label: 'Orders & Receipts', page: 'transactions' as PageRoute },
+            { label: 'Disputes & Refunds' },
+          ],
+        }
+      : activeView === 'invoices'
+        ? {
+            eyebrow: 'Merchant Billing & Subscriptions',
+            title: 'Open Invoices & Payment Requests',
+            subtitle: `Unpaid merchant invoices and recurring Pi checkout requests for ${accountDisplay}`,
+            breadcrumbs: [
+              { label: 'Home', page: 'home' as PageRoute },
+              { label: 'Orders & Receipts', page: 'transactions' as PageRoute },
+              { label: 'Open Invoices' },
+            ],
+          }
+        : activeView === 'favorites'
+          ? {
+              eyebrow: 'Trusted Merchants & Saved Addresses',
+              title: 'Saved Pi Sellers',
+              subtitle: `Orders with your saved sellers and favorite merchant addresses for ${accountDisplay}`,
+              breadcrumbs: [
+                { label: 'Home', page: 'home' as PageRoute },
+                { label: 'Orders & Receipts', page: 'transactions' as PageRoute },
+                { label: 'Saved Sellers' },
+              ],
+            }
+          : {
+              eyebrow: 'Orders, Receipts & Disputes',
+              title: 'My Orders & Payment History',
+              subtitle: `Verified receipts, open invoices, and transaction exports for ${accountDisplay}`,
+              breadcrumbs: [
+                { label: 'Home', page: 'home' as PageRoute },
+                { label: 'Orders & Receipts' },
+              ],
+            };
+
   return (
     <div className="mx-auto max-w-6xl space-y-6 px-4 sm:px-6 py-8 sm:py-12">
       <PageHeader
-        eyebrow="Orders, Receipts & Disputes"
-        title="My Orders & Payment History"
-        subtitle={`Verified receipts, open invoices, and transaction exports for ${
-          user.email || (user.piUsername ? `@${user.piUsername}` : user.fullName)
-        }`}
-        breadcrumbs={[
-          { label: 'Home', page: 'home' },
-          { label: 'Orders & Receipts' },
-        ]}
+        eyebrow={headerConfig.eyebrow}
+        title={headerConfig.title}
+        subtitle={headerConfig.subtitle}
+        breadcrumbs={headerConfig.breadcrumbs}
         onNavigate={onNavigate}
         actions={
           <>
@@ -2593,6 +2692,64 @@ export function TransactionHistoryPage({
           </>
         }
       />
+
+      <nav
+        aria-label="Order history sections"
+        className="flex flex-wrap items-center gap-1.5 rounded-lg border border-subtle bg-surface p-1.5 shadow-xs"
+      >
+        {(
+          [
+            { id: 'all', label: 'All Orders', count: payments.length, subTab: undefined },
+            { id: 'disputes', label: 'Disputes & Refunds', count: disputeStats.total, subTab: 'disputes' },
+            { id: 'invoices', label: 'Open Invoices', count: openInvoices.length, subTab: 'invoices' },
+            { id: 'favorites', label: 'Saved Sellers', count: favoriteWallets.length, subTab: 'favorites' },
+          ] as const
+        ).map((tab) => {
+          const isCurrent = activeView === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              aria-current={isCurrent ? 'page' : undefined}
+              onClick={() => onNavigate('transactions', tab.subTab)}
+              className={`inline-flex min-h-[38px] items-center gap-2 rounded-md px-3.5 py-1.5 text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                isCurrent
+                  ? 'bg-accent-fill text-[#0B0D12] font-semibold'
+                  : 'text-ink-2 hover:bg-surface-hover hover:text-ink'
+              }`}
+            >
+              <span>{tab.label}</span>
+              <span
+                className={`rounded px-1.5 py-0.5 font-mono text-[10px] tabular-nums ${
+                  isCurrent ? 'bg-black/15 text-[#0B0D12]' : 'bg-surface-alt text-ink-muted'
+                }`}
+              >
+                {tab.count}
+              </span>
+            </button>
+          );
+        })}
+      </nav>
+
+      {activeView === 'disputes' && (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div className="rounded-lg border border-subtle bg-surface p-4 shadow-xs">
+            <div className="text-[11px] font-mono uppercase tracking-wider text-ink-muted">Active Disputes</div>
+            <div className="mt-1 font-display text-2xl font-semibold text-bad tabular-nums">{disputeStats.disputed}</div>
+            <div className="mt-1 text-[11px] text-ink-muted">Awaiting merchant response or review</div>
+          </div>
+          <div className="rounded-lg border border-subtle bg-surface p-4 shadow-xs">
+            <div className="text-[11px] font-mono uppercase tracking-wider text-ink-muted">Pending Refunds</div>
+            <div className="mt-1 font-display text-2xl font-semibold text-warn tabular-nums">{disputeStats.refundPending}</div>
+            <div className="mt-1 text-[11px] text-ink-muted">Awaiting merchant Pi wallet refund TXID</div>
+          </div>
+          <div className="rounded-lg border border-subtle bg-surface p-4 shadow-xs">
+            <div className="text-[11px] font-mono uppercase tracking-wider text-ink-muted">Settled Refunds</div>
+            <div className="mt-1 font-display text-2xl font-semibold text-accent tabular-nums">{disputeStats.refunded}</div>
+            <div className="mt-1 text-[11px] text-ink-muted">Verified on Pi blockchain ledger</div>
+          </div>
+        </div>
+      )}
 
       {err && <AlertBanner variant="error" message={err} onRetry={loadHistory} onDismiss={() => setErr('')} />}
       {msg && <AlertBanner variant="success" message={msg} onDismiss={() => setMsg('')} />}
@@ -2645,6 +2802,7 @@ export function TransactionHistoryPage({
               className="min-h-[40px] rounded-md border border-strong bg-surface-alt px-3 py-2 text-xs text-ink focus:border-accent focus:outline-none"
             >
               <option value="ALL">All Statuses</option>
+              <option value="DISPUTES_AND_REFUNDS">Disputes &amp; Refunds</option>
               {availableStatuses.map((status) => (
                 <option key={status} value={status}>
                   {humanizeStatus(status)}
@@ -2792,24 +2950,44 @@ export function TransactionHistoryPage({
       {payments.length === 0 ? (
         <EmptyState
           icon={<FileText className="h-8 w-8" />}
-          title={initialSubTab === 'invoices' ? 'No invoice payments recorded yet' : 'No orders recorded yet'}
-          description="Once you complete a purchase or pay a seller invoice using Pi, your verified receipts will appear here."
-          actionLabel="Explore Marketplace"
+          title={
+            activeView === 'disputes'
+              ? 'No disputes or refunds recorded'
+              : activeView === 'invoices'
+                ? 'No invoice payments recorded yet'
+                : 'No orders recorded yet'
+          }
+          description={
+            activeView === 'disputes'
+              ? 'You have no open disputes, pending refunds, or settled refunds. Completed orders can be disputed or refunded directly from your All Orders history.'
+              : 'Once you complete a purchase or pay a seller invoice using Pi, your verified receipts will appear here.'
+          }
+          actionLabel={activeView === 'disputes' ? 'Explore Marketplace' : 'Explore Marketplace'}
           onAction={() => onNavigate('listings')}
         />
       ) : filteredPayments.length === 0 ? (
-        <EmptyState
-          title="No transactions match these filters"
-          description="Try resetting your active search, status, network, or saved seller filters."
-          actionLabel="Reset Filters"
-          onAction={() => {
-            setSearchQuery('');
-            setStatusFilter('ALL');
-            setNetworkFilter('ALL');
-            setTimeRange('ALL');
-            setFavoritesOnly(false);
-          }}
-        />
+        activeView === 'disputes' && statusFilter === 'DISPUTES_AND_REFUNDS' && !searchQuery.trim() && networkFilter === 'ALL' && timeRange === 'ALL' ? (
+          <EmptyState
+            icon={<FileText className="h-8 w-8" />}
+            title="No active disputes or refunds"
+            description="All of your recorded orders are currently in good standing. To request a refund or file a dispute with evidence, open All Orders and select a completed payment."
+            actionLabel="View All Orders"
+            onAction={() => onNavigate('transactions')}
+          />
+        ) : (
+          <EmptyState
+            title="No transactions match these filters"
+            description="Try resetting your active search, status, network, or saved seller filters."
+            actionLabel="Reset Filters"
+            onAction={() => {
+              setSearchQuery('');
+              setStatusFilter(activeView === 'disputes' ? 'DISPUTES_AND_REFUNDS' : 'ALL');
+              setNetworkFilter('ALL');
+              setTimeRange('ALL');
+              setFavoritesOnly(activeView === 'favorites');
+            }}
+          />
+        )
       ) : groupBy === 'NONE' ? (
         <>
           <div className="md:hidden space-y-3">

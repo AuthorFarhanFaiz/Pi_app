@@ -4,11 +4,12 @@ import path from 'node:path';
 import http from 'node:http';
 import Database from 'better-sqlite3';
 import { createApiApp } from '../../apps/api/src/app.ts';
-import { createWorkerApp } from '../../apps/worker/src/index.ts';
+import { createWorkerApp, runScheduledMaintenance } from '../../apps/worker/src/index.ts';
 import { openConfiguredDatabase } from '../../packages/payment-core/src/db.ts';
 import { calculateCommission } from '../../packages/payment-core/src/commission-engine.ts';
 import { piToStroops } from '../../packages/payment-core/src/decimal-money.ts';
 import { PlanTier } from '../../packages/shared/src/types.ts';
+import { parsePathToRoute, routeToPath } from '../../src/lib/router.ts';
 import type { WorkerEnv } from '../../apps/worker/src/types.ts';
 
 const WORKER_SECRETS = {
@@ -137,6 +138,7 @@ async function withExpressServer<T>(
   try {
     return await fn(baseUrl);
   } finally {
+    server.closeAllConnections?.();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 }
@@ -618,5 +620,120 @@ describe('TRADE CONNECT PI — Testnet E2E Readiness & Parity Suite', () => {
       expect(sql).not.toMatch(/\bTRUNCATE\b/i);
       expect(sql).not.toMatch(/\bDELETE\s+FROM\b/i);
     }
+
+    // Verify removed internal AI Studio prompts remain absent and canonical docs match active Testnet config
+    expect(fs.existsSync(path.resolve(process.cwd(), 'public/assets/aistudio'))).toBe(false);
+    const knownLimitations = fs.readFileSync(path.resolve(process.cwd(), 'docs/KNOWN_LIMITATIONS.md'), 'utf8');
+    expect(knownLimitations).toContain('PI_NETWORK_MODE = "testnet_live"');
+    expect(knownLimitations).toContain('R2_STORAGE_NOT_CONFIGURED');
+    const readinessDoc = fs.readFileSync(path.resolve(process.cwd(), 'docs/TESTNET_SUBMISSION_READINESS.md'), 'utf8');
+    expect(readinessDoc).toContain('PI_NETWORK_MODE = "testnet_live"');
+    expect(readinessDoc).toContain('PI_APP_ID = "trade-connect-pi-bcay"');
+  });
+
+  it('keeps failing webhook retries FAILED, marks succeeding retries DELIVERED, and purges expired reset tokens in cron maintenance', async () => {
+    const { sqlite, d1 } = createWorkerD1();
+    const env = makeWorkerEnv(d1);
+    const app = createWorkerApp();
+
+    const merchant = await registerWorkerUser(app, env, sqlite, {
+      email: 'cron.merchant@example.com',
+      role: 'MERCHANT',
+      businessName: 'Cron Retry Store',
+    });
+    const merchantRow = sqlite
+      .prepare('SELECT id FROM merchants WHERE user_id = ?')
+      .get(merchant.userId) as { id: string };
+
+    let nextWebhookStatus = 500;
+    const webhookListener: http.RequestListener = (_req, res) => {
+      res.setHeader('Connection', 'close');
+      res.statusCode = nextWebhookStatus;
+      res.end(nextWebhookStatus === 200 ? 'ok' : 'upstream failure');
+    };
+
+    await withExpressServer(webhookListener, async (baseUrl) => {
+      sqlite
+        .prepare(
+          `INSERT INTO webhook_endpoints (id, merchant_id, url, signing_secret_hash, signing_secret_preview, events_json, is_active)
+           VALUES (?, ?, ?, ?, ?, ?, 1)`
+        )
+        .run('wh_ep_cron', merchantRow.id, `${baseUrl}/hook`, 'hash_placeholder', 'whsec_test...99', JSON.stringify(['payment.completed']));
+
+      sqlite
+        .prepare(
+          `INSERT INTO webhook_events (id, webhook_endpoint_id, event_type, payload_json, delivery_status, attempts, last_error)
+           VALUES (?, ?, ?, ?, 'FAILED', 1, 'HTTP 503')`
+        )
+        .run(
+          'wh_ev_cron_1',
+          'wh_ep_cron',
+          'payment.completed',
+          JSON.stringify({ event: 'payment.completed', data: { orderId: 'ord_cron_1' } })
+        );
+
+      // Seed expired, used, and active password reset tokens
+      sqlite
+        .prepare(
+          `INSERT INTO password_reset_tokens (id, user_id, token_hash, expires_at, used_at)
+           VALUES
+             ('prt_expired', ?, 'hash_exp', datetime('now', '-2 hours'), NULL),
+             ('prt_used', ?, 'hash_used', datetime('now', '+1 hour'), datetime('now', '-5 minutes')),
+             ('prt_active', ?, 'hash_active', datetime('now', '+1 hour'), NULL)`
+        )
+        .run(merchant.userId, merchant.userId, merchant.userId);
+
+      // 1st run: endpoint returns 500 -> MUST stay FAILED, attempts incremented to 2, reset tokens purged
+      const firstSummary = await runScheduledMaintenance(env);
+      expect(firstSummary.retriedWebhooks).toBe(0);
+      expect(firstSummary.purgedResetTokens).toBe(2);
+
+      const afterFail = sqlite
+        .prepare('SELECT delivery_status, attempts, last_error FROM webhook_events WHERE id = ?')
+        .get('wh_ev_cron_1') as { delivery_status: string; attempts: number; last_error: string | null };
+      expect(afterFail.delivery_status).toBe('FAILED');
+      expect(afterFail.attempts).toBe(2);
+      expect(afterFail.last_error).toContain('HTTP 500');
+
+      const remainingTokens = sqlite
+        .prepare('SELECT id FROM password_reset_tokens')
+        .all() as Array<{ id: string }>;
+      expect(remainingTokens.map((t) => t.id)).toEqual(['prt_active']);
+
+      // 2nd run: endpoint recovers with 200 -> original event marked DELIVERED
+      nextWebhookStatus = 200;
+      const secondSummary = await runScheduledMaintenance(env);
+      expect(secondSummary.retriedWebhooks).toBe(1);
+
+      const afterSuccess = sqlite
+        .prepare('SELECT delivery_status, attempts, last_error FROM webhook_events WHERE id = ?')
+        .get('wh_ev_cron_1') as { delivery_status: string; attempts: number; last_error: string | null };
+      expect(afterSuccess.delivery_status).toBe('DELIVERED');
+      expect(afterSuccess.attempts).toBe(3);
+      expect(afterSuccess.last_error).toBeNull();
+
+      const totalWebhookRows = sqlite
+        .prepare('SELECT COUNT(*) as cnt FROM webhook_events')
+        .get() as { cnt: number };
+      expect(totalWebhookRows.cnt).toBe(1);
+    });
+
+    sqlite.close();
+  });
+
+  it('preserves canonical URL routing for disputes, open invoices, saved sellers, and marketplace category filters', () => {
+    expect(parsePathToRoute('/transactions/disputes')).toEqual({ page: 'transactions', subTab: 'disputes' });
+    expect(parsePathToRoute('/disputes')).toEqual({ page: 'transactions', subTab: 'disputes' });
+    expect(parsePathToRoute('/transactions/invoices')).toEqual({ page: 'transactions', subTab: 'invoices' });
+    expect(parsePathToRoute('/transactions/favorites')).toEqual({ page: 'transactions', subTab: 'favorites' });
+    expect(parsePathToRoute('/marketplace', '?cat=electronics-hardware')).toEqual({
+      page: 'listings',
+      subTab: 'cat:electronics-hardware',
+    });
+
+    expect(routeToPath('transactions', 'disputes')).toBe('/transactions/disputes');
+    expect(routeToPath('transactions', 'invoices')).toBe('/transactions/invoices');
+    expect(routeToPath('transactions', 'favorites')).toBe('/transactions/favorites');
+    expect(routeToPath('listings', 'cat:electronics-hardware')).toBe('/marketplace?cat=electronics-hardware');
   });
 });

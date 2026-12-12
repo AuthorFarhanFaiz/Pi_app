@@ -7,6 +7,8 @@ const EXCLUDE_TOP = new Set([
   'node_modules',
   '.git',
   'dist',
+  'dist-server',
+  'coverage',
   'data',
   'SOURCE-CODE',
   'DOCUMENTATION',
@@ -16,12 +18,15 @@ const EXCLUDE_TOP = new Set([
   'PI-TRADE-CONNECT-WOOCOMMERCE-PLUGIN.zip',
 ]);
 
+const EXCLUDE_REL_PATHS = new Set(['public/assets/aistudio']);
+
 function copyFilteredDir(src: string, dest: string) {
   fs.mkdirSync(dest, { recursive: true });
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
     if (EXCLUDE_TOP.has(entry.name)) continue;
     if (
       entry.name === '.env' ||
+      (entry.name.startsWith('.env.') && entry.name !== '.env.example') ||
       entry.name === '.dev.vars' ||
       entry.name.endsWith('.db') ||
       entry.name.endsWith('.db-wal') ||
@@ -31,6 +36,8 @@ function copyFilteredDir(src: string, dest: string) {
       continue;
     }
     const sPath = path.join(src, entry.name);
+    const relPath = path.relative(ROOT, sPath).replace(/\\/g, '/');
+    if (EXCLUDE_REL_PATHS.has(relPath)) continue;
     const dPath = path.join(dest, entry.name);
     if (entry.isDirectory()) {
       copyFilteredDir(sPath, dPath);

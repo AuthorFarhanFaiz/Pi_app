@@ -13,7 +13,7 @@ PI TRADE CONNECT deploys completely on Cloudflare edge infrastructure without ex
 3. **Database (`DB` binding)** — **Cloudflare D1** relational SQL database (`database/d1/migrations/0001..0011_*.sql`) storing monetary values in exact integer stroops with immutable `audit_logs` triggers.
 4. **Edge Cache & Rate Limiting (`KV_STORE` binding, optional)** — **Cloudflare KV** for distributed edge rate limiting and 60s catalog/metrics caching (with clean in-isolate fallback when unbound).
 5. **Object Storage (`STORAGE_BUCKET` binding, optional)** — **Cloudflare R2** for `/downloads/PI-TRADE-CONNECT-COMPLETE.zip` and `/downloads/PI-TRADE-CONNECT-WOOCOMMERCE-PLUGIN.zip`.
-6. **Scheduled Maintenance (`[triggers] crons`)** — **Cloudflare Cron Triggers** (`*/15 * * * *`) expire stale `PENDING` payments, purge expired sessions/WebAuthn challenges, and retry failed outbound webhooks.
+6. **Scheduled Maintenance (`[triggers] crons`)** — **Cloudflare Cron Triggers** (`*/15 * * * *`) expire stale `PENDING` payments, purge expired sessions/WebAuthn challenges/password reset tokens, and retry failed outbound webhooks (verifying actual delivery results before marking `DELIVERED`).
 
 *(Note: `server.ts` + `apps/api/` remain intact strictly for local Node preview / automated comparison tests on `http://localhost:3000`.)*
 
@@ -65,7 +65,7 @@ Configure Pi Network Testnet Portal credentials (`accounts.pinet.com` OAuth scop
 npx wrangler secret put PI_API_KEY
 npx wrangler secret put PI_OAUTH_CLIENT_ID
 ```
-Set `PI_APP_ID = "<your-pi-app-slug>"` in `wrangler.toml [vars]`. Keep `PI_NETWORK_MODE = "testnet_sandbox"` (or `"testnet_live"` for live Testnet payments), `ENABLE_HIGH_VALUE_PAYMENTS = "false"`, and `ENABLE_CUSTODIAL_A2U_PAYOUTS = "false"`.
+Set `PI_APP_ID = "trade-connect-pi-bcay"` and `PI_NETWORK_MODE = "testnet_live"` in `wrangler.toml [vars]`, keeping `ENABLE_HIGH_VALUE_PAYMENTS = "false"` and `ENABLE_CUSTODIAL_A2U_PAYOUTS = "false"`.
 
 ### Step 5: Build & Deploy
 ```bash

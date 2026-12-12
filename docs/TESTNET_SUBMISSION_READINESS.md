@@ -10,7 +10,8 @@
 - **OAuth Authorize Endpoint & Scopes**: `https://accounts.pinet.com/oauth/authorize` | `username wallet_address` | Callback: `https://testnet.pi-trade-connect.site/signin/callback`
 - **Privacy / Terms Paths**: `/privacy`, `/terms` (`LegalPage`, Version 2.1)
 - **Strict Safety Flags (`wrangler.toml [vars]`)**:
-  - `PI_NETWORK_MODE = "testnet_sandbox"`
+  - `PI_NETWORK_MODE = "testnet_live"`
+  - `PI_APP_ID = "trade-connect-pi-bcay"`
   - `ENABLE_HIGH_VALUE_PAYMENTS = "false"`
   - `ENABLE_CUSTODIAL_A2U_PAYOUTS = "false"`
   - `WEBAUTHN_RP_ID = "testnet.pi-trade-connect.site"`

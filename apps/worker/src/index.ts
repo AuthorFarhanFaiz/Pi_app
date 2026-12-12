@@ -9,7 +9,7 @@ import {
   resolveEffectivePiMode,
   type WorkerRuntimeConfig,
 } from './config.ts';
-import { isMissingSchemaError } from './crypto.ts';
+import { decryptSecretAsync, isMissingSchemaError, signHmacPayloadAsync } from './crypto.ts';
 import { WorkerPiNetworkClient } from './pi-client.ts';
 import {
   applyNoStoreHeaders,
@@ -26,7 +26,7 @@ import { createMerchantsRoutes } from './routes/merchants.ts';
 import { createPaymentsRoutes } from './routes/payments.ts';
 import type { AiProviderAdapter } from '../../../packages/ai-core/src/providers.ts';
 import type { WebhookQueueMessage, WorkerEnv, WorkerVariables } from './types.ts';
-import { deliverSingleWebhook, dispatchMerchantWebhook } from './webhook-dispatcher.ts';
+import { deliverSingleWebhook } from './webhook-dispatcher.ts';
 
 export interface CreateWorkerAppOptions {
   piClient?: WorkerPiNetworkClient;
@@ -330,6 +330,7 @@ export async function runScheduledMaintenance(env: WorkerEnv): Promise<{
   expiredPayments: number;
   purgedSessions: number;
   purgedChallenges: number;
+  purgedResetTokens: number;
   retriedWebhooks: number;
 }> {
   const db = env.DB;
@@ -337,7 +338,7 @@ export async function runScheduledMaintenance(env: WorkerEnv): Promise<{
   const { effectiveMode } = await resolveEffectivePiMode(cfg, db);
   cfg.piNetworkMode = effectiveMode;
 
-  const [expPayRes, expSesRes, expChalRes, failedWebhooksRes] = await Promise.all([
+  const [expPayRes, expSesRes, expChalRes, expResetRes, failedWebhooksRes] = await Promise.all([
     db
       .prepare(
         "UPDATE payments SET status = 'EXPIRED', updated_at = datetime('now') WHERE status = 'PENDING' AND datetime(expires_at) < datetime('now')"
@@ -347,8 +348,14 @@ export async function runScheduledMaintenance(env: WorkerEnv): Promise<{
     db.prepare("DELETE FROM webauthn_challenges WHERE datetime(expires_at) <= datetime('now')").run(),
     db
       .prepare(
+        "DELETE FROM password_reset_tokens WHERE datetime(expires_at) <= datetime('now') OR used_at IS NOT NULL"
+      )
+      .run()
+      .catch(() => ({ meta: { changes: 0 } })),
+    db
+      .prepare(
         `SELECT we.id, we.webhook_endpoint_id, we.event_type, we.payload_json, we.attempts,
-                wp.merchant_id
+                wp.merchant_id, wp.url, wp.signing_secret_enc
          FROM webhook_events we
          JOIN webhook_endpoints wp ON wp.id = we.webhook_endpoint_id
          WHERE we.delivery_status = 'FAILED' AND we.attempts < 3 AND wp.is_active = 1
@@ -362,21 +369,45 @@ export async function runScheduledMaintenance(env: WorkerEnv): Promise<{
         payload_json: string;
         attempts: number;
         merchant_id: string;
+        url: string;
+        signing_secret_enc?: string | null;
       }>(),
   ]);
 
   let retriedWebhooks = 0;
   for (const row of failedWebhooksRes.results || []) {
     try {
-      const parsed = JSON.parse(row.payload_json) as { data?: Record<string, unknown> };
-      await dispatchMerchantWebhook(env, cfg, row.merchant_id, row.event_type, parsed.data || {}, {
-        endpointIdFilter: row.webhook_endpoint_id,
-        preferQueue: false,
-      });
-      await db.prepare("UPDATE webhook_events SET delivery_status = 'DELIVERED' WHERE id = ?").bind(row.id).run().catch(() => {});
-      retriedWebhooks += 1;
-    } catch {
-      await db.prepare('UPDATE webhook_events SET attempts = attempts + 1 WHERE id = ?').bind(row.id).run();
+      const endpointSecret =
+        (row.signing_secret_enc
+          ? await decryptSecretAsync(row.signing_secret_enc, env as unknown as Record<string, unknown>)
+          : null) || cfg.webhookSigningSecret;
+      const ts = Math.floor(Date.now() / 1000);
+      const rawBody = row.payload_json;
+      const signature = await signHmacPayloadAsync(endpointSecret, ts, rawBody);
+      const result = await deliverSingleWebhook(
+        db,
+        {
+          eventId: row.id,
+          endpointId: row.webhook_endpoint_id,
+          merchantId: row.merchant_id,
+          eventType: row.event_type,
+          url: row.url,
+          rawBody,
+          timestampSec: ts,
+          signature,
+        },
+        cfg.isProduction,
+        row.attempts
+      );
+      if (result.status === 'DELIVERED') {
+        retriedWebhooks += 1;
+      }
+    } catch (err) {
+      const errText = err instanceof Error ? err.message : 'Webhook retry error';
+      await db
+        .prepare('UPDATE webhook_events SET attempts = attempts + 1, last_error = ? WHERE id = ?')
+        .bind(errText.slice(0, 500), row.id)
+        .run();
     }
   }
 
@@ -384,6 +415,7 @@ export async function runScheduledMaintenance(env: WorkerEnv): Promise<{
     expiredPayments: expPayRes.meta.changes || 0,
     purgedSessions: expSesRes.meta.changes || 0,
     purgedChallenges: expChalRes.meta.changes || 0,
+    purgedResetTokens: expResetRes.meta.changes || 0,
     retriedWebhooks,
   };
 }
