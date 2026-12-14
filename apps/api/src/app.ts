@@ -269,6 +269,53 @@ export function createApiApp(options?: AppBuildOptions): { app: Express; db: Dat
     return res.sendFile(fullPath);
   });
 
+  // Read-only final submission video production kit preview/download
+  app.get('/downloads/final-video/:filename', (req, res) => {
+    const allowedAssets = new Set([
+      'TRADE_CONNECT_PI_OFFICIAL_FINAL_SUBMISSION.mp4',
+      'TRADE_CONNECT_PI_FINAL_VIDEO_KIT.zip',
+      'TRADE_CONNECT_PI_FINAL_SUBMISSION.mp4',
+      'TRADE_CONNECT_PI_FINAL_THUMBNAIL.png',
+      'TRADE_CONNECT_PI_FINAL_THUMBNAIL.jpg',
+      'TRADE_CONNECT_PI_FINAL_DEMO.srt',
+      'NARRATION_AND_STORYBOARD.md',
+      'render-final-video.sh',
+    ]);
+    const filename = req.params.filename;
+    if (!allowedAssets.has(filename)) {
+      return res.status(404).json({ error: 'FILE_NOT_FOUND' });
+    }
+    const fullPath = path.resolve(process.cwd(), 'deliverables', 'final-video', filename);
+    if (!fs.existsSync(fullPath)) {
+      return res.status(404).json({ error: 'DELIVERABLE_NOT_FOUND' });
+    }
+    if (req.query.download === '1' || filename.endsWith('.zip') || filename.endsWith('.sh')) {
+      return res.download(fullPath, filename);
+    }
+    return res.sendFile(fullPath);
+  });
+
+  app.get('/downloads/final-video/clips/:filename', (req, res) => {
+    const allowedClips = new Set([
+      '01_opening_bg.mp4',
+      '07_closing_bg.mp4',
+      'opening_bg.png',
+      'closing_bg.png',
+    ]);
+    const filename = req.params.filename;
+    if (!allowedClips.has(filename)) {
+      return res.status(404).json({ error: 'FILE_NOT_FOUND' });
+    }
+    const fullPath = path.resolve(process.cwd(), 'deliverables', 'final-video', 'clips', filename);
+    if (!fs.existsSync(fullPath)) {
+      return res.status(404).json({ error: 'DELIVERABLE_NOT_FOUND' });
+    }
+    if (req.query.download === '1') {
+      return res.download(fullPath, filename);
+    }
+    return res.sendFile(fullPath);
+  });
+
   // Explicit JSON 404 fallback for unmatched /api routes (never serve SPA HTML for API requests)
   app.use('/api', (req, res) => {
     res.status(404).json({

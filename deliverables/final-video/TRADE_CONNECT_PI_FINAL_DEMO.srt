@@ -1,0 +1,131 @@
+1
+00:00:01,000 --> 00:00:05,272
+Global commerce is ready for a simpler,
+more connected payment layer.
+
+2
+00:00:05,332 --> 00:00:08,411
+Introducing TRADE CONNECT PI —
+Global Pi Commerce,
+
+3
+00:00:08,471 --> 00:00:12,199
+built to connect buyers, merchants,
+and the Pi ecosystem.
+
+4
+00:00:13,275 --> 00:00:20,164
+Today, buyers and merchants navigate fragmented marketplaces,
+disconnected tools, and costly payment friction.
+
+5
+00:00:20,224 --> 00:00:27,492
+TRADE CONNECT PI brings buyers, merchants, suppliers,
+and existing storefronts into one unified commerce ecosystem —
+
+6
+00:00:27,552 --> 00:00:35,219
+combining marketplace discovery, custom quote workflows,
+and WooCommerce integration with verified Pi Testnet payments.
+
+7
+00:00:35,945 --> 00:00:39,821
+Deployed live on Pi Testnet at testnet.pi-trade-connect.site,
+
+8
+00:00:39,881 --> 00:00:44,725
+the responsive web and mobile platform serves
+six core commerce categories —
+
+9
+00:00:44,785 --> 00:00:51,388
+from electronics and retail to digital products,
+freelance services, bookings, and wholesale supply.
+
+10
+00:00:52,114 --> 00:01:00,003
+In the live marketplace directory, buyers explore storefronts
+like BARQ STORE and the TRADE CONNECT PI Demo Product.
+
+11
+00:01:00,063 --> 00:01:08,437
+Before checkout begins, pricing, platform fees, and idempotency keys
+are locked server-side to prevent duplicate orders.
+
+12
+00:01:09,163 --> 00:01:16,787
+Every payment follows the official three-phase Pi SDK lifecycle:
+create, approve, and complete.
+
+13
+00:01:16,847 --> 00:01:24,552
+On Pi Testnet, real order PTC-MXN04B8Z-034C recorded
+a verified 1.0 Test-Pi User-to-App payment,
+
+14
+00:01:24,612 --> 00:01:29,938
+complete with an immutable Pi Testnet
+blockchain transaction ID.
+
+15
+00:01:30,664 --> 00:01:39,020
+Both buyers and merchants can inspect the verified Pi Payment ID
+and verify the transaction on the official Pi Testnet Block Explorer,
+
+16
+00:01:39,080 --> 00:01:45,762
+and trigger server-side reconciliation to keep order status
+and payment records accurately synchronized.
+
+17
+00:01:46,488 --> 00:01:51,713
+Inside the merchant workspace,
+accounting transparency is built into every metric.
+
+18
+00:01:51,773 --> 00:01:56,998
+The overview separates verified buyer gross volume,
+the 1.5% platform service fee,
+
+19
+00:01:57,058 --> 00:02:02,107
+accrued unpaid seller ledger balances,
+and verified on-chain seller payouts.
+
+20
+00:02:02,833 --> 00:02:11,422
+Unpaid accrued earnings are never presented as completed payouts.
+Automated A2U payouts remain disabled pending KYB eligibility,
+
+21
+00:02:11,482 --> 00:02:18,727
+while refund reversals automatically adjust ledger entries
+alongside WooCommerce and REST API connectors.
+
+22
+00:02:19,453 --> 00:02:26,174
+Engineered on Cloudflare Workers and D1, TRADE CONNECT PI enforces
+strict Testnet and Mainnet separation,
+
+23
+00:02:26,234 --> 00:02:32,052
+WebAuthn passkeys, two-factor authentication,
+signed webhooks, and hash-chained audit logs.
+
+24
+00:02:32,112 --> 00:02:38,462
+Our roadmap focuses on broader storefront integrations
+and responsible Mainnet readiness review.
+
+25
+00:02:39,338 --> 00:02:41,934
+TRADE CONNECT PI — Global Pi Commerce.
+
+26
+00:02:41,994 --> 00:02:45,918
+Built to connect buyers, merchants,
+and the Pi ecosystem.
+
+27
+00:02:45,978 --> 00:02:48,575
+Demonstrated on Pi Network Testnet.

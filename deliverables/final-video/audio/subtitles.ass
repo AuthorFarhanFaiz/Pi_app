@@ -1,0 +1,40 @@
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+WrapStyle: 0
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Liberation Sans,34,&H00F7F6F2,&H005AC0E4,&H500B0D12,&HB80B0D12,0,0,0,0,100,100,0.4,0,3,14,0,2,140,140,42,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:05.27,Default,,0,0,0,,Global commerce is ready for a simpler,\Nmore connected payment layer.
+Dialogue: 0,0:00:05.33,0:00:08.41,Default,,0,0,0,,Introducing TRADE CONNECT PI —\NGlobal Pi Commerce,
+Dialogue: 0,0:00:08.47,0:00:12.20,Default,,0,0,0,,built to connect buyers, merchants,\Nand the Pi ecosystem.
+Dialogue: 0,0:00:13.28,0:00:20.16,Default,,0,0,0,,Today, buyers and merchants navigate fragmented marketplaces,\Ndisconnected tools, and costly payment friction.
+Dialogue: 0,0:00:20.22,0:00:27.49,Default,,0,0,0,,TRADE CONNECT PI brings buyers, merchants, suppliers,\Nand existing storefronts into one unified commerce ecosystem —
+Dialogue: 0,0:00:27.55,0:00:35.22,Default,,0,0,0,,combining marketplace discovery, custom quote workflows,\Nand WooCommerce integration with verified Pi Testnet payments.
+Dialogue: 0,0:00:35.94,0:00:39.82,Default,,0,0,0,,Deployed live on Pi Testnet at testnet.pi-trade-connect.site,
+Dialogue: 0,0:00:39.88,0:00:44.73,Default,,0,0,0,,the responsive web and mobile platform serves\Nsix core commerce categories —
+Dialogue: 0,0:00:44.79,0:00:51.39,Default,,0,0,0,,from electronics and retail to digital products,\Nfreelance services, bookings, and wholesale supply.
+Dialogue: 0,0:00:52.11,0:01:00.00,Default,,0,0,0,,In the live marketplace directory, buyers explore storefronts\Nlike BARQ STORE and the TRADE CONNECT PI Demo Product.
+Dialogue: 0,0:01:00.06,0:01:08.44,Default,,0,0,0,,Before checkout begins, pricing, platform fees, and idempotency keys\Nare locked server-side to prevent duplicate orders.
+Dialogue: 0,0:01:09.16,0:01:16.79,Default,,0,0,0,,Every payment follows the official three-phase Pi SDK lifecycle:\Ncreate, approve, and complete.
+Dialogue: 0,0:01:16.85,0:01:24.55,Default,,0,0,0,,On Pi Testnet, real order PTC-MXN04B8Z-034C recorded\Na verified 1.0 Test-Pi User-to-App payment,
+Dialogue: 0,0:01:24.61,0:01:29.94,Default,,0,0,0,,complete with an immutable Pi Testnet\Nblockchain transaction ID.
+Dialogue: 0,0:01:30.66,0:01:39.02,Default,,0,0,0,,Both buyers and merchants can inspect the verified Pi Payment ID\Nand verify the transaction on the official Pi Testnet Block Explorer,
+Dialogue: 0,0:01:39.08,0:01:45.76,Default,,0,0,0,,and trigger server-side reconciliation to keep order status\Nand payment records accurately synchronized.
+Dialogue: 0,0:01:46.49,0:01:51.71,Default,,0,0,0,,Inside the merchant workspace,\Naccounting transparency is built into every metric.
+Dialogue: 0,0:01:51.77,0:01:57.00,Default,,0,0,0,,The overview separates verified buyer gross volume,\Nthe 1.5% platform service fee,
+Dialogue: 0,0:01:57.06,0:02:02.11,Default,,0,0,0,,accrued unpaid seller ledger balances,\Nand verified on-chain seller payouts.
+Dialogue: 0,0:02:02.83,0:02:11.42,Default,,0,0,0,,Unpaid accrued earnings are never presented as completed payouts.\NAutomated A2U payouts remain disabled pending KYB eligibility,
+Dialogue: 0,0:02:11.48,0:02:18.73,Default,,0,0,0,,while refund reversals automatically adjust ledger entries\Nalongside WooCommerce and REST API connectors.
+Dialogue: 0,0:02:19.45,0:02:26.17,Default,,0,0,0,,Engineered on Cloudflare Workers and D1, TRADE CONNECT PI enforces\Nstrict Testnet and Mainnet separation,
+Dialogue: 0,0:02:26.23,0:02:32.05,Default,,0,0,0,,WebAuthn passkeys, two-factor authentication,\Nsigned webhooks, and hash-chained audit logs.
+Dialogue: 0,0:02:32.11,0:02:38.46,Default,,0,0,0,,Our roadmap focuses on broader storefront integrations\Nand responsible Mainnet readiness review.
+Dialogue: 0,0:02:39.34,0:02:41.93,Default,,0,0,0,,TRADE CONNECT PI — Global Pi Commerce.
+Dialogue: 0,0:02:41.99,0:02:45.92,Default,,0,0,0,,Built to connect buyers, merchants,\Nand the Pi ecosystem.
+Dialogue: 0,0:02:45.98,0:02:48.58,Default,,0,0,0,,Demonstrated on Pi Network Testnet.
