@@ -1,4 +1,48 @@
 let csrfTokenStore = '';
+const WEBVIEW_SESSION_STORAGE_KEY = 'ptc_wv_session_v1';
+let webviewSessionTokenStore = '';
+
+export function isEmbeddedOrPiWebView(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    if (window.self !== window.top) return true;
+  } catch {
+    return true;
+  }
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+  if (/PiBrowser|PiNet/i.test(ua)) return true;
+  if (/;\s*wv\)/i.test(ua)) return true;
+  if (/iPhone|iPad|iPod/i.test(ua) && /AppleWebKit/i.test(ua) && !/Safari/i.test(ua)) return true;
+  const ref = typeof document !== 'undefined' ? document.referrer || '' : '';
+  if (/https?:\/\/([^/]*\.)?(minepi\.com|pinet\.com|socialchain\.app)/i.test(ref)) return true;
+  return false;
+}
+
+export function setWebViewSessionToken(token: string) {
+  webviewSessionTokenStore = (token || '').trim();
+  if (typeof window === 'undefined') return;
+  try {
+    if (webviewSessionTokenStore) {
+      window.sessionStorage.setItem(WEBVIEW_SESSION_STORAGE_KEY, webviewSessionTokenStore);
+    } else {
+      window.sessionStorage.removeItem(WEBVIEW_SESSION_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore restricted WebView storage errors
+  }
+}
+
+export function getWebViewSessionToken(): string {
+  if (webviewSessionTokenStore) return webviewSessionTokenStore;
+  if (typeof window === 'undefined') return '';
+  try {
+    const saved = (window.sessionStorage.getItem(WEBVIEW_SESSION_STORAGE_KEY) || '').trim();
+    if (saved) webviewSessionTokenStore = saved;
+    return webviewSessionTokenStore;
+  } catch {
+    return '';
+  }
+}
 
 export function setCsrfToken(token: string) {
   csrfTokenStore = token || '';
@@ -86,6 +130,13 @@ export async function apiRequest<T = unknown>(
     headers.set('Content-Type', 'application/json');
   }
   headers.set('Accept', 'application/json');
+  if (isEmbeddedOrPiWebView()) {
+    headers.set('X-Client-Context', 'pi-webview');
+  }
+  const webviewToken = getWebViewSessionToken();
+  if (webviewToken && !headers.has('X-Session-Token')) {
+    headers.set('X-Session-Token', webviewToken);
+  }
   if (csrfTokenStore && !['GET', 'HEAD', 'OPTIONS'].includes(method)) {
     headers.set('X-CSRF-Token', csrfTokenStore);
   }
@@ -165,6 +216,7 @@ export async function apiRequest<T = unknown>(
       !isPublicOrLoginAuthPath(path)
     ) {
       setCsrfToken('');
+      setWebViewSessionToken('');
       for (const listener of authInvalidationListeners) {
         try {
           listener({ code: errObj.error, status: res.status, path });

@@ -29,6 +29,7 @@ import {
   createRateLimiter,
   generateSessionCsrfTokenAsync,
   getClientIp,
+  isEmbeddedWebViewRequest,
   logStructured,
   requireAuth,
   setSessionCookie,
@@ -858,6 +859,7 @@ export function createWebAuthnRoutes() {
       }
       setSessionCookie(c, sessionToken, cfg.isProduction);
 
+      const webviewSessionToken = isEmbeddedWebViewRequest(c.req.raw) ? sessionToken : undefined;
       return c.json({
         verified: true,
         user: {
@@ -876,6 +878,7 @@ export function createWebAuthnRoutes() {
           merchantId: credRow.merchant_id || undefined,
         },
         csrfToken,
+        ...(webviewSessionToken ? { webviewSessionToken } : {}),
       });
     } catch (err) {
       return c.json(

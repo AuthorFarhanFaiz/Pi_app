@@ -1019,6 +1019,197 @@ export function createMerchantsRouter(
     });
   });
 
+  router.delete('/products/:id', (req, res) => {
+    const merchantId = resolveMerchantId(req);
+    if (!merchantId) return res.status(404).json({ error: 'MERCHANT_NOT_FOUND' });
+
+    const productId = req.params.id;
+    const existing = db
+      .prepare('SELECT id, title, sku FROM products WHERE id = ? AND merchant_id = ?')
+      .get(productId, merchantId) as { id: string; title: string; sku: string } | undefined;
+    if (!existing) return res.status(404).json({ error: 'PRODUCT_NOT_FOUND' });
+
+    const refRow = db
+      .prepare("SELECT COUNT(*) as cnt FROM order_items WHERE item_type = 'PRODUCT' AND item_id = ?")
+      .get(productId) as { cnt: number };
+
+    if (Number(refRow?.cnt || 0) > 0) {
+      db.prepare("UPDATE products SET is_active = 0, updated_at = datetime('now') WHERE id = ? AND merchant_id = ?").run(
+        productId,
+        merchantId
+      );
+      writeAuditLog(db, {
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+        action: 'PRODUCT_ARCHIVED',
+        entityType: 'product',
+        entityId: productId,
+        natureOfChange: `Archived product "${existing.title}" (${existing.sku}) because historical orders exist`,
+        metadata: { referencedOrders: Number(refRow?.cnt || 0) },
+        ipAddress: req.ip,
+      });
+      return res.json({
+        deleted: false,
+        archived: true,
+        productId,
+        message: 'Listing has historical orders and was archived (hidden from the public marketplace) to preserve receipt records.',
+      });
+    }
+
+    const tx = db.transaction(() => {
+      db.prepare('DELETE FROM inventory WHERE product_id = ?').run(productId);
+      db.prepare('DELETE FROM products WHERE id = ? AND merchant_id = ?').run(productId, merchantId);
+      writeAuditLog(db, {
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+        action: 'PRODUCT_DELETED',
+        entityType: 'product',
+        entityId: productId,
+        natureOfChange: `Deleted product "${existing.title}" (${existing.sku})`,
+        metadata: { sku: existing.sku },
+        ipAddress: req.ip,
+      });
+    });
+    tx();
+    return res.json({ deleted: true, archived: false, productId });
+  });
+
+  router.delete('/services/:id', (req, res) => {
+    const merchantId = resolveMerchantId(req);
+    if (!merchantId) return res.status(404).json({ error: 'MERCHANT_NOT_FOUND' });
+
+    const serviceId = req.params.id;
+    const existing = db
+      .prepare('SELECT id, title, service_code FROM services WHERE id = ? AND merchant_id = ?')
+      .get(serviceId, merchantId) as { id: string; title: string; service_code: string } | undefined;
+    if (!existing) return res.status(404).json({ error: 'SERVICE_NOT_FOUND' });
+
+    const refRow = db
+      .prepare("SELECT COUNT(*) as cnt FROM order_items WHERE item_type = 'SERVICE' AND item_id = ?")
+      .get(serviceId) as { cnt: number };
+
+    if (Number(refRow?.cnt || 0) > 0) {
+      db.prepare("UPDATE services SET is_active = 0, updated_at = datetime('now') WHERE id = ? AND merchant_id = ?").run(
+        serviceId,
+        merchantId
+      );
+      writeAuditLog(db, {
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+        action: 'SERVICE_ARCHIVED',
+        entityType: 'service',
+        entityId: serviceId,
+        natureOfChange: `Archived service "${existing.title}" (${existing.service_code}) because historical orders exist`,
+        metadata: { referencedOrders: Number(refRow?.cnt || 0) },
+        ipAddress: req.ip,
+      });
+      return res.json({
+        deleted: false,
+        archived: true,
+        serviceId,
+        message: 'Service has historical orders and was archived (hidden from the public marketplace) to preserve receipt records.',
+      });
+    }
+
+    const tx = db.transaction(() => {
+      db.prepare('DELETE FROM services WHERE id = ? AND merchant_id = ?').run(serviceId, merchantId);
+      writeAuditLog(db, {
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+        action: 'SERVICE_DELETED',
+        entityType: 'service',
+        entityId: serviceId,
+        natureOfChange: `Deleted service "${existing.title}" (${existing.service_code})`,
+        metadata: { serviceCode: existing.service_code },
+        ipAddress: req.ip,
+      });
+    });
+    tx();
+    return res.json({ deleted: true, archived: false, serviceId });
+  });
+
+  router.patch('/orders/:orderId/fulfill', (req, res) => {
+    const merchantId = resolveMerchantId(req);
+    if (!merchantId) return res.status(404).json({ error: 'MERCHANT_NOT_FOUND' });
+
+    const orderId = req.params.orderId;
+    const parsed = z
+      .object({
+        fulfillmentNote: z.string().trim().max(400).optional(),
+        trackingReference: z.string().trim().max(120).optional(),
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) return res.status(400).json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() });
+
+    const order = db
+      .prepare('SELECT id, order_reference, status, buyer_user_id, buyer_email FROM orders WHERE id = ? AND merchant_id = ?')
+      .get(orderId, merchantId) as
+      | { id: string; order_reference: string; status: string; buyer_user_id: string | null; buyer_email: string }
+      | undefined;
+    if (!order) return res.status(404).json({ error: 'ORDER_NOT_FOUND' });
+
+    if (order.status === 'FULFILLED') {
+      return res.json({ fulfilled: true, idempotent: true, orderId, status: 'FULFILLED' });
+    }
+    if (order.status !== 'PAID') {
+      return res.status(409).json({
+        error: 'ORDER_NOT_PAID',
+        message: 'Only server-verified PAID orders can be marked as fulfilled.',
+      });
+    }
+
+    const note = parsed.data.fulfillmentNote || '';
+    const tracking = parsed.data.trackingReference || '';
+    const summaryParts = [
+      `Order ${order.order_reference} marked fulfilled by merchant`,
+      tracking ? `Tracking: ${tracking}` : '',
+      note ? `Note: ${note}` : '',
+    ].filter(Boolean);
+
+    const tx = db.transaction(() => {
+      db.prepare("UPDATE orders SET status = 'FULFILLED', updated_at = datetime('now') WHERE id = ? AND merchant_id = ?").run(
+        orderId,
+        merchantId
+      );
+      writeAuditLog(db, {
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+        action: 'ORDER_FULFILLED',
+        entityType: 'order',
+        entityId: orderId,
+        natureOfChange: summaryParts.join(' · '),
+        metadata: {
+          orderReference: order.order_reference,
+          trackingReference: tracking || null,
+          fulfillmentNote: note || null,
+        },
+        ipAddress: req.ip,
+      });
+      if (order.buyer_user_id) {
+        const notifBody = [
+          `Your order ${order.order_reference} has been marked as fulfilled by the merchant.`,
+          tracking ? `Tracking reference: ${tracking}.` : '',
+          note ? `Seller note: ${note}` : '',
+        ]
+          .filter(Boolean)
+          .join(' ');
+        db.prepare("INSERT INTO notifications (id, user_id, category, title, body) VALUES (?, ?, 'ORDER', ?, ?)").run(
+          `ntf_${crypto.randomUUID().replace(/-/g, '')}`,
+          order.buyer_user_id,
+          `Order Fulfilled — ${order.order_reference}`,
+          notifBody
+        );
+      }
+    });
+    tx();
+    return res.json({
+      fulfilled: true,
+      orderId,
+      orderReference: order.order_reference,
+      status: 'FULFILLED',
+    });
+  });
+
   router.post('/subscription', (req, res) => {
     const merchantId = resolveMerchantId(req);
     if (!merchantId) return res.status(404).json({ error: 'MERCHANT_NOT_FOUND' });

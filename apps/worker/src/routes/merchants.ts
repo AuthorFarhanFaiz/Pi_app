@@ -1195,6 +1195,213 @@ export function createMerchantsRoutes(
     });
   });
 
+  app.delete('/products/:id', async (c) => {
+    const auth = c.get('auth')!;
+    const merchantId = auth.merchantId;
+    if (!merchantId) return c.json({ error: 'MERCHANT_NOT_FOUND' }, 404);
+
+    const productId = c.req.param('id');
+    const db = c.env.DB;
+    const existing = await db
+      .prepare('SELECT id, title, sku FROM products WHERE id = ? AND merchant_id = ?')
+      .bind(productId, merchantId)
+      .first<{ id: string; title: string; sku: string }>();
+    if (!existing) return c.json({ error: 'PRODUCT_NOT_FOUND' }, 404);
+
+    const refRow = await db
+      .prepare("SELECT COUNT(*) as cnt FROM order_items WHERE item_type = 'PRODUCT' AND item_id = ?")
+      .bind(productId)
+      .first<{ cnt: number }>();
+
+    if (Number(refRow?.cnt || 0) > 0) {
+      const auditStmt = await buildAuditInsertStatement(db, {
+        actorUserId: auth.userId,
+        actorRole: auth.role,
+        action: 'PRODUCT_ARCHIVED',
+        entityType: 'product',
+        entityId: productId,
+        natureOfChange: `Archived product "${existing.title}" (${existing.sku}) because historical orders exist`,
+        metadata: { referencedOrders: Number(refRow?.cnt || 0) },
+        ipAddress: getClientIp(c.req.raw.headers),
+      });
+      await db.batch([
+        db
+          .prepare("UPDATE products SET is_active = 0, updated_at = datetime('now') WHERE id = ? AND merchant_id = ?")
+          .bind(productId, merchantId),
+        auditStmt.statement,
+      ]);
+      return c.json({
+        deleted: false,
+        archived: true,
+        productId,
+        message: 'Listing has historical orders and was archived (hidden from the public marketplace) to preserve receipt records.',
+      });
+    }
+
+    const auditStmt = await buildAuditInsertStatement(db, {
+      actorUserId: auth.userId,
+      actorRole: auth.role,
+      action: 'PRODUCT_DELETED',
+      entityType: 'product',
+      entityId: productId,
+      natureOfChange: `Deleted product "${existing.title}" (${existing.sku})`,
+      metadata: { sku: existing.sku },
+      ipAddress: getClientIp(c.req.raw.headers),
+    });
+    await db.batch([
+      db.prepare('DELETE FROM inventory WHERE product_id = ?').bind(productId),
+      db.prepare('DELETE FROM products WHERE id = ? AND merchant_id = ?').bind(productId, merchantId),
+      auditStmt.statement,
+    ]);
+    return c.json({ deleted: true, archived: false, productId });
+  });
+
+  app.delete('/services/:id', async (c) => {
+    const auth = c.get('auth')!;
+    const merchantId = auth.merchantId;
+    if (!merchantId) return c.json({ error: 'MERCHANT_NOT_FOUND' }, 404);
+
+    const serviceId = c.req.param('id');
+    const db = c.env.DB;
+    const existing = await db
+      .prepare('SELECT id, title, service_code FROM services WHERE id = ? AND merchant_id = ?')
+      .bind(serviceId, merchantId)
+      .first<{ id: string; title: string; service_code: string }>();
+    if (!existing) return c.json({ error: 'SERVICE_NOT_FOUND' }, 404);
+
+    const refRow = await db
+      .prepare("SELECT COUNT(*) as cnt FROM order_items WHERE item_type = 'SERVICE' AND item_id = ?")
+      .bind(serviceId)
+      .first<{ cnt: number }>();
+
+    if (Number(refRow?.cnt || 0) > 0) {
+      const auditStmt = await buildAuditInsertStatement(db, {
+        actorUserId: auth.userId,
+        actorRole: auth.role,
+        action: 'SERVICE_ARCHIVED',
+        entityType: 'service',
+        entityId: serviceId,
+        natureOfChange: `Archived service "${existing.title}" (${existing.service_code}) because historical orders exist`,
+        metadata: { referencedOrders: Number(refRow?.cnt || 0) },
+        ipAddress: getClientIp(c.req.raw.headers),
+      });
+      await db.batch([
+        db
+          .prepare("UPDATE services SET is_active = 0, updated_at = datetime('now') WHERE id = ? AND merchant_id = ?")
+          .bind(serviceId, merchantId),
+        auditStmt.statement,
+      ]);
+      return c.json({
+        deleted: false,
+        archived: true,
+        serviceId,
+        message: 'Service has historical orders and was archived (hidden from the public marketplace) to preserve receipt records.',
+      });
+    }
+
+    const auditStmt = await buildAuditInsertStatement(db, {
+      actorUserId: auth.userId,
+      actorRole: auth.role,
+      action: 'SERVICE_DELETED',
+      entityType: 'service',
+      entityId: serviceId,
+      natureOfChange: `Deleted service "${existing.title}" (${existing.service_code})`,
+      metadata: { serviceCode: existing.service_code },
+      ipAddress: getClientIp(c.req.raw.headers),
+    });
+    await db.batch([
+      db.prepare('DELETE FROM services WHERE id = ? AND merchant_id = ?').bind(serviceId, merchantId),
+      auditStmt.statement,
+    ]);
+    return c.json({ deleted: true, archived: false, serviceId });
+  });
+
+  app.patch('/orders/:orderId/fulfill', async (c) => {
+    const auth = c.get('auth')!;
+    const merchantId = auth.merchantId;
+    if (!merchantId) return c.json({ error: 'MERCHANT_NOT_FOUND' }, 404);
+
+    const orderId = c.req.param('orderId');
+    const body = await c.req.json().catch(() => ({}));
+    const parsed = z
+      .object({
+        fulfillmentNote: z.string().trim().max(400).optional(),
+        trackingReference: z.string().trim().max(120).optional(),
+      })
+      .safeParse(body ?? {});
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+
+    const db = c.env.DB;
+    const order = await db
+      .prepare('SELECT id, order_reference, status, buyer_user_id, buyer_email FROM orders WHERE id = ? AND merchant_id = ?')
+      .bind(orderId, merchantId)
+      .first<{ id: string; order_reference: string; status: string; buyer_user_id: string | null; buyer_email: string }>();
+    if (!order) return c.json({ error: 'ORDER_NOT_FOUND' }, 404);
+
+    if (order.status === 'FULFILLED') {
+      return c.json({ fulfilled: true, idempotent: true, orderId, status: 'FULFILLED' });
+    }
+    if (order.status !== 'PAID') {
+      return c.json(
+        { error: 'ORDER_NOT_PAID', message: 'Only server-verified PAID orders can be marked as fulfilled.' },
+        409
+      );
+    }
+
+    const note = parsed.data.fulfillmentNote || '';
+    const tracking = parsed.data.trackingReference || '';
+    const summaryParts = [
+      `Order ${order.order_reference} marked fulfilled by merchant`,
+      tracking ? `Tracking: ${tracking}` : '',
+      note ? `Note: ${note}` : '',
+    ].filter(Boolean);
+
+    const auditStmt = await buildAuditInsertStatement(db, {
+      actorUserId: auth.userId,
+      actorRole: auth.role,
+      action: 'ORDER_FULFILLED',
+      entityType: 'order',
+      entityId: orderId,
+      natureOfChange: summaryParts.join(' · '),
+      metadata: {
+        orderReference: order.order_reference,
+        trackingReference: tracking || null,
+        fulfillmentNote: note || null,
+      },
+      ipAddress: getClientIp(c.req.raw.headers),
+    });
+
+    const stmts: D1PreparedStatement[] = [
+      db
+        .prepare("UPDATE orders SET status = 'FULFILLED', updated_at = datetime('now') WHERE id = ? AND merchant_id = ?")
+        .bind(orderId, merchantId),
+      auditStmt.statement,
+    ];
+
+    if (order.buyer_user_id) {
+      const notifBody = [
+        `Your order ${order.order_reference} has been marked as fulfilled by the merchant.`,
+        tracking ? `Tracking reference: ${tracking}.` : '',
+        note ? `Seller note: ${note}` : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+      stmts.push(
+        db
+          .prepare("INSERT INTO notifications (id, user_id, category, title, body) VALUES (?, ?, 'ORDER', ?, ?)")
+          .bind(generateId('ntf'), order.buyer_user_id, `Order Fulfilled — ${order.order_reference}`, notifBody)
+      );
+    }
+
+    await db.batch(stmts);
+    return c.json({
+      fulfilled: true,
+      orderId,
+      orderReference: order.order_reference,
+      status: 'FULFILLED',
+    });
+  });
+
   app.post('/subscription', async (c) => {
     const auth = c.get('auth')!;
     const merchantId = auth.merchantId;

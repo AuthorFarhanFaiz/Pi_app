@@ -76,6 +76,7 @@ interface MerchantListingSummary {
   discount_bps?: number;
   billing_unit?: 'FIXED' | 'HOURLY' | 'MILESTONE';
   delivery_days?: number;
+  image_url?: string | null;
   is_active?: number;
 }
 
@@ -168,6 +169,7 @@ export function MerchantDashboardPage({
   const [prodStock, setProdStock] = useState(10);
   const [prodDiscountPct, setProdDiscountPct] = useState('0');
   const [listingRegions, setListingRegions] = useState('GLOBAL');
+  const [listingImageUrl, setListingImageUrl] = useState('');
   const [srvCode, setSrvCode] = useState('');
   const [srvTitle, setSrvTitle] = useState('');
   const [srvDesc, setSrvDesc] = useState('');
@@ -175,7 +177,7 @@ export function MerchantDashboardPage({
   const [srvBillingUnit, setSrvBillingUnit] = useState<'FIXED' | 'HOURLY' | 'MILESTONE'>('FIXED');
   const [srvDeliveryDays, setSrvDeliveryDays] = useState(5);
 
-  // Inline listing edit state
+  // Inline listing edit & order fulfillment state
   const [editingListingId, setEditingListingId] = useState<string | null>(null);
   const [editListingType, setEditListingType] = useState<'PRODUCT' | 'SERVICE'>('PRODUCT');
   const [editTitle, setEditTitle] = useState('');
@@ -184,7 +186,11 @@ export function MerchantDashboardPage({
   const [editStock, setEditStock] = useState(0);
   const [editBillingUnit, setEditBillingUnit] = useState<'FIXED' | 'HOURLY' | 'MILESTONE'>('FIXED');
   const [editDeliveryDays, setEditDeliveryDays] = useState(5);
+  const [editImageUrl, setEditImageUrl] = useState('');
   const [editBusy, setEditBusy] = useState(false);
+  const [fulfillTracking, setFulfillTracking] = useState<Record<string, string>>({});
+  const [fulfillNotes, setFulfillNotes] = useState<Record<string, string>>({});
+  const [fulfillBusyId, setFulfillBusyId] = useState('');
 
   // API key & Webhook
   const [keyLabel, setKeyLabel] = useState('WooCommerce Production Key');
@@ -482,12 +488,14 @@ export function MerchantDashboardPage({
           stock: prodStock,
           discountBps,
           deliveryRegions: parseRegionsArray(listingRegions),
+          imageUrl: listingImageUrl.trim() || undefined,
         }),
       });
       setSku('');
       setProdTitle('');
       setProdDesc('');
       setProdDiscountPct('0');
+      setListingImageUrl('');
       setNotice('Product published to the marketplace.');
       await loadDashboard();
     } catch (e) {
@@ -511,11 +519,13 @@ export function MerchantDashboardPage({
           billingUnit: srvBillingUnit,
           deliveryDays: srvDeliveryDays,
           deliveryRegions: parseRegionsArray(listingRegions),
+          imageUrl: listingImageUrl.trim() || undefined,
         }),
       });
       setSrvCode('');
       setSrvTitle('');
       setSrvDesc('');
+      setListingImageUrl('');
       setNotice('Service published to the marketplace.');
       await loadDashboard();
     } catch (e) {
@@ -935,6 +945,7 @@ export function MerchantDashboardPage({
     setEditStock(l.quantity_available ?? 0);
     setEditBillingUnit(l.billing_unit || 'FIXED');
     setEditDeliveryDays(l.delivery_days ?? 5);
+    setEditImageUrl(l.image_url || '');
   };
 
   const handleSaveEditListing = async (e: React.FormEvent) => {
@@ -952,6 +963,7 @@ export function MerchantDashboardPage({
             description: editDesc.trim(),
             pricePi: editPricePi,
             stock: Math.max(0, Number(editStock) || 0),
+            imageUrl: editImageUrl.trim(),
           }),
         });
       } else {
@@ -963,6 +975,7 @@ export function MerchantDashboardPage({
             ratePi: editPricePi,
             billingUnit: editBillingUnit,
             deliveryDays: Math.max(1, Number(editDeliveryDays) || 1),
+            imageUrl: editImageUrl.trim(),
           }),
         });
       }
@@ -993,6 +1006,58 @@ export function MerchantDashboardPage({
       await loadDashboard();
     } catch (err) {
       setError(formatUserError(err));
+    }
+  };
+
+  const requestDeleteListing = (l: MerchantListingSummary) => {
+    setConfirmState({
+      open: true,
+      title: `Delete "${l.title}"?`,
+      message:
+        'Listings with no past orders are removed permanently. Listings referenced by historical orders are safely archived (hidden from the marketplace) to preserve buyer receipts.',
+      confirmLabel: 'Delete Listing',
+      danger: true,
+      action: async () => {
+        setError('');
+        setNotice('');
+        const endpoint =
+          l.listingType === 'PRODUCT'
+            ? `/api/v1/merchants/products/${encodeURIComponent(l.id)}`
+            : `/api/v1/merchants/services/${encodeURIComponent(l.id)}`;
+        const res = await apiRequest<{ deleted: boolean; archived: boolean; message?: string }>(endpoint, {
+          method: 'DELETE',
+        });
+        if (editingListingId === l.id) setEditingListingId(null);
+        setNotice(
+          res.archived
+            ? res.message || `"${l.title}" archived to preserve historical order records.`
+            : `"${l.title}" deleted from your catalog.`
+        );
+        await loadDashboard();
+      },
+    });
+  };
+
+  const handleFulfillOrder = async (orderId: string, orderReference: string) => {
+    setError('');
+    setNotice('');
+    setFulfillBusyId(orderId);
+    try {
+      await apiRequest(`/api/v1/merchants/orders/${encodeURIComponent(orderId)}/fulfill`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          trackingReference: (fulfillTracking[orderId] || '').trim() || undefined,
+          fulfillmentNote: (fulfillNotes[orderId] || '').trim() || undefined,
+        }),
+      });
+      setNotice(`Order ${orderReference} marked as fulfilled and buyer notified.`);
+      setFulfillTracking((prev) => ({ ...prev, [orderId]: '' }));
+      setFulfillNotes((prev) => ({ ...prev, [orderId]: '' }));
+      await loadDashboard();
+    } catch (err) {
+      setError(formatUserError(err));
+    } finally {
+      setFulfillBusyId('');
     }
   };
 
@@ -1766,6 +1831,16 @@ export function MerchantDashboardPage({
                           className={`${inputClass} font-mono`}
                         />
                       </label>
+                      <label className="block space-y-1.5 text-xs text-ink-2 md:col-span-2">
+                        <span>Listing Image URL (optional, https://...)</span>
+                        <input
+                          type="url"
+                          value={listingImageUrl}
+                          onChange={(e) => setListingImageUrl(e.target.value)}
+                          placeholder="https://example.com/images/product.jpg"
+                          className={inputClass}
+                        />
+                      </label>
                     </div>
                     <label className="block space-y-1.5 text-xs text-ink-2">
                       <span>Product Description &amp; Fulfillment Details (min 10 chars)</span>
@@ -1864,6 +1939,16 @@ export function MerchantDashboardPage({
                           className={`${inputClass} font-mono`}
                         />
                       </label>
+                      <label className="block space-y-1.5 text-xs text-ink-2 md:col-span-2">
+                        <span>Service Cover Image URL (optional, https://...)</span>
+                        <input
+                          type="url"
+                          value={listingImageUrl}
+                          onChange={(e) => setListingImageUrl(e.target.value)}
+                          placeholder="https://example.com/images/service-cover.jpg"
+                          className={inputClass}
+                        />
+                      </label>
                     </div>
                     <label className="block space-y-1.5 text-xs text-ink-2">
                       <span>Scope &amp; Deliverables (min 10 chars)</span>
@@ -1937,6 +2022,15 @@ export function MerchantDashboardPage({
                                 onClick={() => void handleToggleListingActive(l)}
                               >
                                 {isActive ? 'Pause' : 'Reactivate'}
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="danger"
+                                size="sm"
+                                onClick={() => requestDeleteListing(l)}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                                Delete
                               </Button>
                             </div>
                           </div>
@@ -2013,6 +2107,16 @@ export function MerchantDashboardPage({
                                 )}
                               </div>
                               <label className="block space-y-1 text-xs text-ink-2">
+                                <span>Image URL (optional, https://...)</span>
+                                <input
+                                  type="url"
+                                  value={editImageUrl}
+                                  onChange={(e) => setEditImageUrl(e.target.value)}
+                                  placeholder="https://example.com/images/listing.jpg"
+                                  className={inputClass}
+                                />
+                              </label>
+                              <label className="block space-y-1 text-xs text-ink-2">
                                 <span>Description (min 10 chars)</span>
                                 <textarea
                                   required
@@ -2056,20 +2160,45 @@ export function MerchantDashboardPage({
                 ) : (
                   <>
                     <div className="md:hidden space-y-2.5">
-                      {recentOrders.map((o) => (
-                        <div key={String(o.id)} className="rounded-md border border-subtle bg-surface-alt p-3 text-xs space-y-1">
-                          <div className="flex items-center justify-between font-mono">
-                            <span className="text-ink">
-                              <PrivacyMask>{String(o.order_reference)}</PrivacyMask>
-                            </span>
-                            <StatusText tone={o.status === 'PAID' ? 'good' : 'gold'}>
-                              {humanizeStatus(o.status)}
-                            </StatusText>
+                      {recentOrders.map((o) => {
+                        const oid = String(o.id);
+                        const oRef = String(o.order_reference);
+                        const isPaid = String(o.status) === 'PAID';
+                        const isFulfilled = String(o.status) === 'FULFILLED';
+                        return (
+                          <div key={oid} className="rounded-md border border-subtle bg-surface-alt p-3 text-xs space-y-2">
+                            <div className="flex items-center justify-between font-mono">
+                              <span className="text-ink">
+                                <PrivacyMask>{oRef}</PrivacyMask>
+                              </span>
+                              <StatusText tone={isPaid || isFulfilled ? 'good' : 'gold'}>
+                                {humanizeStatus(o.status)}
+                              </StatusText>
+                            </div>
+                            <div className="text-ink-2 truncate">{String(o.buyer_email)}</div>
+                            <div className="text-ink-muted">Payment: {humanizeStatus(o.payment_status || 'UNPAID')}</div>
+                            {isPaid && (
+                              <div className="space-y-2 border-t border-subtle pt-2">
+                                <input
+                                  placeholder="Tracking ref (optional)"
+                                  value={fulfillTracking[oid] || ''}
+                                  onChange={(e) => setFulfillTracking((prev) => ({ ...prev, [oid]: e.target.value }))}
+                                  className="w-full min-h-[36px] rounded border border-strong bg-surface px-2.5 py-1 text-xs text-ink"
+                                />
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  disabled={fulfillBusyId === oid}
+                                  onClick={() => void handleFulfillOrder(oid, oRef)}
+                                  className="w-full"
+                                >
+                                  {fulfillBusyId === oid ? 'Marking Fulfilled...' : 'Mark Order Fulfilled'}
+                                </Button>
+                              </div>
+                            )}
                           </div>
-                          <div className="text-ink-2 truncate">{String(o.buyer_email)}</div>
-                          <div className="text-ink-muted">Payment: {humanizeStatus(o.payment_status || 'UNPAID')}</div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                     <div className="hidden md:block overflow-x-auto">
                       <table className="w-full text-left text-xs">
@@ -2079,19 +2208,57 @@ export function MerchantDashboardPage({
                             <th className="py-2">Buyer</th>
                             <th className="py-2">Order Status</th>
                             <th className="py-2">Pi Payment</th>
+                            <th className="py-2 text-right">Fulfillment</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-subtle font-mono">
-                          {recentOrders.map((o) => (
-                            <tr key={String(o.id)}>
-                              <td className="py-2.5 text-ink">
-                                <PrivacyMask>{String(o.order_reference)}</PrivacyMask>
-                              </td>
-                              <td className="py-2.5 font-sans text-ink-2">{String(o.buyer_email)}</td>
-                              <td className="py-2.5 text-accent">{humanizeStatus(o.status)}</td>
-                              <td className="py-2.5 text-ink-muted">{humanizeStatus(o.payment_status || 'UNPAID')}</td>
-                            </tr>
-                          ))}
+                          {recentOrders.map((o) => {
+                            const oid = String(o.id);
+                            const oRef = String(o.order_reference);
+                            const isPaid = String(o.status) === 'PAID';
+                            const isFulfilled = String(o.status) === 'FULFILLED';
+                            return (
+                              <tr key={oid}>
+                                <td className="py-2.5 text-ink">
+                                  <PrivacyMask>{oRef}</PrivacyMask>
+                                </td>
+                                <td className="py-2.5 font-sans text-ink-2">{String(o.buyer_email)}</td>
+                                <td className="py-2.5">
+                                  <StatusText tone={isPaid || isFulfilled ? 'good' : 'gold'}>
+                                    {humanizeStatus(o.status)}
+                                  </StatusText>
+                                </td>
+                                <td className="py-2.5 text-ink-muted">{humanizeStatus(o.payment_status || 'UNPAID')}</td>
+                                <td className="py-2.5 font-sans text-right">
+                                  {isPaid ? (
+                                    <div className="inline-flex items-center gap-2">
+                                      <input
+                                        aria-label={`Tracking reference for ${oRef}`}
+                                        placeholder="Tracking / note (optional)"
+                                        value={fulfillTracking[oid] || ''}
+                                        onChange={(e) =>
+                                          setFulfillTracking((prev) => ({ ...prev, [oid]: e.target.value }))
+                                        }
+                                        className="w-40 min-h-[34px] rounded border border-strong bg-surface-alt px-2 py-1 text-xs text-ink"
+                                      />
+                                      <Button
+                                        type="button"
+                                        size="sm"
+                                        disabled={fulfillBusyId === oid}
+                                        onClick={() => void handleFulfillOrder(oid, oRef)}
+                                      >
+                                        {fulfillBusyId === oid ? 'Saving...' : 'Mark Fulfilled'}
+                                      </Button>
+                                    </div>
+                                  ) : isFulfilled ? (
+                                    <span className="text-good font-medium">Fulfilled</span>
+                                  ) : (
+                                    <span className="text-ink-muted">—</span>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>

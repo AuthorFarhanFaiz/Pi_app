@@ -55,7 +55,7 @@ export function createApiApp(options?: AppBuildOptions): { app: Express; db: Dat
           scriptSrc: ["'self'", "'unsafe-inline'", 'https://sdk.minepi.com'],
           styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
           fontSrc: ["'self'", 'https://fonts.gstatic.com'],
-          imgSrc: ["'self'", 'data:', 'blob:'],
+          imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
           connectSrc: [
             "'self'",
             'https://api.minepi.com',
@@ -111,6 +111,8 @@ export function createApiApp(options?: AppBuildOptions): { app: Express; db: Dat
         'X-CSRF-Token',
         'Idempotency-Key',
         'X-Session-Passive',
+        'X-Session-Token',
+        'X-Client-Context',
         'X-Request-Id',
         'X-Guest-Checkout-Token',
       ],

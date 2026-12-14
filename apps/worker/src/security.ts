@@ -30,22 +30,42 @@ export function isHttpsRequest(req: Request): boolean {
   }
 }
 
+export function isEmbeddedWebViewRequest(req: Request): boolean {
+  const ctx = (req.headers.get('x-client-context') || '').trim().toLowerCase();
+  if (ctx === 'pi-webview') return true;
+  const dest = (req.headers.get('sec-fetch-dest') || '').trim().toLowerCase();
+  if (dest === 'iframe') return true;
+  const ua = req.headers.get('user-agent') || '';
+  if (/PiBrowser|PiNet/i.test(ua)) return true;
+  if (/;\s*wv\)/i.test(ua)) return true;
+  if (/iPhone|iPad|iPod/i.test(ua) && /AppleWebKit/i.test(ua) && !/Safari/i.test(ua)) return true;
+  return false;
+}
+
 export function setSessionCookie(
   c: Parameters<AppMiddleware>[0],
   sessionToken: string,
-  isProduction: boolean
+  _isProduction: boolean
 ) {
+  const isHttps = isHttpsRequest(c.req.raw);
   setCookie(c, 'ptc_session', sessionToken, {
     httpOnly: true,
-    sameSite: 'Lax',
-    secure: isProduction && isHttpsRequest(c.req.raw),
+    sameSite: isHttps ? 'None' : 'Lax',
+    secure: isHttps,
+    ...(isHttps ? { partitioned: true } : {}),
     path: '/',
     maxAge: 7 * 24 * 60 * 60,
   });
 }
 
 export function clearSessionCookie(c: Parameters<AppMiddleware>[0]) {
-  deleteCookie(c, 'ptc_session', { path: '/' });
+  const isHttps = isHttpsRequest(c.req.raw);
+  deleteCookie(c, 'ptc_session', {
+    path: '/',
+    secure: isHttps,
+    sameSite: isHttps ? 'None' : 'Lax',
+    ...(isHttps ? { partitioned: true } : {}),
+  });
 }
 
 export function logStructured(level: 'info' | 'warn' | 'error', event: string, data: Record<string, unknown> = {}): void {
@@ -423,7 +443,9 @@ export const attachAuthMiddleware: AppMiddleware = async (c, next) => {
       return;
     }
 
-    const sessionToken = getCookie(c, 'ptc_session');
+    const headerSessionToken = c.req.header('x-session-token')?.trim() || '';
+    const cookieSessionToken = getCookie(c, 'ptc_session');
+    const sessionToken = headerSessionToken || cookieSessionToken;
     if (sessionToken) {
       const tokenHash = await sha256HexAsync(sessionToken);
       const sessionRow = await db

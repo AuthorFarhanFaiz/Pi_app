@@ -135,4 +135,51 @@ describe('SPA Router & Black-Screen Prevention Guards', () => {
       apiMod.setCsrfToken('');
     }
   });
+
+  it('attaches X-Session-Token for embedded WebView sessions, clears it on 401, and preserves it on 503', async () => {
+    const apiMod = await import('../../src/lib/api.ts');
+    let capturedSessionHeader: string | null = null;
+
+    try {
+      apiMod.setCsrfToken('wv-csrf-1');
+      apiMod.setWebViewSessionToken('ptc_ses_webview_regression_token');
+
+      globalThis.fetch = vi.fn().mockImplementation(async (_url, init?: RequestInit) => {
+        capturedSessionHeader = new Headers(init?.headers).get('X-Session-Token');
+        return new Response(JSON.stringify({ authenticated: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      });
+
+      const okRes = await apiMod.apiRequest<{ authenticated: boolean }>('/api/v1/auth/me');
+      expect(okRes.authenticated).toBe(true);
+      expect(capturedSessionHeader).toBe('ptc_ses_webview_regression_token');
+
+      // 503 must preserve the WebView session token
+      globalThis.fetch = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ error: 'AUTH_SERVICE_UNAVAILABLE', message: 'Temporary D1 issue' }), {
+          status: 503,
+          headers: { 'content-type': 'application/json' },
+        })
+      );
+      await expect(apiMod.apiRequest('/api/v1/merchants/dashboard')).rejects.toMatchObject({ status: 503 });
+      expect(apiMod.getWebViewSessionToken()).toBe('ptc_ses_webview_regression_token');
+
+      // 401 UNAUTHORIZED on protected endpoint must clear both CSRF and WebView session tokens
+      globalThis.fetch = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ error: 'UNAUTHORIZED', message: 'Revoked' }), {
+          status: 401,
+          headers: { 'content-type': 'application/json' },
+        })
+      );
+      await expect(apiMod.apiRequest('/api/v1/merchants/dashboard')).rejects.toMatchObject({ status: 401 });
+      expect(apiMod.getWebViewSessionToken()).toBe('');
+      expect(apiMod.getCsrfToken()).toBe('');
+    } finally {
+      apiMod.setWebViewSessionToken('');
+      apiMod.setCsrfToken('');
+    }
+  });
 });
+

@@ -112,9 +112,23 @@ export function AiAssistantPage({
   const liveAiUnavailable = Boolean(status && !status.configured);
 
   const handleSend = async (overrideText?: string) => {
-    if (liveAiUnavailable) return;
     const promptText = (overrideText ?? input).trim();
-    if (!promptText || sending) return;
+    if (!promptText) return;
+    if (liveAiUnavailable) {
+      const searchTerms = promptText
+        .replace(/[^\w\s-]/g, ' ')
+        .split(/\s+/)
+        .filter((w) => w.length >= 4)
+        .slice(0, 3)
+        .join(' ');
+      const effectiveQuery = searchTerms || promptText.slice(0, 40);
+      setSelectedKbCat('all');
+      setKbQuery(effectiveQuery);
+      setKnowledgeModalOpen(true);
+      void loadKnowledgeArticles('all', effectiveQuery);
+      return;
+    }
+    if (sending) return;
     if (!overrideText) setInput('');
     await sendMessage(promptText, { pageContext: effectiveContextPage, languageCode });
   };

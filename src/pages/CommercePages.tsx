@@ -1142,7 +1142,8 @@ export function CheckoutPage({
             pushLog(`Found incomplete payment (${incompletePayment.identifier}); checking server status...`);
             void apiRequest(`/api/v1/payments/${encodeURIComponent(incompletePayment.identifier)}/reconcile`, {
               method: 'POST',
-              headers: checkoutHeaders,
+              headers: { ...checkoutHeaders, 'X-Session-Passive': '1' },
+              body: JSON.stringify({ txid: incompletePayment.transaction?.txid || undefined }),
             }).catch(() => {});
           }
         });

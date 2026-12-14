@@ -85,14 +85,37 @@ export function getWindowPi(): PiSdkInstance | null {
 }
 
 /**
- * Detect whether the app is actually running inside the Pi Browser WebView.
+ * Detect whether the app is running inside Pi Browser, PiNet, or the Pi Developer Sandbox iframe.
  * Checking `Boolean(window.Pi)` alone is unsafe because `<script src="https://sdk.minepi.com/pi-sdk.js">`
- * defines `window.Pi` inside Chrome, Safari, Edge, and Firefox as well.
+ * defines `window.Pi` inside standalone Chrome, Safari, Edge, and Firefox as well.
  */
 export function isPiBrowserEnvironment(): boolean {
   if (typeof navigator === 'undefined') return false;
   const ua = navigator.userAgent || '';
-  return /PiBrowser/i.test(ua);
+  if (/PiBrowser|PiNet/i.test(ua)) return true;
+  if (typeof window !== 'undefined') {
+    let isFramed = false;
+    try {
+      isFramed = window.self !== window.top;
+    } catch {
+      isFramed = true;
+    }
+    if (isFramed) {
+      const ref = typeof document !== 'undefined' ? document.referrer || '' : '';
+      if (/https?:\/\/([^/]*\.)?(minepi\.com|pinet\.com|socialchain\.app)/i.test(ref)) {
+        return true;
+      }
+      const ancestors = (window.location as Location & { ancestorOrigins?: DOMStringList }).ancestorOrigins;
+      if (ancestors && ancestors.length > 0) {
+        for (let i = 0; i < ancestors.length; i += 1) {
+          if (/https?:\/\/([^/]*\.)?(minepi\.com|pinet\.com|socialchain\.app)/i.test(ancestors[i] || '')) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
 }
 
 export async function waitForWindowPi(timeoutMs = 5000): Promise<PiSdkInstance | null> {
@@ -115,6 +138,8 @@ export function buildIncompletePaymentHandler(onLog?: (message: string) => void)
     onLog?.(`Found incomplete payment (${incompletePayment.identifier}); checking server status...`);
     void apiRequest(`/api/v1/payments/${encodeURIComponent(incompletePayment.identifier)}/reconcile`, {
       method: 'POST',
+      headers: { 'X-Session-Passive': '1' },
+      body: JSON.stringify({ txid: incompletePayment.transaction?.txid || undefined }),
     }).catch(() => {});
   };
 }

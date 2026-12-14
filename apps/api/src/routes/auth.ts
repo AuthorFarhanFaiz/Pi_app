@@ -33,10 +33,13 @@ import {
 import QRCode from 'qrcode';
 import { loadRuntimeConfig } from '../config/env.ts';
 import {
+  clearExpressSessionCookie,
   createRateLimiter,
   generateSessionCsrfToken,
   getIdleSessionPolicy,
+  isExpressEmbeddedWebViewRequest,
   requireAuth,
+  setExpressSessionCookie,
   writeAuditLog,
 } from '../middleware/security.ts';
 import { createWebAuthnRouter } from './webauthn.ts';
@@ -263,14 +266,8 @@ export function createAuthRouter(
       req.headers['user-agent'] || null
     );
 
-    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
-    res.cookie('ptc_session', sessionToken, {
-      httpOnly: true,
-      sameSite: 'lax',
-      secure: process.env.NODE_ENV === 'production' && isHttps,
-      path: '/',
-      maxAge: 7 * 24 * 60 * 60 * 1000,
-    });
+    setExpressSessionCookie(req, res, sessionToken);
+    const webviewSessionToken = isExpressEmbeddedWebViewRequest(req) ? sessionToken : undefined;
 
     return res.status(201).json({
       user: {
@@ -290,6 +287,7 @@ export function createAuthRouter(
         merchantId,
       },
       csrfToken,
+      ...(webviewSessionToken ? { webviewSessionToken } : {}),
       idlePolicy: getIdleSessionPolicy(db),
       verificationTokenPreview:
         process.env.NODE_ENV !== 'production' ? verificationToken : undefined,
@@ -466,7 +464,7 @@ export function createAuthRouter(
       });
     }
 
-    res.clearCookie('ptc_session', { path: '/' });
+    clearExpressSessionCookie(req, res);
     return res.json({
       reset: true,
       message: 'Your password has been updated and older sessions have been signed out. Please sign in now.',
@@ -649,14 +647,8 @@ export function createAuthRouter(
       });
     })();
 
-    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
-    res.cookie('ptc_session', sessionToken, {
-      httpOnly: true,
-      sameSite: 'lax',
-      secure: process.env.NODE_ENV === 'production' && isHttps,
-      path: '/',
-      maxAge: 7 * 24 * 60 * 60 * 1000,
-    });
+    setExpressSessionCookie(req, res, sessionToken);
+    const webviewSessionToken = isExpressEmbeddedWebViewRequest(req) ? sessionToken : undefined;
 
     return res.json({
       user: {
@@ -676,6 +668,7 @@ export function createAuthRouter(
         merchantId: user.merchant_id || undefined,
       },
       csrfToken,
+      ...(webviewSessionToken ? { webviewSessionToken } : {}),
       idlePolicy: getIdleSessionPolicy(db),
     });
   });
@@ -763,8 +756,9 @@ export function createAuthRouter(
     const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
     res.cookie('ptc_pi_oauth_state', `${cookiePayload}.${sig}`, {
       httpOnly: true,
-      sameSite: 'lax',
-      secure: cfg.isProduction && isHttps,
+      sameSite: isHttps ? 'none' : 'lax',
+      secure: isHttps,
+      partitioned: isHttps,
       path: '/',
       maxAge: 600_000,
     });
@@ -835,8 +829,9 @@ export function createAuthRouter(
       const rawStateCookie = req.cookies?.ptc_pi_oauth_state as string | undefined;
       res.clearCookie('ptc_pi_oauth_state', {
         httpOnly: true,
-        sameSite: 'lax',
-        secure: cfg.isProduction && isHttps,
+        sameSite: isHttps ? 'none' : 'lax',
+        secure: isHttps,
+        partitioned: isHttps,
         path: '/',
       });
 
@@ -1217,13 +1212,8 @@ export function createAuthRouter(
       });
     })();
 
-    res.cookie('ptc_session', sessionToken, {
-      httpOnly: true,
-      sameSite: 'lax',
-      secure: process.env.NODE_ENV === 'production' && isHttps,
-      path: '/',
-      maxAge: 7 * 24 * 60 * 60 * 1000,
-    });
+    setExpressSessionCookie(req, res, sessionToken);
+    const webviewSessionToken = isExpressEmbeddedWebViewRequest(req) ? sessionToken : undefined;
 
     return res.json({
       user: {
@@ -1246,6 +1236,7 @@ export function createAuthRouter(
         planTier: existing?.plan_tier || undefined,
       },
       csrfToken,
+      ...(webviewSessionToken ? { webviewSessionToken } : {}),
       isNewUser,
       mode: 'signin',
       idlePolicy: getIdleSessionPolicy(db),
@@ -1513,13 +1504,8 @@ export function createAuthRouter(
       });
     })();
 
-    res.cookie('ptc_session', sessionToken, {
-      httpOnly: true,
-      sameSite: 'lax',
-      secure: process.env.NODE_ENV === 'production' && isHttps,
-      path: '/',
-      maxAge: 7 * 24 * 60 * 60 * 1000,
-    });
+    setExpressSessionCookie(req, res, sessionToken);
+    const webviewSessionToken = isExpressEmbeddedWebViewRequest(req) ? sessionToken : undefined;
 
     return res.json({
       user: {
@@ -1542,6 +1528,7 @@ export function createAuthRouter(
         planTier: existing?.plan_tier || undefined,
       },
       csrfToken,
+      ...(webviewSessionToken ? { webviewSessionToken } : {}),
       isNewUser,
       mode: 'signin',
       authMethod: 'pi_sdk',
@@ -1572,7 +1559,7 @@ export function createAuthRouter(
       ipAddress: req.ip,
     });
 
-    res.clearCookie('ptc_session', { path: '/' });
+    clearExpressSessionCookie(req, res);
     return res.json({ loggedOut: true, reason });
   });
 
@@ -1732,7 +1719,7 @@ export function createAuthRouter(
     });
 
     if (targetId === req.auth!.sessionId) {
-      res.clearCookie('ptc_session', { path: '/' });
+      clearExpressSessionCookie(req, res);
     }
     return res.json({ revoked: true, revokedCurrent: targetId === req.auth!.sessionId });
   });
@@ -1748,7 +1735,7 @@ export function createAuthRouter(
       metadata: { revokedCount: info.changes },
       ipAddress: req.ip,
     });
-    res.clearCookie('ptc_session', { path: '/' });
+    clearExpressSessionCookie(req, res);
     return res.json({ loggedOutAll: true, revokedCount: info.changes });
   });
 

@@ -40,6 +40,7 @@ import {
   generateSessionCsrfTokenAsync,
   getClientIp,
   getIdleSessionPolicy,
+  isEmbeddedWebViewRequest,
   isHttpsRequest,
   logStructured,
   requireAuth,
@@ -429,6 +430,7 @@ export function createAuthRoutes(
     await db.batch(statements);
     setSessionCookie(c, sessionToken, cfg.isProduction);
 
+    const webviewSessionToken = isEmbeddedWebViewRequest(c.req.raw) ? sessionToken : undefined;
     return c.json(
       {
         user: {
@@ -448,6 +450,7 @@ export function createAuthRoutes(
           merchantId,
         },
         csrfToken,
+        ...(webviewSessionToken ? { webviewSessionToken } : {}),
         idlePolicy: await getIdleSessionPolicy(db),
         verificationTokenPreview: !cfg.isProduction ? verificationToken : undefined,
       },
@@ -914,6 +917,7 @@ export function createAuthRoutes(
     }
     setSessionCookie(c, sessionToken, cfg.isProduction);
 
+    const webviewSessionToken = isEmbeddedWebViewRequest(c.req.raw) ? sessionToken : undefined;
     return c.json({
       user: {
         id: user.id,
@@ -932,6 +936,7 @@ export function createAuthRoutes(
         merchantId: user.merchant_id || undefined,
       },
       csrfToken,
+      ...(webviewSessionToken ? { webviewSessionToken } : {}),
       idlePolicy: await getIdleSessionPolicy(db),
     });
   });
@@ -1043,10 +1048,12 @@ export function createAuthRoutes(
         : `${state}.${issuedAt}`;
     const sig = await hmacSha256HexAsync(cfg.cookieSecret, cookiePayload);
 
+    const oauthHttps = isHttpsRequest(c.req.raw);
     setCookie(c, 'ptc_pi_oauth_state', `${cookiePayload}.${sig}`, {
       httpOnly: true,
-      sameSite: 'Lax',
-      secure: cfg.isProduction && isHttpsRequest(c.req.raw),
+      sameSite: oauthHttps ? 'None' : 'Lax',
+      secure: oauthHttps,
+      ...(oauthHttps ? { partitioned: true } : {}),
       path: '/',
       maxAge: 600,
     });
@@ -1130,11 +1137,13 @@ export function createAuthRoutes(
       challengeTokenToConsume = parsed.data.mfaChallengeToken;
     } else {
       const rawStateCookie = getCookie(c, 'ptc_pi_oauth_state');
+      const oauthHttps = isHttpsRequest(c.req.raw);
       deleteCookie(c, 'ptc_pi_oauth_state', {
         path: '/',
         httpOnly: true,
-        sameSite: 'Lax',
-        secure: cfg.isProduction && isHttpsRequest(c.req.raw),
+        sameSite: oauthHttps ? 'None' : 'Lax',
+        secure: oauthHttps,
+        ...(oauthHttps ? { partitioned: true } : {}),
       });
 
       const parts = rawStateCookie ? rawStateCookie.split('.') : [];
@@ -1571,6 +1580,7 @@ export function createAuthRoutes(
     }
     setSessionCookie(c, sessionToken, cfg.isProduction);
 
+    const webviewSessionToken = isEmbeddedWebViewRequest(c.req.raw) ? sessionToken : undefined;
     return c.json({
       user: {
         id: userId,
@@ -1592,6 +1602,7 @@ export function createAuthRoutes(
         planTier: existing?.plan_tier || undefined,
       },
       csrfToken,
+      ...(webviewSessionToken ? { webviewSessionToken } : {}),
       isNewUser,
       mode: 'signin',
       idlePolicy: await getIdleSessionPolicy(db),
@@ -1901,6 +1912,7 @@ export function createAuthRoutes(
     }
     setSessionCookie(c, sessionToken, cfg.isProduction);
 
+    const webviewSessionToken = isEmbeddedWebViewRequest(c.req.raw) ? sessionToken : undefined;
     return c.json({
       user: {
         id: userId,
@@ -1922,6 +1934,7 @@ export function createAuthRoutes(
         planTier: existing?.plan_tier || undefined,
       },
       csrfToken,
+      ...(webviewSessionToken ? { webviewSessionToken } : {}),
       isNewUser,
       mode: 'signin',
       authMethod: 'pi_sdk',

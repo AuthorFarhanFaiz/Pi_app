@@ -31,7 +31,15 @@ import {
   StatusText,
 } from '../components/ui';
 import { IdleTimeoutPreferenceControl, type IdlePolicy } from '../components/IdleSessionManager';
-import { apiRequest, ApiError, asArray, setCsrfToken, type AuthUser, type PageRoute } from '../lib/api';
+import {
+  apiRequest,
+  ApiError,
+  asArray,
+  setCsrfToken,
+  setWebViewSessionToken,
+  type AuthUser,
+  type PageRoute,
+} from '../lib/api';
 import { formatUserError, formatWebAuthnBrowserError } from '../lib/errors';
 import { formatDateTime, humanizeRole } from '../lib/format';
 import {
@@ -244,6 +252,7 @@ export function AuthRegisterPage({
       const res = await apiRequest<{
         user: AuthUser;
         csrfToken: string;
+        webviewSessionToken?: string;
         nextStep?: string;
       }>('/api/v1/auth/register', {
         method: 'POST',
@@ -260,6 +269,7 @@ export function AuthRegisterPage({
           supportEmail: accountType === 'MERCHANT' ? supportEmail : undefined,
         }),
       });
+      if (res.webviewSessionToken) setWebViewSessionToken(res.webviewSessionToken);
       setCsrfToken(res.csrfToken);
       onAuthChange(res.user);
       setMessage('Account created. Signing you in...');
@@ -284,7 +294,11 @@ export function AuthRegisterPage({
       const cleaned = loginMfa.trim();
       const digitsOnly = cleaned.replace(/\s+/g, '');
       const isSixDigits = /^\d{6}$/.test(digitsOnly);
-      const res = await apiRequest<{ user: AuthUser; csrfToken: string }>(
+      const res = await apiRequest<{
+        user: AuthUser;
+        csrfToken: string;
+        webviewSessionToken?: string;
+      }>(
         '/api/v1/auth/login',
         {
           method: 'POST',
@@ -296,6 +310,7 @@ export function AuthRegisterPage({
           }),
         }
       );
+      if (res.webviewSessionToken) setWebViewSessionToken(res.webviewSessionToken);
       setCsrfToken(res.csrfToken);
       onAuthChange(res.user);
       setMfaPromptNeeded(false);
@@ -432,7 +447,11 @@ export function AuthRegisterPage({
             setMessage(`Connected Pi Network identity @${authRes.user?.username || 'pioneer'}.`);
             return;
           }
-          const verified = await apiRequest<{ user: AuthUser; csrfToken: string }>(
+          const verified = await apiRequest<{
+            user: AuthUser;
+            csrfToken: string;
+            webviewSessionToken?: string;
+          }>(
             '/api/v1/auth/pi-sdk-login',
             {
               method: 'POST',
@@ -440,6 +459,7 @@ export function AuthRegisterPage({
             }
           );
           if (verified?.user) {
+            if (verified.webviewSessionToken) setWebViewSessionToken(verified.webviewSessionToken);
             setCsrfToken(verified.csrfToken);
             onAuthChange(verified.user);
             if (verified.user.role === 'ADMIN' || verified.user.role === 'SUPER_ADMIN') {
@@ -525,13 +545,18 @@ export function AuthRegisterPage({
       const assertion = await startAuthentication({ optionsJSON: optRes.options });
 
       try {
-        const verified = await apiRequest<{ user: AuthUser; csrfToken: string }>(
+        const verified = await apiRequest<{
+          user: AuthUser;
+          csrfToken: string;
+          webviewSessionToken?: string;
+        }>(
           '/api/v1/auth/webauthn/login/verify',
           {
             method: 'POST',
             body: JSON.stringify({ challengeId: optRes.challengeId, response: assertion }),
           }
         );
+        if (verified.webviewSessionToken) setWebViewSessionToken(verified.webviewSessionToken);
         setCsrfToken(verified.csrfToken);
         onAuthChange(verified.user);
         setMessage('Signed in with biometric passkey.');
@@ -570,7 +595,11 @@ export function AuthRegisterPage({
       const cleaned = passkeyMfaCode.trim();
       const digitsOnly = cleaned.replace(/\s+/g, '');
       const isSixDigits = /^\d{6}$/.test(digitsOnly);
-      const verified = await apiRequest<{ user: AuthUser; csrfToken: string }>(
+      const verified = await apiRequest<{
+        user: AuthUser;
+        csrfToken: string;
+        webviewSessionToken?: string;
+      }>(
         '/api/v1/auth/webauthn/login/verify',
         {
           method: 'POST',
@@ -581,6 +610,7 @@ export function AuthRegisterPage({
           }),
         }
       );
+      if (verified.webviewSessionToken) setWebViewSessionToken(verified.webviewSessionToken);
       setCsrfToken(verified.csrfToken);
       onAuthChange(verified.user);
       setPasskeyMfaToken('');
@@ -607,7 +637,11 @@ export function AuthRegisterPage({
       const cleaned = piSdkMfaCode.trim();
       const digitsOnly = cleaned.replace(/\s+/g, '');
       const isSixDigits = /^\d{6}$/.test(digitsOnly);
-      const verified = await apiRequest<{ user: AuthUser; csrfToken: string }>(
+      const verified = await apiRequest<{
+        user: AuthUser;
+        csrfToken: string;
+        webviewSessionToken?: string;
+      }>(
         '/api/v1/auth/pi-sdk-login',
         {
           method: 'POST',
@@ -618,6 +652,7 @@ export function AuthRegisterPage({
           }),
         }
       );
+      if (verified.webviewSessionToken) setWebViewSessionToken(verified.webviewSessionToken);
       setCsrfToken(verified.csrfToken);
       onAuthChange(verified.user);
       setPiSdkMfaToken('');
@@ -2150,6 +2185,7 @@ export function PiOAuthCallbackPage({
     apiRequest<{
       user?: AuthUser | null;
       csrfToken?: string;
+      webviewSessionToken?: string;
       linked?: boolean;
       mode?: 'signin' | 'link';
     }>('/api/v1/auth/pi-oauth/callback', {
@@ -2157,6 +2193,7 @@ export function PiOAuthCallbackPage({
       body: JSON.stringify({ accessToken, state }),
     })
       .then((res) => {
+        if (res.webviewSessionToken) setWebViewSessionToken(res.webviewSessionToken);
         if (res.csrfToken) setCsrfToken(res.csrfToken);
         if (res.user) onAuthChange(res.user);
         setStatus('success');
@@ -2214,13 +2251,18 @@ export function PiOAuthCallbackPage({
       if (!authRes?.accessToken) {
         throw new Error('Pi Browser authentication did not return an access token.');
       }
-      const res = await apiRequest<{ user?: AuthUser; csrfToken?: string }>(
+      const res = await apiRequest<{
+        user?: AuthUser;
+        csrfToken?: string;
+        webviewSessionToken?: string;
+      }>(
         '/api/v1/auth/pi-sdk-login',
         {
           method: 'POST',
           body: JSON.stringify({ accessToken: authRes.accessToken }),
         }
       );
+      if (res.webviewSessionToken) setWebViewSessionToken(res.webviewSessionToken);
       if (res.csrfToken) setCsrfToken(res.csrfToken);
       if (res.user) onAuthChange(res.user);
       setStatus('success');
@@ -2257,7 +2299,11 @@ export function PiOAuthCallbackPage({
       const digitsOnly = cleaned.replace(/\s+/g, '');
       const isSixDigits = /^\d{6}$/.test(digitsOnly);
       const endpoint = mfaViaSdk ? '/api/v1/auth/pi-sdk-login' : '/api/v1/auth/pi-oauth/callback';
-      const res = await apiRequest<{ user: AuthUser; csrfToken: string }>(
+      const res = await apiRequest<{
+        user: AuthUser;
+        csrfToken: string;
+        webviewSessionToken?: string;
+      }>(
         endpoint,
         {
           method: 'POST',
@@ -2268,6 +2314,7 @@ export function PiOAuthCallbackPage({
           }),
         }
       );
+      if (res.webviewSessionToken) setWebViewSessionToken(res.webviewSessionToken);
       setCsrfToken(res.csrfToken);
       onAuthChange(res.user);
       setStatus('success');

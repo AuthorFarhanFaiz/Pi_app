@@ -27,6 +27,49 @@ declare global {
   }
 }
 
+export function isExpressHttpsRequest(req: Request): boolean {
+  const proto =
+    typeof req.headers['x-forwarded-proto'] === 'string'
+      ? req.headers['x-forwarded-proto'].split(',')[0].trim()
+      : '';
+  if (proto) return proto === 'https';
+  return Boolean(req.secure);
+}
+
+export function isExpressEmbeddedWebViewRequest(req: Request): boolean {
+  const ctx = typeof req.headers['x-client-context'] === 'string' ? req.headers['x-client-context'].trim().toLowerCase() : '';
+  if (ctx === 'pi-webview') return true;
+  const dest = typeof req.headers['sec-fetch-dest'] === 'string' ? req.headers['sec-fetch-dest'].trim().toLowerCase() : '';
+  if (dest === 'iframe') return true;
+  const ua = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '';
+  if (/PiBrowser|PiNet/i.test(ua)) return true;
+  if (/;\s*wv\)/i.test(ua)) return true;
+  if (/iPhone|iPad|iPod/i.test(ua) && /AppleWebKit/i.test(ua) && !/Safari/i.test(ua)) return true;
+  return false;
+}
+
+export function setExpressSessionCookie(req: Request, res: Response, sessionToken: string) {
+  const isHttps = isExpressHttpsRequest(req);
+  res.cookie('ptc_session', sessionToken, {
+    httpOnly: true,
+    sameSite: isHttps ? 'none' : 'lax',
+    secure: isHttps,
+    ...(isHttps ? { partitioned: true } : {}),
+    path: '/',
+    maxAge: 7 * 24 * 60 * 60 * 1000,
+  });
+}
+
+export function clearExpressSessionCookie(req: Request, res: Response) {
+  const isHttps = isExpressHttpsRequest(req);
+  res.clearCookie('ptc_session', {
+    path: '/',
+    secure: isHttps,
+    sameSite: isHttps ? 'none' : 'lax',
+    ...(isHttps ? { partitioned: true } : {}),
+  });
+}
+
 export function requestIdMiddleware(req: Request, res: Response, next: NextFunction) {
   const incoming = typeof req.headers['x-request-id'] === 'string' ? req.headers['x-request-id'].trim() : '';
   const safeId = /^[a-zA-Z0-9_-]{8,64}$/.test(incoming)
@@ -187,8 +230,11 @@ export function attachAuthMiddleware(db: Database.Database) {
         return next();
       }
 
-      // 2. Check HttpOnly session cookie
-      const sessionToken = req.cookies?.ptc_session as string | undefined;
+      // 2. Check WebView X-Session-Token fallback or HttpOnly session cookie
+      const headerSessionToken =
+        typeof req.headers['x-session-token'] === 'string' ? req.headers['x-session-token'].trim() : '';
+      const cookieSessionToken = req.cookies?.ptc_session as string | undefined;
+      const sessionToken = headerSessionToken || cookieSessionToken;
       if (sessionToken) {
         const tokenHash = sha256Hex(sessionToken);
         const sessionRow = db
@@ -248,7 +294,7 @@ export function attachAuthMiddleware(db: Database.Database) {
                 message: cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr),
               });
             }
-            res.clearCookie('ptc_session', { path: '/' });
+            clearExpressSessionCookie(req, res);
             return next();
           }
 

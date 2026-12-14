@@ -922,4 +922,453 @@ describe('TRADE CONNECT PI — Testnet E2E Readiness & Parity Suite', () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it('preserves Pi Browser embedded WebView sessions when cookies are blocked while enforcing CSRF, idle expiry, and logout revocation', async () => {
+    const { sqlite, d1 } = createWorkerD1();
+    const env = makeWorkerEnv(d1);
+    const app = createWorkerApp();
+
+    // Register a merchant account via standard HTTPS request (desktop Chrome — must NOT expose webviewSessionToken)
+    const regDesktop = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/auth/register',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
+        },
+        body: JSON.stringify({
+          email: 'pibrowser.merchant@example.com',
+          password: 'TestnetUser123!',
+          confirmPassword: 'TestnetUser123!',
+          fullName: 'Pi Browser Merchant',
+          accountType: 'MERCHANT',
+          businessName: 'Pi Browser Test Shop',
+        }),
+      },
+      env
+    );
+    expect(regDesktop.status).toBe(201);
+    const desktopSetCookie = regDesktop.headers.get('set-cookie') || '';
+    expect(desktopSetCookie).toContain('ptc_session=');
+    expect(desktopSetCookie).toContain('HttpOnly');
+    expect(desktopSetCookie).toContain('Secure');
+    expect(desktopSetCookie).toContain('SameSite=None');
+    expect(desktopSetCookie).toContain('Partitioned');
+    expect(desktopSetCookie).toContain('Path=/');
+    expect(desktopSetCookie).toContain('Max-Age=604800');
+
+    const desktopBody = (await regDesktop.json()) as {
+      user: { id: string };
+      webviewSessionToken?: string;
+    };
+    expect(desktopBody.webviewSessionToken).toBeUndefined();
+
+    // Now sign in from Pi Browser / embedded cross-site iframe context
+    const piLogin = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/auth/login',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': 'Mozilla/5.0 (Linux; Android 14; Pixel 8; wv) AppleWebKit/537.36 PiBrowser/1.9',
+          'X-Client-Context': 'pi-webview',
+          'Sec-Fetch-Dest': 'iframe',
+        },
+        body: JSON.stringify({
+          email: 'pibrowser.merchant@example.com',
+          password: 'TestnetUser123!',
+        }),
+      },
+      env
+    );
+    expect(piLogin.status).toBe(200);
+    const piLoginSetCookie = piLogin.headers.get('set-cookie') || '';
+    expect(piLoginSetCookie).toContain('SameSite=None');
+    expect(piLoginSetCookie).toContain('Secure');
+    expect(piLoginSetCookie).toContain('Partitioned');
+
+    const piLoginBody = (await piLogin.json()) as {
+      csrfToken: string;
+      webviewSessionToken?: string;
+      user: { id: string; role: string };
+    };
+    expect(piLoginBody.webviewSessionToken).toMatch(/^[a-f0-9]{64}$/);
+    const wvToken = piLoginBody.webviewSessionToken!;
+
+    // Simulate Pi Browser / iOS WKWebView completely dropping the Cookie header on follow-up requests
+    const meNoCookie = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/auth/me',
+      {
+        headers: {
+          'X-Session-Token': wvToken,
+          'X-Client-Context': 'pi-webview',
+        },
+      },
+      env
+    );
+    expect(meNoCookie.status).toBe(200);
+    const meBody = (await meNoCookie.json()) as { authenticated: boolean; user?: { id: string; role: string } };
+    expect(meBody.authenticated).toBe(true);
+    expect(meBody.user?.id).toBe(desktopBody.user.id);
+    expect(meBody.user?.role).toBe('MERCHANT');
+
+    // Merchant Portal dashboard MUST stay authenticated without a Cookie header
+    const dashNoCookie = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/merchants/dashboard',
+      {
+        headers: {
+          'X-Session-Token': wvToken,
+          'X-Client-Context': 'pi-webview',
+        },
+      },
+      env
+    );
+    expect(dashNoCookie.status).toBe(200);
+
+    // State-changing POST via X-Session-Token MUST still require X-CSRF-Token
+    const csrfMissingRes = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/merchants/stores',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Session-Token': wvToken,
+        },
+        body: JSON.stringify({
+          storeName: 'CSRF Blocked Store',
+          platform: 'WOOCOMMERCE',
+          storeUrl: 'https://blocked.example.com',
+        }),
+      },
+      env
+    );
+    expect(csrfMissingRes.status).toBe(403);
+    expect(((await csrfMissingRes.json()) as { error: string }).error).toBe('CSRF_VALIDATION_FAILED');
+
+    // State-changing POST succeeds with X-Session-Token + X-CSRF-Token (no Cookie header)
+    const storeCreateRes = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/merchants/stores',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Session-Token': wvToken,
+          'X-CSRF-Token': piLoginBody.csrfToken,
+        },
+        body: JSON.stringify({
+          storeName: 'Pi Browser Verified Store',
+          platform: 'WOOCOMMERCE',
+          storeUrl: 'https://pi-verified.example.com',
+        }),
+      },
+      env
+    );
+    expect(storeCreateRes.status).toBe(201);
+
+    // Logout via X-Session-Token + X-CSRF-Token revokes the session immediately and emits matching clear cookie attributes
+    const logoutRes = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/auth/logout',
+      {
+        method: 'POST',
+        headers: {
+          'X-Session-Token': wvToken,
+          'X-CSRF-Token': piLoginBody.csrfToken,
+        },
+      },
+      env
+    );
+    expect(logoutRes.status).toBe(200);
+    const clearCookieHeader = logoutRes.headers.get('set-cookie') || '';
+    expect(clearCookieHeader).toContain('ptc_session=');
+    expect(clearCookieHeader).toContain('SameSite=None');
+    expect(clearCookieHeader).toContain('Secure');
+    expect(clearCookieHeader).toContain('Partitioned');
+
+    const dashAfterLogout = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/merchants/dashboard',
+      { headers: { 'X-Session-Token': wvToken } },
+      env
+    );
+    expect(dashAfterLogout.status).toBe(401);
+
+    // Idle timeout enforcement STILL applies to X-Session-Token sessions
+    const piLogin2 = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/auth/login',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Client-Context': 'pi-webview',
+        },
+        body: JSON.stringify({
+          email: 'pibrowser.merchant@example.com',
+          password: 'TestnetUser123!',
+        }),
+      },
+      env
+    );
+    expect(piLogin2.status).toBe(200);
+    const { webviewSessionToken: wvToken2 } = (await piLogin2.json()) as { webviewSessionToken: string };
+    sqlite
+      .prepare("UPDATE sessions SET last_activity_at = datetime('now', '-25 minutes') WHERE user_id = ?")
+      .run(desktopBody.user.id);
+
+    const idleExpiredRes = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/merchants/dashboard',
+      { headers: { 'X-Session-Token': wvToken2 } },
+      env
+    );
+    expect(idleExpiredRes.status).toBe(401);
+    expect(((await idleExpiredRes.json()) as { error: string }).error).toBe('SESSION_IDLE_EXPIRED');
+
+    sqlite.close();
+
+    // Express API parity check for WebView fallback + CSRF + logout
+    const db = openConfiguredDatabase(':memory:');
+    const { app: expressApp } = createApiApp({ db });
+    await withExpressServer(expressApp, async (baseUrl) => {
+      const expReg = await fetch(`${baseUrl}/api/v1/auth/register`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Client-Context': 'pi-webview',
+        },
+        body: JSON.stringify({
+          email: 'express.pibrowser@example.com',
+          password: 'TestnetUser123!',
+          confirmPassword: 'TestnetUser123!',
+          fullName: 'Express Pi Browser Merchant',
+          accountType: 'MERCHANT',
+          businessName: 'Express Pi Shop',
+        }),
+      });
+      expect(expReg.status).toBe(201);
+      const expBody = (await expReg.json()) as { csrfToken: string; webviewSessionToken?: string };
+      expect(expBody.webviewSessionToken).toMatch(/^[a-f0-9]{64}$/);
+
+      const expMe = await fetch(`${baseUrl}/api/v1/auth/me`, {
+        headers: { 'X-Session-Token': expBody.webviewSessionToken! },
+      });
+      expect(expMe.status).toBe(200);
+      expect(((await expMe.json()) as { authenticated: boolean }).authenticated).toBe(true);
+
+      const expLogout = await fetch(`${baseUrl}/api/v1/auth/logout`, {
+        method: 'POST',
+        headers: {
+          'X-Session-Token': expBody.webviewSessionToken!,
+          'X-CSRF-Token': expBody.csrfToken,
+        },
+      });
+      expect(expLogout.status).toBe(200);
+
+      const expAfterLogout = await fetch(`${baseUrl}/api/v1/merchants/dashboard`, {
+        headers: { 'X-Session-Token': expBody.webviewSessionToken! },
+      });
+      expect(expAfterLogout.status).toBe(401);
+    });
+    db.close();
+  });
+
+  it('supports merchant product/service deletion (with historical-order archive protection) and PAID order fulfillment with IDOR isolation on Worker and Express', async () => {
+    const { sqlite, d1 } = createWorkerD1();
+    const env = makeWorkerEnv(d1);
+    const app = createWorkerApp();
+
+    const merchantA = await registerWorkerUser(app, env, sqlite, {
+      email: 'fulfill.a@example.com',
+      role: 'MERCHANT',
+      businessName: 'Merchant A Logistics',
+    });
+    const merchantB = await registerWorkerUser(app, env, sqlite, {
+      email: 'fulfill.b@example.com',
+      role: 'MERCHANT',
+      businessName: 'Merchant B Rival',
+    });
+    const buyer = await registerWorkerUser(app, env, sqlite, {
+      email: 'fulfill.buyer@example.com',
+      role: 'BUYER',
+    });
+
+    // 1. Create an unreferenced product and service -> delete permanently
+    const p1Res = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/merchants/products',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: merchantA.cookie, 'X-CSRF-Token': merchantA.csrf },
+        body: JSON.stringify({
+          sku: 'DEL-01',
+          categoryId: 'cat_electronics',
+          title: 'Temporary Demo Product',
+          description: 'Product created strictly to verify permanent deletion when unreferenced.',
+          pricePi: '5',
+          stock: 3,
+          deliveryRegions: ['GLOBAL'],
+          imageUrl: 'https://testnet.pi-trade-connect.site/assets/demo-product.png',
+        }),
+      },
+      env
+    );
+    expect(p1Res.status).toBe(201);
+    const { productId: p1Id } = (await p1Res.json()) as { productId: string };
+
+    // Cross-merchant delete attempt MUST fail with 404
+    const idorDel = await app.request(
+      `https://testnet.pi-trade-connect.site/api/v1/merchants/products/${p1Id}`,
+      { method: 'DELETE', headers: { Cookie: merchantB.cookie, 'X-CSRF-Token': merchantB.csrf } },
+      env
+    );
+    expect(idorDel.status).toBe(404);
+
+    // Owner deletes unreferenced product permanently
+    const delP1 = await app.request(
+      `https://testnet.pi-trade-connect.site/api/v1/merchants/products/${p1Id}`,
+      { method: 'DELETE', headers: { Cookie: merchantA.cookie, 'X-CSRF-Token': merchantA.csrf } },
+      env
+    );
+    expect(delP1.status).toBe(200);
+    expect(await delP1.json()).toEqual({ deleted: true, archived: false, productId: p1Id });
+    expect(sqlite.prepare('SELECT id FROM products WHERE id = ?').get(p1Id)).toBeUndefined();
+
+    // Service permanent delete
+    const s1Res = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/merchants/services',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: merchantA.cookie, 'X-CSRF-Token': merchantA.csrf },
+        body: JSON.stringify({
+          serviceCode: 'SRV-DEL-01',
+          categoryId: 'cat_services',
+          title: 'Temporary Demo Service',
+          description: 'Service created strictly to verify clean permanent deletion when unreferenced.',
+          ratePi: '12',
+          billingUnit: 'FIXED',
+          deliveryDays: 3,
+          deliveryRegions: ['GLOBAL'],
+        }),
+      },
+      env
+    );
+    expect(s1Res.status).toBe(201);
+    const { serviceId: s1Id } = (await s1Res.json()) as { serviceId: string };
+    const delS1 = await app.request(
+      `https://testnet.pi-trade-connect.site/api/v1/merchants/services/${s1Id}`,
+      { method: 'DELETE', headers: { Cookie: merchantA.cookie, 'X-CSRF-Token': merchantA.csrf } },
+      env
+    );
+    expect(delS1.status).toBe(200);
+    expect(await delS1.json()).toEqual({ deleted: true, archived: false, serviceId: s1Id });
+
+    // 2. Product referenced by an order -> safely archived instead of breaking receipts
+    const p2Res = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/merchants/products',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: merchantA.cookie, 'X-CSRF-Token': merchantA.csrf },
+        body: JSON.stringify({
+          sku: 'ORD-01',
+          categoryId: 'cat_electronics',
+          title: 'Ordered Demo Product',
+          description: 'Product referenced by a buyer order to verify archive protection and fulfillment.',
+          pricePi: '2',
+          stock: 4,
+          deliveryRegions: ['GLOBAL'],
+        }),
+      },
+      env
+    );
+    const { productId: p2Id } = (await p2Res.json()) as { productId: string };
+    const ordRes = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/commerce/orders',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: buyer.cookie, 'X-CSRF-Token': buyer.csrf },
+        body: JSON.stringify({ listingType: 'PRODUCT', listingId: p2Id, quantity: 1 }),
+      },
+      env
+    );
+    expect(ordRes.status).toBe(201);
+    const { order } = (await ordRes.json()) as { order: { id: string; orderReference: string } };
+
+    // Deleting ordered product archives it (is_active = 0) instead of deleting row
+    const archRes = await app.request(
+      `https://testnet.pi-trade-connect.site/api/v1/merchants/products/${p2Id}`,
+      { method: 'DELETE', headers: { Cookie: merchantA.cookie, 'X-CSRF-Token': merchantA.csrf } },
+      env
+    );
+    expect(archRes.status).toBe(200);
+    const archBody = (await archRes.json()) as { deleted: boolean; archived: boolean };
+    expect(archBody.deleted).toBe(false);
+    expect(archBody.archived).toBe(true);
+    const archivedRow = sqlite.prepare('SELECT is_active FROM products WHERE id = ?').get(p2Id) as { is_active: number };
+    expect(archivedRow.is_active).toBe(0);
+
+    // 3. Unpaid order CANNOT be fulfilled (409 ORDER_NOT_PAID)
+    const unpaidFulfill = await app.request(
+      `https://testnet.pi-trade-connect.site/api/v1/merchants/orders/${order.id}/fulfill`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Cookie: merchantA.cookie, 'X-CSRF-Token': merchantA.csrf },
+        body: JSON.stringify({ trackingReference: 'TRK-000' }),
+      },
+      env
+    );
+    expect(unpaidFulfill.status).toBe(409);
+    expect(((await unpaidFulfill.json()) as { error: string }).error).toBe('ORDER_NOT_PAID');
+
+    // Mark order PAID (simulating completed server-verified payment) and verify cross-merchant IDOR + owner fulfillment
+    sqlite.prepare("UPDATE orders SET status = 'PAID' WHERE id = ?").run(order.id);
+    const idorFulfill = await app.request(
+      `https://testnet.pi-trade-connect.site/api/v1/merchants/orders/${order.id}/fulfill`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Cookie: merchantB.cookie, 'X-CSRF-Token': merchantB.csrf },
+        body: JSON.stringify({ trackingReference: 'HIJACK' }),
+      },
+      env
+    );
+    expect(idorFulfill.status).toBe(404);
+
+    const okFulfill = await app.request(
+      `https://testnet.pi-trade-connect.site/api/v1/merchants/orders/${order.id}/fulfill`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Cookie: merchantA.cookie, 'X-CSRF-Token': merchantA.csrf },
+        body: JSON.stringify({ trackingReference: 'DHL-TEST-991', fulfillmentNote: 'Dispatched via Testnet demo.' }),
+      },
+      env
+    );
+    expect(okFulfill.status).toBe(200);
+    expect(await okFulfill.json()).toEqual(
+      expect.objectContaining({ fulfilled: true, orderId: order.id, status: 'FULFILLED' })
+    );
+
+    // Buyer receives ORDER fulfillment notification
+    const buyerNotifs = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/auth/notifications',
+      { headers: { Cookie: buyer.cookie } },
+      env
+    );
+    const notifBody = (await buyerNotifs.json()) as { notifications: Array<{ title: string; body: string }> };
+    expect(notifBody.notifications.some((n) => n.title.includes(order.orderReference) && n.body.includes('DHL-TEST-991'))).toBe(
+      true
+    );
+
+    // Second fulfill call is idempotent
+    const idemFulfill = await app.request(
+      `https://testnet.pi-trade-connect.site/api/v1/merchants/orders/${order.id}/fulfill`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Cookie: merchantA.cookie, 'X-CSRF-Token': merchantA.csrf },
+        body: JSON.stringify({}),
+      },
+      env
+    );
+    expect(idemFulfill.status).toBe(200);
+    expect(((await idemFulfill.json()) as { idempotent: boolean }).idempotent).toBe(true);
+
+    sqlite.close();
+  });
 });
+
+

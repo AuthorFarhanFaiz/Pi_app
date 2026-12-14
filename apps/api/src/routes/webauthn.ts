@@ -22,7 +22,14 @@ import {
   verifyTotpCodeWithStep,
 } from '../../../../packages/security/src/crypto.ts';
 import { normalizePublicEmail, UserRole } from '../../../../packages/shared/src/types.ts';
-import { createRateLimiter, generateSessionCsrfToken, requireAuth, writeAuditLog } from '../middleware/security.ts';
+import {
+  createRateLimiter,
+  generateSessionCsrfToken,
+  isExpressEmbeddedWebViewRequest,
+  requireAuth,
+  setExpressSessionCookie,
+  writeAuditLog,
+} from '../middleware/security.ts';
 import { loadRuntimeConfig } from '../config/env.ts';
 
 function parseSqliteUtcMs(ts: string | null | undefined): number {
@@ -664,14 +671,8 @@ export function createWebAuthnRouter(db: Database.Database): Router {
         });
       })();
 
-      const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
-      res.cookie('ptc_session', sessionToken, {
-        httpOnly: true,
-        sameSite: 'lax',
-        secure: process.env.NODE_ENV === 'production' && isHttps,
-        path: '/',
-        maxAge: 7 * 24 * 60 * 60 * 1000,
-      });
+      setExpressSessionCookie(req, res, sessionToken);
+      const webviewSessionToken = isExpressEmbeddedWebViewRequest(req) ? sessionToken : undefined;
 
       return res.json({
         verified: true,
@@ -691,6 +692,7 @@ export function createWebAuthnRouter(db: Database.Database): Router {
           merchantId: credRow.merchant_id || undefined,
         },
         csrfToken,
+        ...(webviewSessionToken ? { webviewSessionToken } : {}),
       });
     } catch (err) {
       return res.status(401).json({

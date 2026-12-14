@@ -10,6 +10,7 @@ import {
   apiRequest,
   onAuthInvalidation,
   setCsrfToken,
+  setWebViewSessionToken,
   type AuthUser,
   type PageRoute,
 } from './lib/api';
@@ -131,9 +132,11 @@ export default function App() {
   userRef.current = user;
   const currentPageRef = useRef<PageRoute>(currentPage);
   currentPageRef.current = currentPage;
+  const authGenerationRef = useRef(0);
 
   useEffect(() => {
     let active = true;
+    const startGen = authGenerationRef.current;
     apiRequest<{
       authenticated: boolean;
       user: AuthUser | null;
@@ -142,9 +145,12 @@ export default function App() {
       sessionExpiredReason?: string;
     }>('/api/v1/auth/me')
       .then((res) => {
-        if (!active) return;
+        if (!active || authGenerationRef.current !== startGen) return;
         if (res.csrfToken) setCsrfToken(res.csrfToken);
         if (res.idlePolicy) setIdlePolicy(res.idlePolicy);
+        if (!res.user) {
+          setWebViewSessionToken('');
+        }
         setUser(res.user);
         if (!res.user && res.sessionExpiredReason === 'SESSION_IDLE_EXPIRED') {
           setIdleNotice(
@@ -197,9 +203,11 @@ export default function App() {
 
   const handleAuthChange = useCallback(
     (nextUser: AuthUser | null) => {
+      authGenerationRef.current += 1;
       if (nextUser) {
         setIdleNotice('');
       } else {
+        setWebViewSessionToken('');
         setActiveOrder(null);
       }
       setUser(nextUser);
@@ -208,7 +216,9 @@ export default function App() {
   );
 
   const handleIdleLogout = useCallback(() => {
+    authGenerationRef.current += 1;
     setCsrfToken('');
+    setWebViewSessionToken('');
     setUser(null);
     setActiveOrder(null);
     setIdleNotice(
@@ -218,7 +228,9 @@ export default function App() {
   }, [navigate, setActiveOrder]);
 
   const handleManualLogout = useCallback(() => {
+    authGenerationRef.current += 1;
     setCsrfToken('');
+    setWebViewSessionToken('');
     setUser(null);
     setActiveOrder(null);
     navigate('register', 'login');
@@ -226,7 +238,9 @@ export default function App() {
 
   useEffect(() => {
     return onAuthInvalidation((evt) => {
+      authGenerationRef.current += 1;
       setCsrfToken('');
+      setWebViewSessionToken('');
       if (userRef.current !== null) {
         setUser(null);
         setIdleNotice(

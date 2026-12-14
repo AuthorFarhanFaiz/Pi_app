@@ -99,6 +99,12 @@ const ERROR_GUIDANCE: Record<string, string> = {
     'There is not enough available inventory left to complete this purchase.',
   ORDER_NOT_FOUND:
     'That order record could not be found.',
+  ORDER_NOT_PAID:
+    'Only server-verified PAID orders can be marked as fulfilled.',
+  PRODUCT_NOT_FOUND:
+    'That product listing could not be found in your catalog.',
+  SERVICE_NOT_FOUND:
+    'That service listing could not be found in your catalog.',
   ORDER_ALREADY_PAID:
     'This order has already been paid. Open My Orders & Receipts to inspect your verified receipt.',
   ORDER_NOT_PAYABLE:
