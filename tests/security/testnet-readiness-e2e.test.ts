@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
@@ -1369,6 +1369,213 @@ describe('TRADE CONNECT PI — Testnet E2E Readiness & Parity Suite', () => {
 
     sqlite.close();
   });
+
+  it('recovers Pi Wallet user_cancelled race on /cancel and auto-completes interrupted blockchain-verified payments for guest checkout via /reconcile', async () => {
+    const { sqlite, d1 } = createWorkerD1();
+    const env = makeWorkerEnv(d1, { PI_NETWORK_MODE: 'testnet_live', PI_API_KEY: 'live_testnet_key_for_mock_fetch_1234567890' });
+    const app = createWorkerApp();
+
+    const regMerchant = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/auth/register',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'pi-lifecycle-merchant@example.com',
+          password: 'TestnetUser123!',
+          confirmPassword: 'TestnetUser123!',
+          fullName: 'Lifecycle Merchant',
+          accountType: 'MERCHANT',
+          businessName: 'Lifecycle Store',
+        }),
+      },
+      env
+    );
+    expect(regMerchant.status).toBe(201);
+    const mCookie = (regMerchant.headers.get('set-cookie') || '').split(';')[0];
+    const mCsrf = ((await regMerchant.json()) as { csrfToken: string }).csrfToken;
+
+    const cat = sqlite.prepare('SELECT id FROM categories LIMIT 1').get() as { id: string };
+    const prodRes = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/merchants/products',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: mCookie, 'X-CSRF-Token': mCsrf },
+        body: JSON.stringify({
+          sku: 'LIFE-001',
+          title: 'Testnet Recovery Item',
+          description: 'Item for verifying Pi cancel race and interrupted payment recovery.',
+          categoryId: cat.id,
+          pricePi: '1',
+          stock: 10,
+        }),
+      },
+      env
+    );
+    expect(prodRes.status).toBe(201);
+    const { productId } = (await prodRes.json()) as { productId: string };
+
+    // Order 1: Guest buyer starts payment, then taps Cancel inside Pi Wallet (Pi already marked user_cancelled=true)
+    const ord1Res = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/commerce/orders',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ listingType: 'PRODUCT', listingId: productId, quantity: 1, buyerEmail: 'guest1@example.com' }),
+      },
+      env
+    );
+    expect(ord1Res.status).toBe(201);
+    const ord1 = ((await ord1Res.json()) as { order: { id: string; guestCheckoutToken: string } }).order;
+
+    const piCancelId = 'pi_live_cancel_race_001';
+    const create1 = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/payments/create',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Guest-Checkout-Token': ord1.guestCheckoutToken },
+        body: JSON.stringify({ orderId: ord1.id, piPaymentId: piCancelId }),
+      },
+      env
+    );
+    expect(create1.status).toBe(201);
+
+    const originalFetch = globalThis.fetch;
+    try {
+      // Simulate Pi Platform returning 400 on /cancel because wallet already set user_cancelled=true, confirmed by GET /payments/:id
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith(`/payments/${piCancelId}/cancel`) && init?.method === 'POST') {
+          return new Response(JSON.stringify({ error: 'already_cancelled' }), { status: 400, headers: { 'content-type': 'application/json' } });
+        }
+        if (url.endsWith(`/payments/${piCancelId}`) && (!init?.method || init.method === 'GET')) {
+          return new Response(
+            JSON.stringify({
+              identifier: piCancelId,
+              amount: 1,
+              network: 'Pi Testnet',
+              status: { developer_approved: true, transaction_verified: false, developer_completed: false, cancelled: false, user_cancelled: true },
+              transaction: null,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        // Order 2: Interrupted payment (transaction_verified=true on blockchain, developer_completed=false)
+        if (url.endsWith('/payments/pi_live_interrupted_002') && (!init?.method || init.method === 'GET')) {
+          return new Response(
+            JSON.stringify({
+              identifier: 'pi_live_interrupted_002',
+              amount: 1,
+              network: 'Pi Testnet',
+              status: { developer_approved: true, transaction_verified: true, developer_completed: false, cancelled: false, user_cancelled: false },
+              transaction: { txid: 'testnet_tx_interrupted_recovery_00001', verified: true },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        if (url.endsWith('/payments/pi_live_interrupted_002/complete') && init?.method === 'POST') {
+          return new Response(
+            JSON.stringify({
+              identifier: 'pi_live_interrupted_002',
+              amount: 1,
+              network: 'Pi Testnet',
+              status: { developer_approved: true, transaction_verified: true, developer_completed: true, cancelled: false, user_cancelled: false },
+              transaction: { txid: 'testnet_tx_interrupted_recovery_00001', verified: true },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      }) as typeof fetch;
+
+      const cancelRes = await app.request(
+        'https://testnet.pi-trade-connect.site/api/v1/payments/cancel',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Guest-Checkout-Token': ord1.guestCheckoutToken },
+          body: JSON.stringify({ piPaymentId: piCancelId, reason: 'Buyer cancelled in Pi Wallet' }),
+        },
+        env
+      );
+      expect(cancelRes.status).toBe(200);
+      expect(await cancelRes.json()).toEqual(expect.objectContaining({ cancelled: true, status: 'CANCELLED' }));
+
+      // Repeated /cancel is idempotent
+      const cancelIdem = await app.request(
+        'https://testnet.pi-trade-connect.site/api/v1/payments/cancel',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Guest-Checkout-Token': ord1.guestCheckoutToken },
+          body: JSON.stringify({ piPaymentId: piCancelId }),
+        },
+        env
+      );
+      expect(cancelIdem.status).toBe(200);
+      expect(((await cancelIdem.json()) as { idempotent: boolean }).idempotent).toBe(true);
+
+      // Order 2: Guest buyer interrupted payment auto-completed via /reconcile with guest token
+      const ord2Res = await app.request(
+        'https://testnet.pi-trade-connect.site/api/v1/commerce/orders',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ listingType: 'PRODUCT', listingId: productId, quantity: 1, buyerEmail: 'guest2@example.com' }),
+        },
+        env
+      );
+      const ord2 = ((await ord2Res.json()) as { order: { id: string; guestCheckoutToken: string } }).order;
+
+      const create2 = await app.request(
+        'https://testnet.pi-trade-connect.site/api/v1/payments/create',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Guest-Checkout-Token': ord2.guestCheckoutToken },
+          body: JSON.stringify({ orderId: ord2.id, piPaymentId: 'pi_live_interrupted_002' }),
+        },
+        env
+      );
+      expect(create2.status).toBe(201);
+
+      // Unauthenticated or wrong guest token must be rejected with 401 (no oracle)
+      const badReconcile = await app.request(
+        'https://testnet.pi-trade-connect.site/api/v1/payments/pi_live_interrupted_002/reconcile',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Guest-Checkout-Token': ord1.guestCheckoutToken },
+          body: JSON.stringify({ txid: 'testnet_tx_interrupted_recovery_00001' }),
+        },
+        env
+      );
+      expect(badReconcile.status).toBe(401);
+
+      // Matching guest token auto-completes on Pi Platform and settles order to PAID
+      const recRes = await app.request(
+        'https://testnet.pi-trade-connect.site/api/v1/payments/pi_live_interrupted_002/reconcile',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Guest-Checkout-Token': ord2.guestCheckoutToken },
+          body: JSON.stringify({ txid: 'testnet_tx_interrupted_recovery_00001' }),
+        },
+        env
+      );
+      expect(recRes.status).toBe(200);
+      expect(await recRes.json()).toEqual(
+        expect.objectContaining({
+          reconciled: true,
+          actionTaken: 'COMPLETED_AND_RECOVERED',
+          localStatus: 'COMPLETED',
+          localSettlementStatus: 'SETTLED',
+          txid: 'testnet_tx_interrupted_recovery_00001',
+        })
+      );
+      const ord2Row = sqlite.prepare('SELECT status FROM orders WHERE id = ?').get(ord2.id) as { status: string };
+      expect(ord2Row.status).toBe('PAID');
+    } finally {
+      globalThis.fetch = originalFetch;
+      sqlite.close();
+    }
+  });
 });
+
 
 

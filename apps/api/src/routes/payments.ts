@@ -1056,9 +1056,20 @@ export function createPaymentsRouter(
       return res.status(authz.status).json({ error: authz.error, message: authz.message });
     }
 
+    if (payment.status === PaymentStatus.CANCELLED) {
+      return res.json({ cancelled: true, status: PaymentStatus.CANCELLED, idempotent: true });
+    }
+
     try {
       assertValidPaymentTransition(payment.status as PaymentStatus, PaymentStatus.CANCELLED);
-      await piClient.cancelPayment(parsed.data.piPaymentId);
+      try {
+        await piClient.cancelPayment(parsed.data.piPaymentId);
+      } catch (cancelErr) {
+        const checkDto = await piClient.getPayment(parsed.data.piPaymentId).catch(() => null);
+        if (!checkDto || (!checkDto.status?.cancelled && !checkDto.status?.user_cancelled)) {
+          throw cancelErr;
+        }
+      }
 
       db.transaction(() => {
         db.prepare("UPDATE payments SET status = 'CANCELLED', updated_at = datetime('now') WHERE id = ?").run(String(payment.id));
@@ -1089,31 +1100,33 @@ export function createPaymentsRouter(
   /**
    * Reconciles a stalled PENDING/APPROVED Pi payment directly against Pi Platform GET /v2/payments/{id}.
    */
-  router.post('/:piPaymentId/reconcile', requireAuth, async (req, res) => {
+  router.post('/:piPaymentId/reconcile', async (req, res) => {
+    const precheck = precheckOrderOrPaymentCredentials(req, { requireCsrfOnSession: true });
+    if (!precheck.ok) {
+      return res.status(precheck.status).json({ error: precheck.error, message: precheck.message });
+    }
+
+    const bodyTxid =
+      req.body && typeof req.body === 'object' && typeof (req.body as Record<string, unknown>).txid === 'string'
+        ? String((req.body as Record<string, unknown>).txid).trim()
+        : '';
+
     const payment = db
       .prepare('SELECT * FROM payments WHERE pi_payment_id = ? OR id = ?')
       .get(req.params.piPaymentId, req.params.piPaymentId) as Record<string, unknown> | undefined;
 
-    if (!payment) return res.status(404).json({ error: 'PAYMENT_NOT_FOUND' });
+    if (!payment) return respondMissingProtectedResource(req, res, 'PAYMENT_NOT_FOUND');
 
-    if (hasApiKeyMerchantMismatch(req, String(payment.merchant_id))) {
-      return res.status(403).json({ error: 'MERCHANT_SCOPE_MISMATCH' });
-    }
     const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(String(payment.order_id)) as Record<string, unknown> | undefined;
-    if (!order) return res.status(404).json({ error: 'ORDER_NOT_FOUND' });
-    const canReconcile =
-      req.auth!.role === 'ADMIN' ||
-      req.auth!.role === 'SUPER_ADMIN' ||
-      (req.auth!.merchantId && req.auth!.merchantId === String(payment.merchant_id)) ||
-      (order.buyer_user_id && String(order.buyer_user_id) === req.auth!.userId) ||
-      matchesAuthBuyerEmail(order.buyer_email, req.auth!.email);
+    if (!order) return respondMissingProtectedResource(req, res, 'ORDER_NOT_FOUND');
 
-    if (!canReconcile) {
-      return res.status(403).json({ error: 'FORBIDDEN' });
+    const authz = authorizeOrderAccess(req, order, { requireCsrfOnSession: true });
+    if (!authz.authorized) {
+      return res.status(authz.status).json({ error: authz.error, message: authz.message });
     }
 
     try {
-      const piDto = await piClient.getPayment(String(payment.pi_payment_id));
+      let piDto = await piClient.getPayment(String(payment.pi_payment_id));
       validateLivePiPaymentDto(piDto, String(payment.pi_payment_id), Number(payment.amount_stroops));
 
       let reconciledStatus = String(payment.status);
@@ -1123,12 +1136,41 @@ export function createPaymentsRouter(
       const settlementIncomplete =
         localSettlementStatus === 'PI_COMPLETE_CONFIRMED' || localSettlementStatus === 'RECOVERY_REQUIRED';
 
+      const needsServerCompletion =
+        piDto.status.transaction_verified &&
+        !piDto.status.developer_completed &&
+        !piDto.status.cancelled &&
+        !piDto.status.user_cancelled &&
+        payment.status !== PaymentStatus.CANCELLED;
+
+      if (needsServerCompletion) {
+        const candidateTxid = String(piDto.transaction?.txid || bodyTxid || payment.pi_txid || '').trim();
+        if (candidateTxid.length >= 12) {
+          try {
+            piDto = await piClient.completePayment(String(payment.pi_payment_id), candidateTxid);
+          } catch (completeErr) {
+            const recheckDto = await piClient.getPayment(String(payment.pi_payment_id)).catch(() => null);
+            if (
+              recheckDto &&
+              recheckDto.status?.developer_completed &&
+              recheckDto.status?.transaction_verified &&
+              recheckDto.transaction?.txid === candidateTxid
+            ) {
+              piDto = recheckDto;
+            } else {
+              throw completeErr;
+            }
+          }
+          validateLivePiPaymentDto(piDto, String(payment.pi_payment_id), Number(payment.amount_stroops), candidateTxid);
+        }
+      }
+
       if (
         piDto.status.developer_completed &&
         piDto.status.transaction_verified &&
         (payment.status !== PaymentStatus.COMPLETED || settlementIncomplete)
       ) {
-        const resolvedTxid = String(piDto.transaction?.txid || payment.pi_txid || '').trim();
+        const resolvedTxid = String(piDto.transaction?.txid || bodyTxid || payment.pi_txid || '').trim();
         if (!resolvedTxid) {
           throw new Error('Pi API verified completion without a blockchain transaction ID.');
         }
@@ -1161,8 +1203,8 @@ export function createPaymentsRouter(
             payment,
             order,
             txid: resolvedTxid,
-            actorUserId: req.auth!.userId,
-            actorRole: req.auth!.role,
+            actorUserId: req.auth?.userId,
+            actorRole: req.auth?.role,
             ipAddress: req.ip,
             eventSource: 'PI_RECONCILE_RECOVERY',
             auditAction: 'PAYMENT_RECONCILED_COMPLETED',
@@ -1183,7 +1225,7 @@ export function createPaymentsRouter(
 
           reconciledStatus = PaymentStatus.COMPLETED;
           localSettlementStatus = 'SETTLED';
-          actionTaken = 'RECOVERED_COMPLETED';
+          actionTaken = needsServerCompletion ? 'COMPLETED_AND_RECOVERED' : 'RECOVERED_COMPLETED';
         } catch (settleErr) {
           const settleMsg = settleErr instanceof Error ? settleErr.message : 'Recovery settlement error';
           db.prepare(
@@ -1220,8 +1262,8 @@ export function createPaymentsRouter(
             JSON.stringify({ userCancelled: piDto.status.user_cancelled, cancelled: piDto.status.cancelled })
           );
           writeAuditLog(db, {
-            actorUserId: req.auth!.userId,
-            actorRole: req.auth!.role,
+            actorUserId: req.auth?.userId,
+            actorRole: req.auth?.role,
             action: 'PAYMENT_RECONCILED_CANCELLED',
             entityType: 'payment',
             entityId: String(payment.id),
@@ -1243,8 +1285,8 @@ export function createPaymentsRouter(
             JSON.stringify({ developerApproved: true })
           );
           writeAuditLog(db, {
-            actorUserId: req.auth!.userId,
-            actorRole: req.auth!.role,
+            actorUserId: req.auth?.userId,
+            actorRole: req.auth?.role,
             action: 'PAYMENT_RECONCILED_APPROVED',
             entityType: 'payment',
             entityId: String(payment.id),

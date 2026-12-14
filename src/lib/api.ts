@@ -210,10 +210,12 @@ export async function apiRequest<T = unknown>(
       error?: string;
       reasons?: string[];
     };
+    const isPassiveSessionRequest = headers.get('X-Session-Passive') === '1';
     if (
       res.status === 401 &&
       (errObj.error === 'UNAUTHORIZED' || errObj.error === 'SESSION_IDLE_EXPIRED') &&
-      !isPublicOrLoginAuthPath(path)
+      !isPublicOrLoginAuthPath(path) &&
+      !isPassiveSessionRequest
     ) {
       setCsrfToken('');
       setWebViewSessionToken('');

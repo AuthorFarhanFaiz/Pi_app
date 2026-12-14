@@ -1151,6 +1151,7 @@ export function CheckoutPage({
           pushLog(`Pi account verified as @${authResult.user?.username || 'pioneer'}.`);
           await apiRequest('/api/v1/auth/pi-verify', {
             method: 'POST',
+            headers: { 'X-Session-Passive': '1' },
             body: JSON.stringify({ accessToken: authResult.accessToken }),
           }).catch(() => {
             // Guest buyers without a platform session still proceed to payment approval/completion

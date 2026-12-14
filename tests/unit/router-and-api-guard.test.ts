@@ -166,7 +166,31 @@ describe('SPA Router & Black-Screen Prevention Guards', () => {
       await expect(apiMod.apiRequest('/api/v1/merchants/dashboard')).rejects.toMatchObject({ status: 503 });
       expect(apiMod.getWebViewSessionToken()).toBe('ptc_ses_webview_regression_token');
 
-      // 401 UNAUTHORIZED on protected endpoint must clear both CSRF and WebView session tokens
+      // 401 UNAUTHORIZED on a passive request (e.g., guest Pi checkout optional /pi-verify or incomplete-payment reconcile) must NOT clear tokens or trigger global logout
+      const passiveEvents: Array<{ code: string; status: number; path: string }> = [];
+      const unsubPassive = apiMod.onAuthInvalidation((evt) => passiveEvents.push(evt));
+      try {
+        globalThis.fetch = vi.fn().mockResolvedValue(
+          new Response(JSON.stringify({ error: 'UNAUTHORIZED', message: 'Guest session' }), {
+            status: 401,
+            headers: { 'content-type': 'application/json' },
+          })
+        );
+        await expect(
+          apiMod.apiRequest('/api/v1/auth/pi-verify', {
+            method: 'POST',
+            headers: { 'X-Session-Passive': '1' },
+            body: JSON.stringify({ accessToken: 'tok_guest' }),
+          })
+        ).rejects.toMatchObject({ status: 401 });
+        expect(passiveEvents.length).toBe(0);
+        expect(apiMod.getWebViewSessionToken()).toBe('ptc_ses_webview_regression_token');
+        expect(apiMod.getCsrfToken()).toBe('wv-csrf-1');
+      } finally {
+        unsubPassive();
+      }
+
+      // 401 UNAUTHORIZED on protected non-passive endpoint must clear both CSRF and WebView session tokens
       globalThis.fetch = vi.fn().mockResolvedValue(
         new Response(JSON.stringify({ error: 'UNAUTHORIZED', message: 'Revoked' }), {
           status: 401,
@@ -182,4 +206,5 @@ describe('SPA Router & Black-Screen Prevention Guards', () => {
     }
   });
 });
+
 
