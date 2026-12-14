@@ -57,6 +57,7 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
   app.use(
     '*',
     secureHeaders({
+      strictTransportSecurity: 'max-age=31536000',
       xFrameOptions: false,
       crossOriginOpenerPolicy: 'same-origin-allow-popups',
       referrerPolicy: 'strict-origin-when-cross-origin',

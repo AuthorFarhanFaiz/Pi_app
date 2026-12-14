@@ -47,6 +47,7 @@ export function createApiApp(options?: AppBuildOptions): { app: Express; db: Dat
 
   app.use(
     helmet({
+      strictTransportSecurity: { maxAge: 31536000, includeSubDomains: false },
       xFrameOptions: false,
       referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
       contentSecurityPolicy: {

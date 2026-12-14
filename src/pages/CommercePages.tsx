@@ -1691,6 +1691,7 @@ export function TransactionHistoryPage({
   const [disputeEvidence, setDisputeEvidence] = useState('');
   const [disputeEvidenceRef, setDisputeEvidenceRef] = useState('');
   const [submittingDispute, setSubmittingDispute] = useState(false);
+  const [reconcilingPaymentId, setReconcilingPaymentId] = useState('');
 
   // Verified Buyer Review Modal
   const [reviewModalPayment, setReviewModalPayment] = useState<Record<string, unknown> | null>(null);
@@ -2283,6 +2284,34 @@ export function TransactionHistoryPage({
     }
   };
 
+  const handleReconcilePayment = async (p: Record<string, unknown>) => {
+    const piPaymentId = String(p.pi_payment_id || '').trim();
+    if (!piPaymentId) return;
+    setReconcilingPaymentId(piPaymentId);
+    setErr('');
+    setMsg('');
+    try {
+      const res = await apiRequest<{ localStatus?: string; txid?: string }>(
+        `/api/v1/payments/${encodeURIComponent(piPaymentId)}/reconcile`,
+        {
+          method: 'POST',
+          body: JSON.stringify({}),
+        }
+      );
+      const statusLabel = humanizeStatus(res.localStatus || 'SYNCED');
+      setMsg(
+        res.txid
+          ? `Payment reconciled with Pi Network (${statusLabel} · TXID: ${res.txid.slice(0, 12)}...).`
+          : `Payment status synced with Pi Network (${statusLabel}).`
+      );
+      loadHistory();
+    } catch (error) {
+      setErr(formatUserError(error));
+    } finally {
+      setReconcilingPaymentId('');
+    }
+  };
+
   const hasActiveFilters =
     searchQuery.trim() !== '' || statusFilter !== 'ALL' || networkFilter !== 'ALL' || timeRange !== 'ALL' || favoritesOnly;
 
@@ -2446,6 +2475,20 @@ export function TransactionHistoryPage({
               <span>Rate Order</span>
             </button>
           )}
+          {Boolean(p.pi_payment_id) &&
+            (p.status === 'PENDING' ||
+              p.status === 'APPROVED' ||
+              p.local_settlement_status === 'PI_COMPLETE_CONFIRMED' ||
+              p.local_settlement_status === 'RECOVERY_REQUIRED') && (
+            <button
+              type="button"
+              disabled={reconcilingPaymentId === String(p.pi_payment_id)}
+              onClick={() => void handleReconcilePayment(p)}
+              className="inline-flex min-h-[36px] items-center rounded border border-accent bg-accent-soft px-2.5 py-1 text-xs text-accent font-medium cursor-pointer disabled:opacity-50"
+            >
+              {reconcilingPaymentId === String(p.pi_payment_id) ? 'Reconciling...' : 'Reconcile'}
+            </button>
+          )}
           {p.status === 'COMPLETED' && (
             <>
               <button
@@ -2576,6 +2619,20 @@ export function TransactionHistoryPage({
               className="text-xs font-medium text-accent hover:underline cursor-pointer"
             >
               Rate
+            </button>
+          )}
+          {Boolean(p.pi_payment_id) &&
+            (p.status === 'PENDING' ||
+              p.status === 'APPROVED' ||
+              p.local_settlement_status === 'PI_COMPLETE_CONFIRMED' ||
+              p.local_settlement_status === 'RECOVERY_REQUIRED') && (
+            <button
+              type="button"
+              disabled={reconcilingPaymentId === String(p.pi_payment_id)}
+              onClick={() => void handleReconcilePayment(p)}
+              className="text-xs font-medium text-accent hover:underline cursor-pointer disabled:opacity-50"
+            >
+              {reconcilingPaymentId === String(p.pi_payment_id) ? 'Reconciling...' : 'Reconcile'}
             </button>
           )}
           {p.status === 'COMPLETED' && (

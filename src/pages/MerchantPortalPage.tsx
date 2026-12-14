@@ -191,6 +191,7 @@ export function MerchantDashboardPage({
   const [fulfillTracking, setFulfillTracking] = useState<Record<string, string>>({});
   const [fulfillNotes, setFulfillNotes] = useState<Record<string, string>>({});
   const [fulfillBusyId, setFulfillBusyId] = useState('');
+  const [reconcileBusyId, setReconcileBusyId] = useState('');
 
   // API key & Webhook
   const [keyLabel, setKeyLabel] = useState('WooCommerce Production Key');
@@ -1058,6 +1059,33 @@ export function MerchantDashboardPage({
       setError(formatUserError(err));
     } finally {
       setFulfillBusyId('');
+    }
+  };
+
+  const handleReconcileOrderPayment = async (piPaymentId: string, orderReference: string) => {
+    setError('');
+    setNotice('');
+    setReconcileBusyId(piPaymentId);
+    try {
+      const res = await apiRequest<{
+        localStatus?: string;
+        actionTaken?: string;
+        txid?: string;
+      }>(`/api/v1/payments/${encodeURIComponent(piPaymentId)}/reconcile`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      const statusText = humanizeStatus(res.localStatus || 'SYNCED');
+      setNotice(
+        res.txid
+          ? `Order ${orderReference} reconciled with Pi Network (${statusText} · TXID: ${res.txid.slice(0, 12)}...).`
+          : `Order ${orderReference} checked against Pi Network (${statusText}).`
+      );
+      await loadDashboard();
+    } catch (err) {
+      setError(formatUserError(err));
+    } finally {
+      setReconcileBusyId('');
     }
   };
 
@@ -2165,6 +2193,16 @@ export function MerchantDashboardPage({
                         const oRef = String(o.order_reference);
                         const isPaid = String(o.status) === 'PAID';
                         const isFulfilled = String(o.status) === 'FULFILLED';
+                        const piPaymentId = o.pi_payment_id ? String(o.pi_payment_id) : '';
+                        const piTxid = o.pi_txid ? String(o.pi_txid) : '';
+                        const payStatus = String(o.payment_status || 'UNPAID');
+                        const localSettlementStatus = String(o.local_settlement_status || 'NONE');
+                        const needsRecovery =
+                          localSettlementStatus === 'PI_COMPLETE_CONFIRMED' ||
+                          localSettlementStatus === 'RECOVERY_REQUIRED';
+                        const canReconcile =
+                          Boolean(piPaymentId) &&
+                          (payStatus === 'PENDING' || payStatus === 'APPROVED' || needsRecovery);
                         return (
                           <div key={oid} className="rounded-md border border-subtle bg-surface-alt p-3 text-xs space-y-2">
                             <div className="flex items-center justify-between font-mono">
@@ -2176,7 +2214,28 @@ export function MerchantDashboardPage({
                               </StatusText>
                             </div>
                             <div className="text-ink-2 truncate">{String(o.buyer_email)}</div>
-                            <div className="text-ink-muted">Payment: {humanizeStatus(o.payment_status || 'UNPAID')}</div>
+                            <div className="text-ink-muted">
+                              Payment: {humanizeStatus(payStatus)}
+                              {piTxid ? (
+                                <span className="block font-mono text-[10px] text-good truncate mt-0.5" title={piTxid}>
+                                  TXID: <PrivacyMask>{piTxid}</PrivacyMask>
+                                </span>
+                              ) : null}
+                            </div>
+                            {canReconcile && (
+                              <div className="border-t border-subtle pt-2">
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="secondary"
+                                  disabled={reconcileBusyId === piPaymentId}
+                                  onClick={() => void handleReconcileOrderPayment(piPaymentId, oRef)}
+                                  className="w-full"
+                                >
+                                  {reconcileBusyId === piPaymentId ? 'Reconciling with Pi...' : 'Reconcile Pi Payment'}
+                                </Button>
+                              </div>
+                            )}
                             {isPaid && (
                               <div className="space-y-2 border-t border-subtle pt-2">
                                 <input
@@ -2208,7 +2267,7 @@ export function MerchantDashboardPage({
                             <th className="py-2">Buyer</th>
                             <th className="py-2">Order Status</th>
                             <th className="py-2">Pi Payment</th>
-                            <th className="py-2 text-right">Fulfillment</th>
+                            <th className="py-2 text-right">Actions</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-subtle font-mono">
@@ -2217,6 +2276,16 @@ export function MerchantDashboardPage({
                             const oRef = String(o.order_reference);
                             const isPaid = String(o.status) === 'PAID';
                             const isFulfilled = String(o.status) === 'FULFILLED';
+                            const piPaymentId = o.pi_payment_id ? String(o.pi_payment_id) : '';
+                            const piTxid = o.pi_txid ? String(o.pi_txid) : '';
+                            const payStatus = String(o.payment_status || 'UNPAID');
+                            const localSettlementStatus = String(o.local_settlement_status || 'NONE');
+                            const needsRecovery =
+                              localSettlementStatus === 'PI_COMPLETE_CONFIRMED' ||
+                              localSettlementStatus === 'RECOVERY_REQUIRED';
+                            const canReconcile =
+                              Boolean(piPaymentId) &&
+                              (payStatus === 'PENDING' || payStatus === 'APPROVED' || needsRecovery);
                             return (
                               <tr key={oid}>
                                 <td className="py-2.5 text-ink">
@@ -2228,9 +2297,26 @@ export function MerchantDashboardPage({
                                     {humanizeStatus(o.status)}
                                   </StatusText>
                                 </td>
-                                <td className="py-2.5 text-ink-muted">{humanizeStatus(o.payment_status || 'UNPAID')}</td>
+                                <td className="py-2.5 text-ink-muted">
+                                  <div>{humanizeStatus(payStatus)}</div>
+                                  {piTxid ? (
+                                    <div className="font-mono text-[10px] text-good max-w-[160px] truncate" title={piTxid}>
+                                      <PrivacyMask>{piTxid}</PrivacyMask>
+                                    </div>
+                                  ) : null}
+                                </td>
                                 <td className="py-2.5 font-sans text-right">
-                                  {isPaid ? (
+                                  {needsRecovery && canReconcile ? (
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant="secondary"
+                                      disabled={reconcileBusyId === piPaymentId}
+                                      onClick={() => void handleReconcileOrderPayment(piPaymentId, oRef)}
+                                    >
+                                      {reconcileBusyId === piPaymentId ? 'Reconciling...' : 'Reconcile'}
+                                    </Button>
+                                  ) : isPaid ? (
                                     <div className="inline-flex items-center gap-2">
                                       <input
                                         aria-label={`Tracking reference for ${oRef}`}
@@ -2252,6 +2338,16 @@ export function MerchantDashboardPage({
                                     </div>
                                   ) : isFulfilled ? (
                                     <span className="text-good font-medium">Fulfilled</span>
+                                  ) : canReconcile ? (
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant="secondary"
+                                      disabled={reconcileBusyId === piPaymentId}
+                                      onClick={() => void handleReconcileOrderPayment(piPaymentId, oRef)}
+                                    >
+                                      {reconcileBusyId === piPaymentId ? 'Reconciling...' : 'Reconcile'}
+                                    </Button>
                                   ) : (
                                     <span className="text-ink-muted">—</span>
                                   )}

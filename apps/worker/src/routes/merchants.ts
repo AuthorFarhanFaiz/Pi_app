@@ -135,7 +135,7 @@ export function createMerchantsRoutes(
         .first<{ total_fees: number; total_net: number }>(),
       db
         .prepare(
-          `SELECT o.*, p.status as payment_status, p.pi_payment_id, p.pi_txid, p.network_environment
+          `SELECT o.*, p.status as payment_status, p.pi_payment_id, p.pi_txid, p.network_environment, p.local_settlement_status
            FROM orders o
            LEFT JOIN payments p ON p.order_id = o.id
            WHERE o.merchant_id = ?

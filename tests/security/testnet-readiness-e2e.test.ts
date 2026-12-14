@@ -1575,7 +1575,353 @@ describe('TRADE CONNECT PI — Testnet E2E Readiness & Parity Suite', () => {
       sqlite.close();
     }
   });
+
+  it('enforces host-scoped Strict-Transport-Security without includeSubDomains across Worker, static _headers, and Express (BUG-10)', async () => {
+    const { sqlite, d1 } = createWorkerD1();
+    const expressDb = openConfiguredDatabase(':memory:');
+    let server: http.Server | null = null;
+    try {
+      const workerApp = createWorkerApp();
+      const env = makeWorkerEnv(d1);
+      const workerRes = await workerApp.request('https://testnet.pi-trade-connect.site/api/v1/health', {}, env);
+      expect(workerRes.status).toBe(200);
+      expect(workerRes.headers.get('strict-transport-security')).toBe('max-age=31536000');
+      expect(workerRes.headers.get('strict-transport-security')).not.toContain('includeSubDomains');
+
+      const staticHeaders = fs.readFileSync(path.resolve(process.cwd(), 'public/_headers'), 'utf8');
+      expect(staticHeaders).toContain('Strict-Transport-Security: max-age=31536000\n');
+      expect(staticHeaders).not.toContain('includeSubDomains');
+
+      const { app: expressApp } = createApiApp({ db: expressDb });
+      server = await new Promise<http.Server>((resolve) => {
+        const s = expressApp.listen(0, '127.0.0.1', () => resolve(s));
+      });
+      const addr = server.address() as { port: number };
+      const expressRes = await fetch(`http://127.0.0.1:${addr.port}/api/v1/health`);
+      expect(expressRes.status).toBe(200);
+      expect(expressRes.headers.get('strict-transport-security')).toBe('max-age=31536000');
+      expect(expressRes.headers.get('strict-transport-security')).not.toContain('includeSubDomains');
+    } finally {
+      if (server) {
+        await new Promise<void>((resolve) => server!.close(() => resolve()));
+      }
+      expressDb.close();
+      sqlite.close();
+    }
+  });
+
+  it('authorizes merchant and buyer payment reconciliation, exposes verified txid/local_settlement_status, and blocks CSRF-missing or third-party calls (BUG-11)', async () => {
+    const { sqlite, d1 } = createWorkerD1();
+    const env = makeWorkerEnv(d1, {
+      PI_NETWORK_MODE: 'testnet_live',
+      PI_API_KEY: 'live_testnet_key_for_reconcile_rbac_test_1234',
+    });
+    const app = createWorkerApp();
+
+    const registerAndGetAuth = async (payload: Record<string, unknown>) => {
+      const res = await app.request(
+        'https://testnet.pi-trade-connect.site/api/v1/auth/register',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+        env
+      );
+      expect(res.status).toBe(201);
+      const cookie = (res.headers.get('set-cookie') || '').split(';')[0];
+      const json = (await res.json()) as { csrfToken: string };
+      return { cookie, csrf: json.csrfToken };
+    };
+
+    const merchant = await registerAndGetAuth({
+      email: 'reconcile-merchant@example.com',
+      password: 'TestnetUser123!',
+      confirmPassword: 'TestnetUser123!',
+      fullName: 'Reconcile Merchant',
+      accountType: 'MERCHANT',
+      businessName: 'Reconcile Store',
+    });
+    const buyer = await registerAndGetAuth({
+      email: 'reconcile-buyer@example.com',
+      password: 'TestnetUser123!',
+      confirmPassword: 'TestnetUser123!',
+      fullName: 'Reconcile Buyer',
+      accountType: 'BUYER',
+    });
+    const bystander = await registerAndGetAuth({
+      email: 'reconcile-bystander@example.com',
+      password: 'TestnetUser123!',
+      confirmPassword: 'TestnetUser123!',
+      fullName: 'Unrelated User',
+      accountType: 'BUYER',
+    });
+
+    const cat = sqlite.prepare('SELECT id FROM categories LIMIT 1').get() as { id: string };
+    const prodRes = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/merchants/products',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: merchant.cookie, 'X-CSRF-Token': merchant.csrf },
+        body: JSON.stringify({
+          sku: 'REC-001',
+          title: 'Reconciliation Test Item',
+          description: 'Item verifying merchant and buyer manual reconciliation UI backend contract.',
+          categoryId: cat.id,
+          pricePi: '2',
+          stock: 5,
+        }),
+      },
+      env
+    );
+    expect(prodRes.status).toBe(201);
+    const { productId } = (await prodRes.json()) as { productId: string };
+
+    // Order A: PENDING payment that blockchain already verified -> merchant reconciles
+    const ordARes = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/commerce/orders',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: buyer.cookie, 'X-CSRF-Token': buyer.csrf },
+        body: JSON.stringify({ listingType: 'PRODUCT', listingId: productId, quantity: 1 }),
+      },
+      env
+    );
+    expect(ordARes.status).toBe(201);
+    const orderA = ((await ordARes.json()) as { order: { id: string } }).order;
+
+    const createARes = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/payments/create',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: buyer.cookie, 'X-CSRF-Token': buyer.csrf },
+        body: JSON.stringify({ orderId: orderA.id, piPaymentId: 'pi_merchant_reconcile_001' }),
+      },
+      env
+    );
+    expect(createARes.status).toBe(201);
+
+    // Order B: APPROVED payment that user cancelled in Pi Wallet -> buyer reconciles
+    const ordBRes = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/commerce/orders',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: buyer.cookie, 'X-CSRF-Token': buyer.csrf },
+        body: JSON.stringify({ listingType: 'PRODUCT', listingId: productId, quantity: 1 }),
+      },
+      env
+    );
+    expect(ordBRes.status).toBe(201);
+    const orderB = ((await ordBRes.json()) as { order: { id: string } }).order;
+
+    const createBRes = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/payments/create',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: buyer.cookie, 'X-CSRF-Token': buyer.csrf },
+        body: JSON.stringify({ orderId: orderB.id, piPaymentId: 'pi_buyer_reconcile_002' }),
+      },
+      env
+    );
+    expect(createBRes.status).toBe(201);
+    sqlite.prepare("UPDATE payments SET status = 'APPROVED' WHERE pi_payment_id = ?").run('pi_buyer_reconcile_002');
+
+    // Verify CSRF enforcement & third-party isolation before touching Pi API
+    const noCsrfRes = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/payments/pi_merchant_reconcile_001/reconcile',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: merchant.cookie },
+        body: JSON.stringify({}),
+      },
+      env
+    );
+    expect(noCsrfRes.status).toBe(403);
+    expect(((await noCsrfRes.json()) as { error: string }).error).toBe('CSRF_VALIDATION_FAILED');
+
+    const bystanderRes = await app.request(
+      'https://testnet.pi-trade-connect.site/api/v1/payments/pi_merchant_reconcile_001/reconcile',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: bystander.cookie, 'X-CSRF-Token': bystander.csrf },
+        body: JSON.stringify({}),
+      },
+      env
+    );
+    expect(bystanderRes.status).toBe(403);
+    expect(((await bystanderRes.json()) as { error: string }).error).toBe('FORBIDDEN');
+
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method || 'GET').toUpperCase();
+        if (url.endsWith('/payments/pi_merchant_reconcile_001') && method === 'GET') {
+          return new Response(
+            JSON.stringify({
+              identifier: 'pi_merchant_reconcile_001',
+              user_uid: 'pi_uid_buyer_1',
+              amount: 2,
+              memo: 'Reconcile Order A',
+              metadata: { orderId: orderA.id },
+              from_address: 'G_BUYER_TEST',
+              to_address: 'G_MERCHANT_TEST',
+              direction: 'user_to_app',
+              created_at: new Date().toISOString(),
+              network: 'Pi Testnet',
+              status: {
+                developer_approved: true,
+                transaction_verified: true,
+                developer_completed: false,
+                cancelled: false,
+                user_cancelled: false,
+              },
+              transaction: {
+                txid: 'testnet_tx_merchant_reconcile_0001',
+                verified: true,
+                _link: 'https://api.testnet.minepi.com/transactions/testnet_tx_merchant_reconcile_0001',
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (url.endsWith('/payments/pi_merchant_reconcile_001/complete') && method === 'POST') {
+          return new Response(
+            JSON.stringify({
+              identifier: 'pi_merchant_reconcile_001',
+              user_uid: 'pi_uid_buyer_1',
+              amount: 2,
+              memo: 'Reconcile Order A',
+              metadata: { orderId: orderA.id },
+              from_address: 'G_BUYER_TEST',
+              to_address: 'G_MERCHANT_TEST',
+              direction: 'user_to_app',
+              created_at: new Date().toISOString(),
+              network: 'Pi Testnet',
+              status: {
+                developer_approved: true,
+                transaction_verified: true,
+                developer_completed: true,
+                cancelled: false,
+                user_cancelled: false,
+              },
+              transaction: {
+                txid: 'testnet_tx_merchant_reconcile_0001',
+                verified: true,
+                _link: 'https://api.testnet.minepi.com/transactions/testnet_tx_merchant_reconcile_0001',
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (url.endsWith('/payments/pi_buyer_reconcile_002') && method === 'GET') {
+          return new Response(
+            JSON.stringify({
+              identifier: 'pi_buyer_reconcile_002',
+              user_uid: 'pi_uid_buyer_1',
+              amount: 2,
+              memo: 'Reconcile Order B',
+              metadata: { orderId: orderB.id },
+              from_address: 'G_BUYER_TEST',
+              to_address: 'G_MERCHANT_TEST',
+              direction: 'user_to_app',
+              created_at: new Date().toISOString(),
+              network: 'Pi Testnet',
+              status: {
+                developer_approved: true,
+                transaction_verified: false,
+                developer_completed: false,
+                cancelled: false,
+                user_cancelled: true,
+              },
+              transaction: null,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        throw new Error(`Unexpected fetch in BUG-11 test: ${method} ${url}`);
+      }) as typeof fetch;
+
+      // 1) Merchant reconciles PENDING payment -> COMPLETED + SETTLED + TXID exposed in dashboard
+      const merchRec = await app.request(
+        'https://testnet.pi-trade-connect.site/api/v1/payments/pi_merchant_reconcile_001/reconcile',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: merchant.cookie, 'X-CSRF-Token': merchant.csrf },
+          body: JSON.stringify({}),
+        },
+        env
+      );
+      expect(merchRec.status).toBe(200);
+      expect(await merchRec.json()).toEqual(
+        expect.objectContaining({
+          reconciled: true,
+          actionTaken: 'COMPLETED_AND_RECOVERED',
+          localStatus: 'COMPLETED',
+          localSettlementStatus: 'SETTLED',
+          txid: 'testnet_tx_merchant_reconcile_0001',
+        })
+      );
+
+      const dashRes = await app.request(
+        'https://testnet.pi-trade-connect.site/api/v1/merchants/dashboard',
+        { headers: { Cookie: merchant.cookie } },
+        env
+      );
+      expect(dashRes.status).toBe(200);
+      const dashJson = (await dashRes.json()) as { recentOrders: Array<Record<string, unknown>> };
+      const dashOrderA = dashJson.recentOrders.find((r) => r.id === orderA.id);
+      expect(dashOrderA).toEqual(
+        expect.objectContaining({
+          status: 'PAID',
+          payment_status: 'COMPLETED',
+          pi_payment_id: 'pi_merchant_reconcile_001',
+          pi_txid: 'testnet_tx_merchant_reconcile_0001',
+          local_settlement_status: 'SETTLED',
+        })
+      );
+
+      // 2) Buyer reconciles APPROVED wallet-cancelled payment -> CANCELLED in history/me
+      const buyerRec = await app.request(
+        'https://testnet.pi-trade-connect.site/api/v1/payments/pi_buyer_reconcile_002/reconcile',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: buyer.cookie, 'X-CSRF-Token': buyer.csrf },
+          body: JSON.stringify({}),
+        },
+        env
+      );
+      expect(buyerRec.status).toBe(200);
+      expect(await buyerRec.json()).toEqual(
+        expect.objectContaining({
+          reconciled: true,
+          actionTaken: 'MARKED_CANCELLED',
+          localStatus: 'CANCELLED',
+        })
+      );
+
+      const histRes = await app.request(
+        'https://testnet.pi-trade-connect.site/api/v1/payments/history/me',
+        { headers: { Cookie: buyer.cookie } },
+        env
+      );
+      expect(histRes.status).toBe(200);
+      const histJson = (await histRes.json()) as { payments: Array<Record<string, unknown>> };
+      const histPayB = histJson.payments.find((p) => p.pi_payment_id === 'pi_buyer_reconcile_002');
+      expect(histPayB).toEqual(
+        expect.objectContaining({
+          status: 'CANCELLED',
+          order_status: 'CANCELLED',
+        })
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+      sqlite.close();
+    }
+  });
 });
+
+
 
 
 
