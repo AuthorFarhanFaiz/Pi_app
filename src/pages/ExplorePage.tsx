@@ -156,10 +156,10 @@ export function ExplorePage({
       page: 'listings' as PageRoute,
     },
     {
-      title: 'Direct Merchant-Owned App Settlement',
-      status: 'NON-CUSTODIAL DEFAULT',
+      title: 'Transparent U2A Settlement & Payout Ledger',
+      status: 'KYB & A2U GATED',
       tone: 'warn' as const,
-      detail: 'Customer Pi goes directly to your connected merchant wallet. High-value commercial tiers and facilitated payouts stay gated until KYB approval.',
+      detail: 'Self-hosted stores using their own Pi Developer App settle to their own App Wallet; marketplace U2A payments settle to the platform App Wallet with seller net earnings tracked in a separate payout ledger while automated A2U payouts stay disabled pending KYB approval.',
       actionLabel: 'Read Security & KYB Rules',
       page: 'security' as PageRoute,
     },

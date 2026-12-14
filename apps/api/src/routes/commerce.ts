@@ -14,6 +14,11 @@ import {
 import { getSessionSecret } from '../config/env.ts';
 import { requireAuth, requireRole, writeAuditLog } from '../middleware/security.ts';
 
+function isMissingSchemaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /no such table|no such column|has no column named/i.test(msg);
+}
+
 export function createCommerceRouter(db: Database.Database): Router {
   const router = Router();
 
@@ -389,6 +394,33 @@ export function createCommerceRouter(db: Database.Database): Router {
         message: 'Buyer email is required for guest or external checkout orders.',
       });
     }
+
+    const rawIdemKey =
+      typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'].trim() : '';
+    let scopedIdempotencyKey: string | null = null;
+    if (rawIdemKey) {
+      if (rawIdemKey.length < 8 || rawIdemKey.length > 128) {
+        return res.status(400).json({
+          error: 'VALIDATION_ERROR',
+          message: 'Idempotency-Key header must be between 8 and 128 characters.',
+        });
+      }
+      const callerScope =
+        req.auth?.authType === 'API_KEY' && req.auth.merchantId
+          ? `api:${req.auth.merchantId}`
+          : req.auth?.authType === 'SESSION' && req.auth.userId
+            ? `user:${req.auth.userId}`
+            : `guest:${resolvedBuyerEmail}`;
+      scopedIdempotencyKey = `order_create:${callerScope}:${rawIdemKey}`;
+
+      const existingIdem = db
+        .prepare('SELECT response_status, response_body_json FROM idempotency_keys WHERE idempotency_key = ?')
+        .get(scopedIdempotencyKey) as { response_status: number; response_body_json: string } | undefined;
+      if (existingIdem) {
+        res.setHeader('X-Idempotent-Replay', 'true');
+        return res.status(existingIdem.response_status).json(JSON.parse(existingIdem.response_body_json));
+      }
+    }
     let merchantId = '';
     let planTier = PlanTier.FREE;
     let customFeeBps: number | null = null;
@@ -496,6 +528,32 @@ export function createCommerceRouter(db: Database.Database): Router {
     const orderId = `ord_${crypto.randomUUID().replace(/-/g, '')}`;
     const orderReference = `PTC-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
 
+    const merchantInfo = db
+      .prepare('SELECT id, business_name, verification_status, country, support_email FROM merchants WHERE id = ?')
+      .get(merchantId);
+
+    const guestCheckoutToken = createGuestCheckoutToken(orderId, merchantId, getSessionSecret());
+
+    const responseBody = {
+      order: {
+        id: orderId,
+        orderReference,
+        externalOrderId: d.externalOrderId ?? null,
+        itemTitle,
+        quantity: d.quantity,
+        subtotalPi: stroopsToPi(subtotalStroops),
+        discountPi: stroopsToPi(discountStroops),
+        totalPi: stroopsToPi(netBeforeFeeStroops),
+        totalStroops: netBeforeFeeStroops,
+        serviceFeePi: commission.feePi,
+        netSellerPi: commission.netSellerPi,
+        effectiveRateBps: commission.effectiveRateBps,
+        status: 'AWAITING_PAYMENT',
+        guestCheckoutToken,
+        merchant: merchantInfo,
+      },
+    };
+
     const tx = db.transaction(() => {
       db.prepare(
         `INSERT INTO orders (id, order_reference, external_order_id, merchant_id, store_id, buyer_user_id, buyer_email, subtotal_stroops, discount_stroops, service_fee_stroops, total_stroops, status, source_platform)
@@ -529,6 +587,13 @@ export function createCommerceRouter(db: Database.Database): Router {
         subtotalStroops
       );
 
+      if (scopedIdempotencyKey) {
+        db.prepare(
+          `INSERT INTO idempotency_keys (idempotency_key, scope, response_status, response_body_json)
+           VALUES (?, 'commerce.order.create', 201, ?)`
+        ).run(scopedIdempotencyKey, JSON.stringify(responseBody));
+      }
+
       writeAuditLog(db, {
         actorUserId: req.auth?.userId,
         actorRole: req.auth?.role,
@@ -539,33 +604,23 @@ export function createCommerceRouter(db: Database.Database): Router {
         ipAddress: req.ip,
       });
     });
-    tx();
 
-    const merchantInfo = db
-      .prepare('SELECT id, business_name, verification_status, country, support_email FROM merchants WHERE id = ?')
-      .get(merchantId);
+    try {
+      tx();
+    } catch (err) {
+      if (scopedIdempotencyKey) {
+        const raced = db
+          .prepare('SELECT response_status, response_body_json FROM idempotency_keys WHERE idempotency_key = ?')
+          .get(scopedIdempotencyKey) as { response_status: number; response_body_json: string } | undefined;
+        if (raced) {
+          res.setHeader('X-Idempotent-Replay', 'true');
+          return res.status(raced.response_status).json(JSON.parse(raced.response_body_json));
+        }
+      }
+      throw err;
+    }
 
-    const guestCheckoutToken = createGuestCheckoutToken(orderId, merchantId, getSessionSecret());
-
-    return res.status(201).json({
-      order: {
-        id: orderId,
-        orderReference,
-        externalOrderId: d.externalOrderId ?? null,
-        itemTitle,
-        quantity: d.quantity,
-        subtotalPi: stroopsToPi(subtotalStroops),
-        discountPi: stroopsToPi(discountStroops),
-        totalPi: stroopsToPi(netBeforeFeeStroops),
-        totalStroops: netBeforeFeeStroops,
-        serviceFeePi: commission.feePi,
-        netSellerPi: commission.netSellerPi,
-        effectiveRateBps: commission.effectiveRateBps,
-        status: 'AWAITING_PAYMENT',
-        guestCheckoutToken,
-        merchant: merchantInfo,
-      },
-    });
+    return res.status(201).json(responseBody);
   });
 
   router.get('/orders/:id', (req, res) => {
@@ -662,6 +717,14 @@ export function createCommerceRouter(db: Database.Database): Router {
 
     const items = db.prepare('SELECT * FROM order_items WHERE order_id = ?').all(String(order.id));
     const payment = db.prepare('SELECT * FROM payments WHERE order_id = ? ORDER BY created_at DESC LIMIT 1').get(String(order.id)) as Record<string, unknown> | undefined;
+    let sellerPayout: Record<string, unknown> | undefined;
+    try {
+      sellerPayout = db
+        .prepare('SELECT * FROM seller_payouts WHERE order_id = ? LIMIT 1')
+        .get(String(order.id)) as Record<string, unknown> | undefined;
+    } catch (err) {
+      if (!isMissingSchemaError(err)) throw err;
+    }
 
     return res.json({
       order: {
@@ -676,6 +739,14 @@ export function createCommerceRouter(db: Database.Database): Router {
         ? {
             ...payment,
             amountPi: stroopsToPi(Number(payment.amount_stroops)),
+          }
+        : null,
+      sellerPayout: sellerPayout
+        ? {
+            ...sellerPayout,
+            grossPi: stroopsToPi(Number(sellerPayout.gross_stroops || 0)),
+            commissionPi: stroopsToPi(Number(sellerPayout.commission_stroops || 0)),
+            netPayoutPi: stroopsToPi(Number(sellerPayout.net_payout_stroops || 0)),
           }
         : null,
     });

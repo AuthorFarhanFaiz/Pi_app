@@ -7,6 +7,7 @@ import {
   Calendar,
   CheckCircle2,
   Download,
+  ExternalLink,
   Eye,
   FileText,
   Fingerprint,
@@ -26,6 +27,11 @@ import {
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { startAuthentication } from '@simplewebauthn/browser';
+import {
+  buildPiBlockExplorerTxUrl,
+  getPiNetworkDisplayLabel,
+  PI_BLOCK_EXPLORER_HOME,
+} from '../../packages/shared/src/blockchain';
 import { ApiError, apiRequest, asArray, type AuthUser, type PageRoute } from '../lib/api';
 import { formatUserError, formatWebAuthnBrowserError } from '../lib/errors';
 import { formatDateTime, formatInteger, formatPi, humanizeNetworkMode, humanizeStatus } from '../lib/format';
@@ -149,6 +155,10 @@ export interface ReceiptState {
   netSellerPi: string;
   network: string;
   verifiedByPiApi: boolean;
+  senderAddress?: string | null;
+  receiverAddress?: string | null;
+  piDirection?: string | null;
+  completedAt?: string | null;
 }
 
 function parseRegions(jsonStr: unknown): string {
@@ -1196,7 +1206,16 @@ export function CheckoutPage({
                 txid: string;
                 orderId: string;
                 orderReference: string;
-                receipt: { grossPi: string; feePi: string; netSellerPi: string; network: string; verifiedByPiApi: boolean };
+                receipt: {
+                  grossPi: string;
+                  feePi: string;
+                  netSellerPi: string;
+                  network: string;
+                  verifiedByPiApi: boolean;
+                  senderAddress?: string | null;
+                  receiverAddress?: string | null;
+                  piDirection?: string | null;
+                };
               }>('/api/v1/payments/complete', {
                 method: 'POST',
                 headers: checkoutHeaders,
@@ -1208,6 +1227,7 @@ export function CheckoutPage({
                 paymentId: comp.paymentId,
                 piPaymentId: comp.piPaymentId,
                 txid: comp.txid,
+                completedAt: new Date().toISOString(),
                 ...comp.receipt,
               });
               onNavigate('confirmation');
@@ -1260,7 +1280,16 @@ export function CheckoutPage({
         txid: string;
         orderId: string;
         orderReference: string;
-        receipt: { grossPi: string; feePi: string; netSellerPi: string; network: string; verifiedByPiApi: boolean };
+        receipt: {
+          grossPi: string;
+          feePi: string;
+          netSellerPi: string;
+          network: string;
+          verifiedByPiApi: boolean;
+          senderAddress?: string | null;
+          receiverAddress?: string | null;
+          piDirection?: string | null;
+        };
       }>('/api/v1/payments/complete', {
         method: 'POST',
         headers: checkoutHeaders,
@@ -1273,6 +1302,7 @@ export function CheckoutPage({
         paymentId: comp.paymentId,
         piPaymentId: comp.piPaymentId,
         txid: comp.txid,
+        completedAt: new Date().toISOString(),
         ...comp.receipt,
       });
       onNavigate('confirmation');
@@ -1539,13 +1569,18 @@ export function ConfirmationPage({
     );
   }
 
+  const explorerUrl = buildPiBlockExplorerTxUrl(receipt.txid, receipt.network);
+  const networkLabel = getPiNetworkDisplayLabel(receipt.network);
+
   return (
     <div className="mx-auto max-w-2xl px-4 sm:px-6 py-12 sm:py-16">
       <div className="rounded-lg border border-subtle bg-surface p-6 sm:p-8 space-y-6 shadow-xs">
         <div className="flex items-center gap-3">
           <CheckCircle2 className="h-8 w-8 text-good shrink-0" />
           <div>
-            <div className="text-xs text-good font-semibold">Payment Confirmed</div>
+            <div className="text-xs text-good font-semibold">
+              {receipt.verifiedByPiApi ? 'Verified on Pi Platform API' : 'Testnet Sandbox Payment Confirmed'}
+            </div>
             <h1 className="font-display text-2xl font-bold text-ink">
               Receipt · {receipt.orderReference}
             </h1>
@@ -1553,28 +1588,69 @@ export function ConfirmationPage({
         </div>
 
         <p className="text-xs leading-relaxed text-ink-2">
-          Your payment has been recorded and verified by the backend ledger. You can export statements or track order status anytime in My Orders.
+          Your buyer payment has been recorded and verified by the backend ledger. You can inspect the on-chain transaction on the official Pi Block Explorer or download statements anytime in My Orders.
         </p>
 
         <div className="divide-y divide-subtle text-xs">
           <div className="flex justify-between py-2.5 gap-4">
-            <span className="text-ink-muted">Network</span>
-            <span className="font-mono text-ink">{humanizeNetworkMode(receipt.network)}</span>
+            <span className="text-ink-muted">Verified Network</span>
+            <span className="font-mono font-semibold text-accent">{networkLabel}</span>
+          </div>
+          <div className="flex justify-between py-2.5 gap-4">
+            <span className="text-ink-muted">Verification Status</span>
+            <span className="font-mono text-good">
+              {receipt.verifiedByPiApi ? 'Verified by Pi Platform API' : 'Local Sandbox Verification'}
+            </span>
           </div>
           <div className="flex justify-between py-2.5 gap-4">
             <span className="text-ink-muted">Pi Payment ID</span>
-            <span className="font-mono text-ink truncate max-w-[260px]">
+            <span className="font-mono text-ink truncate max-w-[260px]" title={receipt.piPaymentId}>
               <PrivacyMask>{receipt.piPaymentId}</PrivacyMask>
             </span>
           </div>
-          <div className="flex justify-between py-2.5 gap-4">
-            <span className="text-ink-muted">Blockchain TXID</span>
-            <span className="font-mono text-ink truncate max-w-[260px]">
-              <PrivacyMask>{receipt.txid}</PrivacyMask>
-            </span>
+          <div className="flex flex-wrap items-center justify-between py-2.5 gap-2">
+            <span className="text-ink-muted">Buyer Payment TXID</span>
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="font-mono text-ink truncate max-w-[240px]" title={receipt.txid}>
+                <PrivacyMask>{receipt.txid}</PrivacyMask>
+              </span>
+              {explorerUrl && (
+                <a
+                  href={explorerUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 rounded border border-accent/50 bg-accent-soft px-2 py-0.5 text-[11px] font-medium text-accent hover:underline shrink-0"
+                >
+                  <span>Verify on Pi Explorer</span>
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              )}
+            </div>
           </div>
+          {receipt.senderAddress && (
+            <div className="flex justify-between py-2.5 gap-4">
+              <span className="text-ink-muted">Sender Public Address</span>
+              <span className="font-mono text-ink truncate max-w-[260px]" title={receipt.senderAddress}>
+                <PrivacyMask>{receipt.senderAddress}</PrivacyMask>
+              </span>
+            </div>
+          )}
+          {receipt.receiverAddress && (
+            <div className="flex justify-between py-2.5 gap-4">
+              <span className="text-ink-muted">Receiver App Wallet</span>
+              <span className="font-mono text-ink truncate max-w-[260px]" title={receipt.receiverAddress}>
+                <PrivacyMask>{receipt.receiverAddress}</PrivacyMask>
+              </span>
+            </div>
+          )}
+          {receipt.completedAt && (
+            <div className="flex justify-between py-2.5 gap-4">
+              <span className="text-ink-muted">Confirmation Time</span>
+              <span className="font-mono text-ink tabular-nums">{formatDateTime(receipt.completedAt)}</span>
+            </div>
+          )}
           <div className="flex justify-between py-2.5 gap-4">
-            <span className="text-ink-muted">Total Paid</span>
+            <span className="text-ink-muted">Total Buyer Payment</span>
             <span className="font-mono font-semibold text-accent tabular-nums">
               <PrivacyMask>{formatPi(receipt.grossPi)}</PrivacyMask>
             </span>
@@ -1586,7 +1662,7 @@ export function ConfirmationPage({
             </span>
           </div>
           <div className="flex justify-between py-2.5 gap-4">
-            <span className="text-ink-muted">Seller Net Allocation</span>
+            <span className="text-ink-muted">Seller Net Accrued (Ledger)</span>
             <span className="font-mono text-ink tabular-nums">
               <PrivacyMask>{formatPi(receipt.netSellerPi)}</PrivacyMask>
             </span>
@@ -1594,6 +1670,17 @@ export function ConfirmationPage({
         </div>
 
         <div className="flex flex-wrap gap-3 pt-2">
+          {explorerUrl && (
+            <a
+              href={explorerUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex min-h-[40px] items-center gap-2 rounded-md border border-accent bg-accent-soft px-4 py-2 text-xs font-semibold text-accent hover:bg-accent/20 transition-colors"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              <span>Verify on Pi Block Explorer</span>
+            </a>
+          )}
           <Button type="button" onClick={() => onNavigate('transactions')}>
             View My Orders &amp; Receipts
           </Button>
@@ -1699,6 +1786,7 @@ export function TransactionHistoryPage({
   const [reviewComment, setReviewComment] = useState('');
   const [submittingReview, setSubmittingReview] = useState(false);
   const [reviewedOrderIds, setReviewedOrderIds] = useState<Record<string, boolean>>({});
+  const [detailsModalPayment, setDetailsModalPayment] = useState<Record<string, unknown> | null>(null);
 
   useEffect(() => {
     if (activeView === 'disputes') {
@@ -1741,7 +1829,7 @@ export function TransactionHistoryPage({
   }, [user]);
 
   useEffect(() => {
-    if (!isExportModalOpen && !editingNotePayment && !disputeModalPayment && !viewingDisputePayment && !reviewModalPayment) {
+    if (!isExportModalOpen && !editingNotePayment && !disputeModalPayment && !viewingDisputePayment && !reviewModalPayment && !detailsModalPayment) {
       return;
     }
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1751,11 +1839,12 @@ export function TransactionHistoryPage({
         setDisputeModalPayment(null);
         setViewingDisputePayment(null);
         setReviewModalPayment(null);
+        setDetailsModalPayment(null);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isExportModalOpen, editingNotePayment, disputeModalPayment, viewingDisputePayment, reviewModalPayment]);
+  }, [isExportModalOpen, editingNotePayment, disputeModalPayment, viewingDisputePayment, reviewModalPayment, detailsModalPayment]);
 
   const availableStatuses = useMemo(() => {
     const base = ['COMPLETED', 'PENDING', 'APPROVED', 'CREATED', 'FAILED', 'CANCELLED', 'EXPIRED', 'REFUND_PENDING', 'REFUNDED', 'DISPUTED'];
@@ -2424,9 +2513,28 @@ export function TransactionHistoryPage({
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-ink-muted border-t border-subtle pt-2.5">
-          <span className="font-mono truncate max-w-[180px]">
-            <PrivacyMask>{txDisplay}</PrivacyMask>
-          </span>
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="font-mono truncate max-w-[165px]" title={txDisplay}>
+              <PrivacyMask>{txDisplay}</PrivacyMask>
+            </span>
+            {(() => {
+              const explorerHref = buildPiBlockExplorerTxUrl(
+                p.pi_txid ? String(p.pi_txid) : null,
+                String(p.network_environment || '')
+              );
+              return explorerHref ? (
+                <a
+                  href={explorerHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-medium text-accent hover:underline shrink-0"
+                >
+                  <span>Explorer</span>
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              ) : null;
+            })()}
+          </div>
           <span className="tabular-nums">{formatDateTime(p.created_at)}</span>
         </div>
 
@@ -2438,6 +2546,14 @@ export function TransactionHistoryPage({
         )}
 
         <div className="flex flex-wrap items-center gap-2 border-t border-subtle pt-2.5">
+          <button
+            type="button"
+            onClick={() => setDetailsModalPayment(p)}
+            className="inline-flex min-h-[36px] items-center gap-1 rounded border border-strong bg-surface-alt px-2.5 py-1 text-xs text-ink-2 hover:text-ink cursor-pointer"
+          >
+            <Eye className="h-3 w-3" />
+            <span>Receipt Details</span>
+          </button>
           {recipientAddr && (
             <button
               type="button"
@@ -2538,8 +2654,28 @@ export function TransactionHistoryPage({
     return (
       <tr key={String(p.id)} className="hover:bg-surface-hover/50">
         <td className="px-4 py-3">
-          <div className="font-mono text-ink max-w-[180px] truncate" title={txDisplay}>
-            <PrivacyMask>{txDisplay}</PrivacyMask>
+          <div className="flex items-center gap-1.5">
+            <span className="font-mono text-ink max-w-[165px] truncate" title={txDisplay}>
+              <PrivacyMask>{txDisplay}</PrivacyMask>
+            </span>
+            {(() => {
+              const explorerHref = buildPiBlockExplorerTxUrl(
+                p.pi_txid ? String(p.pi_txid) : null,
+                String(p.network_environment || '')
+              );
+              return explorerHref ? (
+                <a
+                  href={explorerHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title="Verify on Pi Block Explorer"
+                  className="inline-flex items-center gap-0.5 text-[10px] font-medium text-accent hover:underline shrink-0"
+                >
+                  <span>Explorer</span>
+                  <ExternalLink className="h-2.5 w-2.5" />
+                </a>
+              ) : null;
+            })()}
           </div>
           <div className="font-mono text-[11px] text-ink-muted whitespace-nowrap">
             <PrivacyMask>{String(p.order_reference)}</PrivacyMask>
@@ -2600,6 +2736,14 @@ export function TransactionHistoryPage({
           </div>
         </td>
         <td className="px-4 py-3 text-right space-x-2.5 whitespace-nowrap">
+          <button
+            type="button"
+            onClick={() => setDetailsModalPayment(p)}
+            className="inline-flex items-center gap-1 text-xs text-ink-2 hover:text-accent cursor-pointer"
+          >
+            <Eye className="h-3 w-3 shrink-0" />
+            <span>Details</span>
+          </button>
           <button
             type="button"
             onClick={() => openNoteEditor(p)}
@@ -3591,6 +3735,141 @@ export function TransactionHistoryPage({
             </div>
           </form>
         )}
+      </Modal>
+
+      {/* Blockchain Receipt & Verification Modal */}
+      <Modal
+        open={Boolean(detailsModalPayment)}
+        title={
+          detailsModalPayment
+            ? `Receipt · ${String(detailsModalPayment.order_reference || detailsModalPayment.id)}`
+            : 'Transaction Details'
+        }
+        eyebrow="Blockchain & Payment Verification"
+        onClose={() => setDetailsModalPayment(null)}
+      >
+        {detailsModalPayment && (() => {
+          const p = detailsModalPayment;
+          const buyerTxid = p.pi_txid ? String(p.pi_txid) : '';
+          const networkEnv = String(p.network_environment || 'TESTNET');
+          const buyerExplorerUrl = buildPiBlockExplorerTxUrl(buyerTxid || null, networkEnv);
+          const sellerPayoutTxid = p.seller_payout_txid ? String(p.seller_payout_txid) : '';
+          const sellerPayoutExplorerUrl = buildPiBlockExplorerTxUrl(sellerPayoutTxid || null, networkEnv);
+          const verifiedByPi = Boolean(Number(p.verified_by_pi_api || 0));
+          const confirmationTs = p.pi_completed_at || p.completed_at;
+          return (
+            <div className="space-y-4 text-xs">
+              <div className="divide-y divide-subtle rounded-md border border-subtle bg-surface-alt px-3.5">
+                <div className="flex justify-between gap-4 py-2.5">
+                  <span className="text-ink-muted">Seller</span>
+                  <span className="font-medium text-ink text-right">{String(p.business_name || 'Merchant')}</span>
+                </div>
+                <div className="flex justify-between gap-4 py-2.5">
+                  <span className="text-ink-muted">Amount Paid</span>
+                  <span className="font-mono font-semibold text-accent tabular-nums">
+                    <PrivacyMask>{formatPi(String(p.amountPi || '0'))}</PrivacyMask>
+                  </span>
+                </div>
+                <div className="flex justify-between gap-4 py-2.5">
+                  <span className="text-ink-muted">Verified Network</span>
+                  <span className="font-mono font-semibold text-ink">{getPiNetworkDisplayLabel(networkEnv)}</span>
+                </div>
+                <div className="flex justify-between gap-4 py-2.5">
+                  <span className="text-ink-muted">Verification Status</span>
+                  <StatusText tone={verifiedByPi ? 'good' : 'warn'}>
+                    {verifiedByPi ? 'Verified by Pi Platform API' : 'Pending / Local Record'}
+                  </StatusText>
+                </div>
+                <div className="flex justify-between gap-4 py-2.5">
+                  <span className="text-ink-muted">Pi Payment ID</span>
+                  <span className="font-mono text-ink break-all text-right max-w-[260px]">
+                    <PrivacyMask>{String(p.pi_payment_id || p.id)}</PrivacyMask>
+                  </span>
+                </div>
+                <div className="flex flex-col gap-1.5 py-2.5">
+                  <span className="text-ink-muted">Buyer Payment TXID (User-to-App)</span>
+                  <span className="font-mono text-ink break-all">
+                    {buyerTxid ? <PrivacyMask>{buyerTxid}</PrivacyMask> : 'Not yet confirmed on-chain'}
+                  </span>
+                  {buyerExplorerUrl ? (
+                    <a
+                      href={buyerExplorerUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex w-fit items-center gap-1.5 rounded border border-accent bg-accent-soft px-2.5 py-1 text-[11px] font-semibold text-accent hover:underline"
+                    >
+                      <ExternalLink className="h-3 w-3" />
+                      <span>Verify Buyer TX on Pi Block Explorer</span>
+                    </a>
+                  ) : (
+                    <a
+                      href={PI_BLOCK_EXPLORER_HOME}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex w-fit items-center gap-1 text-[11px] text-ink-muted hover:text-accent hover:underline"
+                    >
+                      <ExternalLink className="h-3 w-3" />
+                      <span>Open Official Pi Block Explorer</span>
+                    </a>
+                  )}
+                </div>
+                <div className="flex justify-between gap-4 py-2.5">
+                  <span className="text-ink-muted">Sender Public Address</span>
+                  <span className="font-mono text-ink break-all text-right max-w-[260px]">
+                    {p.sender_address ? <PrivacyMask>{String(p.sender_address)}</PrivacyMask> : 'Visible on Pi Block Explorer'}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-4 py-2.5">
+                  <span className="text-ink-muted">Receiver Public Address</span>
+                  <span className="font-mono text-ink break-all text-right max-w-[260px]">
+                    {p.receiver_address
+                      ? <PrivacyMask>{String(p.receiver_address)}</PrivacyMask>
+                      : p.recipient_address
+                        ? <PrivacyMask>{String(p.recipient_address)}</PrivacyMask>
+                        : 'TRADE CONNECT PI App Wallet'}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-4 py-2.5">
+                  <span className="text-ink-muted">Confirmation Timestamp</span>
+                  <span className="font-mono text-ink tabular-nums">
+                    {confirmationTs ? formatDateTime(confirmationTs) : 'Pending'}
+                  </span>
+                </div>
+                <div className="flex flex-col gap-1 py-2.5">
+                  <div className="flex justify-between gap-4">
+                    <span className="text-ink-muted">Seller Payout Settlement (Separate)</span>
+                    <span className="font-mono text-ink">
+                      {p.seller_payout_status ? humanizeStatus(p.seller_payout_status) : 'Accrued in Seller Ledger'}
+                    </span>
+                  </div>
+                  {sellerPayoutTxid && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <span className="font-mono text-[11px] text-good break-all">
+                        Payout TXID: <PrivacyMask>{sellerPayoutTxid}</PrivacyMask>
+                      </span>
+                      {sellerPayoutExplorerUrl && (
+                        <a
+                          href={sellerPayoutExplorerUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-accent hover:underline"
+                        >
+                          <span>Verify Payout TX</span>
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+              <div className="flex justify-end">
+                <Button type="button" variant="secondary" size="sm" onClick={() => setDetailsModalPayment(null)}>
+                  Close
+                </Button>
+              </div>
+            </div>
+          );
+        })()}
       </Modal>
 
       <QrScannerModal

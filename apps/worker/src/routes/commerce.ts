@@ -14,6 +14,11 @@ import {
 import { buildAuditInsertStatement, getClientIp, requireAuth, requireRole } from '../security.ts';
 import type { WorkerEnv, WorkerVariables } from '../types.ts';
 
+function isMissingSchemaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /no such table|no such column|has no column named/i.test(msg);
+}
+
 export function createCommerceRoutes() {
   const app = new Hono<{ Bindings: WorkerEnv; Variables: WorkerVariables }>();
 
@@ -452,6 +457,39 @@ export function createCommerceRoutes() {
       );
     }
 
+    const rawIdemKey = (c.req.header('idempotency-key') || '').trim();
+    let scopedIdempotencyKey: string | null = null;
+    if (rawIdemKey) {
+      if (rawIdemKey.length < 8 || rawIdemKey.length > 128) {
+        return c.json(
+          {
+            error: 'VALIDATION_ERROR',
+            message: 'Idempotency-Key header must be between 8 and 128 characters.',
+          },
+          400
+        );
+      }
+      const callerScope =
+        auth?.authType === 'API_KEY' && auth.merchantId
+          ? `api:${auth.merchantId}`
+          : auth?.authType === 'SESSION' && auth.userId
+            ? `user:${auth.userId}`
+            : `guest:${resolvedBuyerEmail}`;
+      scopedIdempotencyKey = `order_create:${callerScope}:${rawIdemKey}`;
+
+      const existingIdem = await db
+        .prepare('SELECT response_status, response_body_json FROM idempotency_keys WHERE idempotency_key = ?')
+        .bind(scopedIdempotencyKey)
+        .first<{ response_status: number; response_body_json: string }>();
+      if (existingIdem) {
+        c.header('X-Idempotent-Replay', 'true');
+        return c.json(
+          JSON.parse(existingIdem.response_body_json) as Record<string, unknown>,
+          existingIdem.response_status as 201
+        );
+      }
+    }
+
     let merchantId = '';
     let planTier = PlanTier.FREE;
     let customFeeBps: number | null = null;
@@ -563,6 +601,37 @@ export function createCommerceRoutes() {
     const orderId = generateId('ord');
     const orderReference = `PTC-${Date.now().toString(36).toUpperCase()}-${generateOpaqueToken(2).toUpperCase()}`;
 
+    const merchantInfo = await db
+      .prepare('SELECT id, business_name, verification_status, country, support_email FROM merchants WHERE id = ?')
+      .bind(merchantId)
+      .first();
+
+    const guestCheckoutToken = await createGuestCheckoutTokenAsync(
+      orderId,
+      merchantId,
+      c.get('runtimeConfig').sessionSecret
+    );
+
+    const responseBody = {
+      order: {
+        id: orderId,
+        orderReference,
+        externalOrderId: d.externalOrderId ?? null,
+        itemTitle,
+        quantity: d.quantity,
+        subtotalPi: stroopsToPi(subtotalStroops),
+        discountPi: stroopsToPi(discountStroops),
+        totalPi: stroopsToPi(netBeforeFeeStroops),
+        totalStroops: netBeforeFeeStroops,
+        serviceFeePi: commission.feePi,
+        netSellerPi: commission.netSellerPi,
+        effectiveRateBps: commission.effectiveRateBps,
+        status: 'AWAITING_PAYMENT',
+        guestCheckoutToken,
+        merchant: merchantInfo,
+      },
+    };
+
     const auditStmt = await buildAuditInsertStatement(db, {
       actorUserId: auth?.userId,
       actorRole: auth?.role,
@@ -573,7 +642,7 @@ export function createCommerceRoutes() {
       ipAddress: getClientIp(c.req.raw.headers),
     });
 
-    await db.batch([
+    const orderBatch: D1PreparedStatement[] = [
       db
         .prepare(
           `INSERT INTO orders (id, order_reference, external_order_id, merchant_id, store_id, buyer_user_id, buyer_email, subtotal_stroops, discount_stroops, service_fee_stroops, total_stroops, status, source_platform)
@@ -609,41 +678,39 @@ export function createCommerceRoutes() {
           subtotalStroops
         ),
       auditStmt.statement,
-    ]);
+    ];
 
-    const merchantInfo = await db
-      .prepare('SELECT id, business_name, verification_status, country, support_email FROM merchants WHERE id = ?')
-      .bind(merchantId)
-      .first();
+    if (scopedIdempotencyKey) {
+      orderBatch.push(
+        db
+          .prepare(
+            `INSERT INTO idempotency_keys (idempotency_key, scope, response_status, response_body_json)
+             VALUES (?, 'commerce.order.create', 201, ?)`
+          )
+          .bind(scopedIdempotencyKey, JSON.stringify(responseBody))
+      );
+    }
 
-    const guestCheckoutToken = await createGuestCheckoutTokenAsync(
-      orderId,
-      merchantId,
-      c.get('runtimeConfig').sessionSecret
-    );
+    try {
+      await db.batch(orderBatch);
+    } catch (err) {
+      if (scopedIdempotencyKey) {
+        const raced = await db
+          .prepare('SELECT response_status, response_body_json FROM idempotency_keys WHERE idempotency_key = ?')
+          .bind(scopedIdempotencyKey)
+          .first<{ response_status: number; response_body_json: string }>();
+        if (raced) {
+          c.header('X-Idempotent-Replay', 'true');
+          return c.json(
+            JSON.parse(raced.response_body_json) as Record<string, unknown>,
+            raced.response_status as 201
+          );
+        }
+      }
+      throw err;
+    }
 
-    return c.json(
-      {
-        order: {
-          id: orderId,
-          orderReference,
-          externalOrderId: d.externalOrderId ?? null,
-          itemTitle,
-          quantity: d.quantity,
-          subtotalPi: stroopsToPi(subtotalStroops),
-          discountPi: stroopsToPi(discountStroops),
-          totalPi: stroopsToPi(netBeforeFeeStroops),
-          totalStroops: netBeforeFeeStroops,
-          serviceFeePi: commission.feePi,
-          netSellerPi: commission.netSellerPi,
-          effectiveRateBps: commission.effectiveRateBps,
-          status: 'AWAITING_PAYMENT',
-          guestCheckoutToken,
-          merchant: merchantInfo,
-        },
-      },
-      201
-    );
+    return c.json(responseBody, 201);
   });
 
   app.get('/orders/:id', async (c) => {
@@ -756,12 +823,20 @@ export function createCommerceRoutes() {
       return c.json({ error: 'FORBIDDEN', message: 'You do not have permission to view this order.' }, 403);
     }
 
-    const [itemsRes, payment] = await Promise.all([
+    const [itemsRes, payment, sellerPayout] = await Promise.all([
       db.prepare('SELECT * FROM order_items WHERE order_id = ?').bind(String(order.id)).all(),
       db
         .prepare('SELECT * FROM payments WHERE order_id = ? ORDER BY created_at DESC LIMIT 1')
         .bind(String(order.id))
         .first<Record<string, unknown>>(),
+      db
+        .prepare('SELECT * FROM seller_payouts WHERE order_id = ? LIMIT 1')
+        .bind(String(order.id))
+        .first<Record<string, unknown>>()
+        .catch((err) => {
+          if (isMissingSchemaError(err)) return null;
+          throw err;
+        }),
     ]);
 
     return c.json({
@@ -777,6 +852,14 @@ export function createCommerceRoutes() {
         ? {
             ...payment,
             amountPi: stroopsToPi(Number(payment.amount_stroops)),
+          }
+        : null,
+      sellerPayout: sellerPayout
+        ? {
+            ...sellerPayout,
+            grossPi: stroopsToPi(Number(sellerPayout.gross_stroops || 0)),
+            commissionPi: stroopsToPi(Number(sellerPayout.commission_stroops || 0)),
+            netPayoutPi: stroopsToPi(Number(sellerPayout.net_payout_stroops || 0)),
           }
         : null,
     });

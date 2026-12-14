@@ -6,10 +6,13 @@ import {
   Circle,
   Copy,
   Download,
+  ExternalLink,
+  Eye,
   Fingerprint,
   KeyRound,
   Package,
   QrCode,
+  RefreshCw,
   Search,
   Send,
   ShieldCheck,
@@ -22,6 +25,11 @@ import {
   startAuthentication,
   startRegistration,
 } from '@simplewebauthn/browser';
+import {
+  buildPiBlockExplorerTxUrl,
+  getPiNetworkDisplayLabel,
+  PI_BLOCK_EXPLORER_HOME,
+} from '../../packages/shared/src/blockchain';
 import { SUBSCRIPTION_PLANS } from '../../packages/shared/src/pi-constants';
 import { ApiError, apiRequest, asArray, setCsrfToken, type AuthUser, type PageRoute } from '../lib/api';
 import { formatUserError, formatWebAuthnBrowserError } from '../lib/errors';
@@ -42,6 +50,7 @@ import {
   ConfirmDialog,
   EmptyState,
   InputField,
+  Modal,
   PageHeader,
   PasswordInput,
   StatusText,
@@ -263,6 +272,10 @@ export function MerchantDashboardPage({
   const [qsMemo, setQsMemo] = useState('Quick Send Pi Payment Request');
   const [favAddressInput, setFavAddressInput] = useState('');
   const [favLabelInput, setFavLabelInput] = useState('');
+  const [ordersRefreshing, setOrdersRefreshing] = useState(false);
+  const [ordersAutoRefresh, setOrdersAutoRefresh] = useState(false);
+  const [selectedOrderDetail, setSelectedOrderDetail] = useState<Record<string, unknown> | null>(null);
+  const [payoutBusyId, setPayoutBusyId] = useState('');
 
   useEffect(() => {
     void detectWebAuthnCapabilities().then(setWebauthnCaps);
@@ -322,6 +335,14 @@ export function MerchantDashboardPage({
     }
   }, [user]);
 
+  useEffect(() => {
+    if (section !== 'orders' || !ordersAutoRefresh || !user || user.role === 'BUYER') return;
+    const timer = window.setInterval(() => {
+      void loadDashboard();
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, [section, ordersAutoRefresh, user]);
+
   if (!user || user.role === 'BUYER') {
     return (
       <div className="mx-auto max-w-2xl px-4 sm:px-6 py-20">
@@ -343,6 +364,7 @@ export function MerchantDashboardPage({
   const webhooks = asArray<Record<string, unknown>>(data?.webhooks);
   const webhookLogs = asArray<Record<string, unknown>>(data?.webhookLogs);
   const recentOrders = asArray<Record<string, unknown>>(data?.recentOrders);
+  const sellerPayouts = asArray<Record<string, unknown>>(data?.sellerPayouts);
   const refunds = asArray<Record<string, unknown>>(data?.refunds);
   const disputes = asArray<Record<string, unknown>>(data?.disputes);
   const notifications = asArray<Record<string, unknown>>(data?.notifications);
@@ -1089,6 +1111,41 @@ export function MerchantDashboardPage({
     }
   };
 
+  const handleRefreshOrders = async () => {
+    setOrdersRefreshing(true);
+    setError('');
+    try {
+      await loadDashboard();
+      setNotice('Orders, payment ledger, and seller payout records refreshed.');
+    } finally {
+      setOrdersRefreshing(false);
+    }
+  };
+
+  const handleRequestManualPayout = async (payoutId: string, orderRef: string) => {
+    setError('');
+    setNotice('');
+    setPayoutBusyId(payoutId);
+    try {
+      const res = await apiRequest<{ message?: string; status?: string }>(
+        `/api/v1/merchants/payouts/${encodeURIComponent(payoutId)}/request`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ mode: 'MANUAL_REVIEW' }),
+        }
+      );
+      setNotice(
+        res.message ||
+          `Order ${orderRef} queued for manual payout review. On-chain payout TXID will appear once settled.`
+      );
+      await loadDashboard();
+    } catch (err) {
+      setError(formatUserError(err));
+    } finally {
+      setPayoutBusyId('');
+    }
+  };
+
   const handleRespondDispute = async (disputeId: string) => {
     const responseText = (disputeResponses[disputeId] || '').trim();
     if (responseText.length < 5) {
@@ -1606,30 +1663,45 @@ export function MerchantDashboardPage({
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
+              <div className="grid grid-cols-2 gap-4 lg:grid-cols-5">
                 <div className="rounded-lg border border-subtle bg-surface p-4">
                   <div className="text-xs text-ink-muted">Total Orders</div>
                   <div className="mt-1 font-mono text-2xl font-semibold text-ink tabular-nums">
                     {formatInteger(metrics.totalOrders ?? 0)}
                   </div>
+                  <div className="mt-1 text-[11px] text-ink-muted">
+                    {formatInteger(metrics.paidOrders ?? 0)} verified paid/fulfilled
+                  </div>
                 </div>
                 <div className="rounded-lg border border-subtle bg-surface p-4">
-                  <div className="text-xs text-ink-muted">Gross Volume</div>
+                  <div className="text-xs text-ink-muted">Verified Buyer Gross</div>
                   <div className="mt-1 font-mono text-2xl font-semibold text-accent tabular-nums">
                     <PrivacyMask>{formatPi(metrics.grossPi ?? '0')}</PrivacyMask>
                   </div>
+                  <div className="mt-1 text-[11px] text-ink-muted">
+                    Refunded: <PrivacyMask>{formatPi(metrics.refundedPi ?? '0')}</PrivacyMask>
+                  </div>
                 </div>
                 <div className="rounded-lg border border-subtle bg-surface p-4">
-                  <div className="text-xs text-ink-muted">Service Fees</div>
+                  <div className="text-xs text-ink-muted">Platform Commission</div>
                   <div className="mt-1 font-mono text-2xl font-semibold text-ink tabular-nums">
                     <PrivacyMask>{formatPi(metrics.feesPi ?? '0')}</PrivacyMask>
                   </div>
+                  <div className="mt-1 text-[11px] text-ink-muted">Paid orders only (net of refunds)</div>
                 </div>
                 <div className="rounded-lg border border-subtle bg-surface p-4">
-                  <div className="text-xs text-ink-muted">Net Earnings</div>
+                  <div className="text-xs text-ink-muted">Accrued Net Ledger (Unpaid)</div>
                   <div className="mt-1 font-mono text-2xl font-semibold text-ink tabular-nums">
-                    <PrivacyMask>{formatPi(metrics.netSellerPi ?? '0')}</PrivacyMask>
+                    <PrivacyMask>{formatPi(metrics.unpaidSellerBalancePi ?? metrics.netSellerPi ?? '0')}</PrivacyMask>
                   </div>
+                  <div className="mt-1 text-[11px] text-warn">Ledger balance — not yet paid out</div>
+                </div>
+                <div className="rounded-lg border border-subtle bg-surface p-4">
+                  <div className="text-xs text-ink-muted">Verified Seller Payouts</div>
+                  <div className="mt-1 font-mono text-2xl font-semibold text-good tabular-nums">
+                    <PrivacyMask>{formatPi(metrics.verifiedPayoutsPi ?? '0')}</PrivacyMask>
+                  </div>
+                  <div className="mt-1 text-[11px] text-ink-muted">On-chain verified payouts only</div>
                 </div>
               </div>
 
@@ -2182,7 +2254,38 @@ export function MerchantDashboardPage({
           {section === 'orders' && (
             <div className="space-y-6">
               <div className="rounded-lg border border-subtle bg-surface p-6 space-y-4">
-                <h2 className="font-display text-lg font-semibold text-ink">Orders &amp; Payment Reconciliation</h2>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="font-display text-lg font-semibold text-ink">Orders &amp; Payment Reconciliation</h2>
+                    <p className="text-xs text-ink-muted">
+                      Verify buyer Pi transactions on the official Pi Block Explorer, reconcile pending payments, and mark fulfilled orders.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      disabled={ordersRefreshing}
+                      onClick={() => void handleRefreshOrders()}
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${ordersRefreshing ? 'animate-spin' : ''}`} />
+                      <span>{ordersRefreshing ? 'Refreshing...' : 'Refresh Orders'}</span>
+                    </Button>
+                    <button
+                      type="button"
+                      aria-pressed={ordersAutoRefresh}
+                      onClick={() => setOrdersAutoRefresh((prev) => !prev)}
+                      className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium cursor-pointer transition-colors ${
+                        ordersAutoRefresh
+                          ? 'border-accent bg-accent-soft text-accent'
+                          : 'border-strong bg-surface-alt text-ink-2 hover:text-ink'
+                      }`}
+                    >
+                      <span>Auto-Refresh (30s): {ordersAutoRefresh ? 'On' : 'Off'}</span>
+                    </button>
+                  </div>
+                </div>
                 {recentOrders.length === 0 ? (
                   <p className="text-xs text-ink-muted">No buyer orders received yet.</p>
                 ) : (
@@ -2195,6 +2298,8 @@ export function MerchantDashboardPage({
                         const isFulfilled = String(o.status) === 'FULFILLED';
                         const piPaymentId = o.pi_payment_id ? String(o.pi_payment_id) : '';
                         const piTxid = o.pi_txid ? String(o.pi_txid) : '';
+                        const networkEnv = String(o.network_environment || 'TESTNET');
+                        const explorerHref = buildPiBlockExplorerTxUrl(piTxid || null, networkEnv);
                         const payStatus = String(o.payment_status || 'UNPAID');
                         const localSettlementStatus = String(o.local_settlement_status || 'NONE');
                         const needsRecovery =
@@ -2214,13 +2319,44 @@ export function MerchantDashboardPage({
                               </StatusText>
                             </div>
                             <div className="text-ink-2 truncate">{String(o.buyer_email)}</div>
-                            <div className="text-ink-muted">
-                              Payment: {humanizeStatus(payStatus)}
+                            <div className="text-ink-muted space-y-0.5">
+                              <div>
+                                Buyer Payment: {humanizeStatus(payStatus)} · {getPiNetworkDisplayLabel(networkEnv)}
+                              </div>
                               {piTxid ? (
-                                <span className="block font-mono text-[10px] text-good truncate mt-0.5" title={piTxid}>
-                                  TXID: <PrivacyMask>{piTxid}</PrivacyMask>
-                                </span>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-mono text-[10px] text-good truncate max-w-[170px]" title={piTxid}>
+                                    TXID: <PrivacyMask>{piTxid}</PrivacyMask>
+                                  </span>
+                                  {explorerHref && (
+                                    <a
+                                      href={explorerHref}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-0.5 text-[11px] font-medium text-accent hover:underline"
+                                    >
+                                      <span>Verify on Explorer</span>
+                                      <ExternalLink className="h-3 w-3" />
+                                    </a>
+                                  )}
+                                </div>
                               ) : null}
+                              {Boolean(o.seller_payout_status) && (
+                                <div className="text-[11px] text-ink-2">
+                                  Seller Payout: {humanizeStatus(o.seller_payout_status)}
+                                </div>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap gap-2 border-t border-subtle pt-2">
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="secondary"
+                                onClick={() => setSelectedOrderDetail(o)}
+                              >
+                                <Eye className="h-3.5 w-3.5" />
+                                <span>Blockchain Details</span>
+                              </Button>
                             </div>
                             {canReconcile && (
                               <div className="border-t border-subtle pt-2">
@@ -2263,10 +2399,11 @@ export function MerchantDashboardPage({
                       <table className="w-full text-left text-xs">
                         <thead className="border-b border-subtle text-ink-muted">
                           <tr>
-                            <th className="py-2">Order Ref</th>
-                            <th className="py-2">Buyer</th>
-                            <th className="py-2">Order Status</th>
-                            <th className="py-2">Pi Payment</th>
+                            <th className="py-2 pr-3">Order Ref</th>
+                            <th className="py-2 pr-3">Buyer</th>
+                            <th className="py-2 pr-3">Order Status</th>
+                            <th className="py-2 pr-3">Buyer Pi Payment</th>
+                            <th className="py-2 pr-3">Seller Payout</th>
                             <th className="py-2 text-right">Actions</th>
                           </tr>
                         </thead>
@@ -2278,6 +2415,8 @@ export function MerchantDashboardPage({
                             const isFulfilled = String(o.status) === 'FULFILLED';
                             const piPaymentId = o.pi_payment_id ? String(o.pi_payment_id) : '';
                             const piTxid = o.pi_txid ? String(o.pi_txid) : '';
+                            const networkEnv = String(o.network_environment || 'TESTNET');
+                            const explorerHref = buildPiBlockExplorerTxUrl(piTxid || null, networkEnv);
                             const payStatus = String(o.payment_status || 'UNPAID');
                             const localSettlementStatus = String(o.local_settlement_status || 'NONE');
                             const needsRecovery =
@@ -2288,69 +2427,96 @@ export function MerchantDashboardPage({
                               (payStatus === 'PENDING' || payStatus === 'APPROVED' || needsRecovery);
                             return (
                               <tr key={oid}>
-                                <td className="py-2.5 text-ink">
+                                <td className="py-2.5 pr-3 text-ink whitespace-nowrap">
                                   <PrivacyMask>{oRef}</PrivacyMask>
                                 </td>
-                                <td className="py-2.5 font-sans text-ink-2">{String(o.buyer_email)}</td>
-                                <td className="py-2.5">
+                                <td className="py-2.5 pr-3 font-sans text-ink-2">{String(o.buyer_email)}</td>
+                                <td className="py-2.5 pr-3 whitespace-nowrap">
                                   <StatusText tone={isPaid || isFulfilled ? 'good' : 'gold'}>
                                     {humanizeStatus(o.status)}
                                   </StatusText>
                                 </td>
-                                <td className="py-2.5 text-ink-muted">
+                                <td className="py-2.5 pr-3 text-ink-muted">
                                   <div>{humanizeStatus(payStatus)}</div>
                                   {piTxid ? (
-                                    <div className="font-mono text-[10px] text-good max-w-[160px] truncate" title={piTxid}>
-                                      <PrivacyMask>{piTxid}</PrivacyMask>
+                                    <div className="flex items-center gap-1.5 mt-0.5">
+                                      <span className="font-mono text-[10px] text-good max-w-[130px] truncate" title={piTxid}>
+                                        <PrivacyMask>{piTxid}</PrivacyMask>
+                                      </span>
+                                      {explorerHref && (
+                                        <a
+                                          href={explorerHref}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          className="inline-flex items-center gap-0.5 font-sans text-[10px] font-medium text-accent hover:underline shrink-0"
+                                        >
+                                          <span>Explorer</span>
+                                          <ExternalLink className="h-2.5 w-2.5" />
+                                        </a>
+                                      )}
                                     </div>
                                   ) : null}
                                 </td>
+                                <td className="py-2.5 pr-3 font-sans text-[11px] text-ink-2 whitespace-nowrap">
+                                  {isPaid || isFulfilled || o.seller_payout_status
+                                    ? humanizeStatus(o.seller_payout_status || 'UNPAID_LEDGER_ACCRUED')
+                                    : '—'}
+                                </td>
                                 <td className="py-2.5 font-sans text-right">
-                                  {needsRecovery && canReconcile ? (
+                                  <div className="inline-flex items-center justify-end gap-2">
                                     <Button
                                       type="button"
                                       size="sm"
-                                      variant="secondary"
-                                      disabled={reconcileBusyId === piPaymentId}
-                                      onClick={() => void handleReconcileOrderPayment(piPaymentId, oRef)}
+                                      variant="ghost"
+                                      onClick={() => setSelectedOrderDetail(o)}
                                     >
-                                      {reconcileBusyId === piPaymentId ? 'Reconciling...' : 'Reconcile'}
+                                      <Eye className="h-3.5 w-3.5" />
+                                      <span>Details</span>
                                     </Button>
-                                  ) : isPaid ? (
-                                    <div className="inline-flex items-center gap-2">
-                                      <input
-                                        aria-label={`Tracking reference for ${oRef}`}
-                                        placeholder="Tracking / note (optional)"
-                                        value={fulfillTracking[oid] || ''}
-                                        onChange={(e) =>
-                                          setFulfillTracking((prev) => ({ ...prev, [oid]: e.target.value }))
-                                        }
-                                        className="w-40 min-h-[34px] rounded border border-strong bg-surface-alt px-2 py-1 text-xs text-ink"
-                                      />
+                                    {needsRecovery && canReconcile ? (
                                       <Button
                                         type="button"
                                         size="sm"
-                                        disabled={fulfillBusyId === oid}
-                                        onClick={() => void handleFulfillOrder(oid, oRef)}
+                                        variant="secondary"
+                                        disabled={reconcileBusyId === piPaymentId}
+                                        onClick={() => void handleReconcileOrderPayment(piPaymentId, oRef)}
                                       >
-                                        {fulfillBusyId === oid ? 'Saving...' : 'Mark Fulfilled'}
+                                        {reconcileBusyId === piPaymentId ? 'Reconciling...' : 'Reconcile'}
                                       </Button>
-                                    </div>
-                                  ) : isFulfilled ? (
-                                    <span className="text-good font-medium">Fulfilled</span>
-                                  ) : canReconcile ? (
-                                    <Button
-                                      type="button"
-                                      size="sm"
-                                      variant="secondary"
-                                      disabled={reconcileBusyId === piPaymentId}
-                                      onClick={() => void handleReconcileOrderPayment(piPaymentId, oRef)}
-                                    >
-                                      {reconcileBusyId === piPaymentId ? 'Reconciling...' : 'Reconcile'}
-                                    </Button>
-                                  ) : (
-                                    <span className="text-ink-muted">—</span>
-                                  )}
+                                    ) : isPaid ? (
+                                      <div className="inline-flex items-center gap-2">
+                                        <input
+                                          aria-label={`Tracking reference for ${oRef}`}
+                                          placeholder="Tracking / note (optional)"
+                                          value={fulfillTracking[oid] || ''}
+                                          onChange={(e) =>
+                                            setFulfillTracking((prev) => ({ ...prev, [oid]: e.target.value }))
+                                          }
+                                          className="w-36 min-h-[34px] rounded border border-strong bg-surface-alt px-2 py-1 text-xs text-ink"
+                                        />
+                                        <Button
+                                          type="button"
+                                          size="sm"
+                                          disabled={fulfillBusyId === oid}
+                                          onClick={() => void handleFulfillOrder(oid, oRef)}
+                                        >
+                                          {fulfillBusyId === oid ? 'Saving...' : 'Mark Fulfilled'}
+                                        </Button>
+                                      </div>
+                                    ) : isFulfilled ? (
+                                      <span className="text-good font-medium">Fulfilled</span>
+                                    ) : canReconcile ? (
+                                      <Button
+                                        type="button"
+                                        size="sm"
+                                        variant="secondary"
+                                        disabled={reconcileBusyId === piPaymentId}
+                                        onClick={() => void handleReconcileOrderPayment(piPaymentId, oRef)}
+                                      >
+                                        {reconcileBusyId === piPaymentId ? 'Reconciling...' : 'Reconcile'}
+                                      </Button>
+                                    ) : null}
+                                  </div>
                                 </td>
                               </tr>
                             );
@@ -2359,6 +2525,136 @@ export function MerchantDashboardPage({
                       </table>
                     </div>
                   </>
+                )}
+              </div>
+
+              <div className="rounded-lg border border-subtle bg-surface p-6 space-y-4">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h3 className="font-display text-base font-semibold text-ink">
+                      Seller Payout Ledger &amp; Settlement Status
+                    </h3>
+                    <p className="text-xs text-ink-2">
+                      Separates verified buyer User-to-App payments from your accrued seller net ledger and actual on-chain seller payouts.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3 font-mono text-xs">
+                    <span className="text-warn">
+                      Unpaid Ledger: <PrivacyMask>{formatPi(metrics.unpaidSellerBalancePi ?? metrics.netSellerPi ?? '0')}</PrivacyMask>
+                    </span>
+                    <span className="text-good">
+                      Verified Paid Out: <PrivacyMask>{formatPi(metrics.verifiedPayoutsPi ?? '0')}</PrivacyMask>
+                    </span>
+                  </div>
+                </div>
+
+                {!custodialA2uEnabled && (
+                  <AlertBanner
+                    variant="info"
+                    title="Automated Pi A2U Seller Payouts Disabled"
+                    message="ENABLE_CUSTODIAL_A2U_PAYOUTS is disabled. Verified buyer payments accrue in your seller net ledger below until Pi Network KYB, A2U wallet eligibility, and platform owner approval are completed. You may queue eligible paid orders for manual payout review."
+                  />
+                )}
+
+                {sellerPayouts.length === 0 ? (
+                  <p className="text-xs text-ink-muted">
+                    No individual seller payout ledger entries recorded yet. Completed orders accrue here automatically after payment verification.
+                  </p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="border-b border-subtle text-ink-muted">
+                        <tr>
+                          <th className="py-2 pr-3">Order Ref</th>
+                          <th className="py-2 pr-3">Gross / Fee / Net</th>
+                          <th className="py-2 pr-3">Payout Status</th>
+                          <th className="py-2 pr-3">Seller Payout TXID</th>
+                          <th className="py-2 text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-subtle">
+                        {sellerPayouts.map((sp) => {
+                          const spId = String(sp.id);
+                          const spOrderRef = String(sp.order_reference || sp.order_id);
+                          const spStatus = String(sp.status || 'UNPAID_LEDGER_ACCRUED');
+                          const spNetwork = String(sp.network_environment || 'TESTNET');
+                          const payoutTxid = sp.payout_txid ? String(sp.payout_txid) : '';
+                          const payoutExplorerHref = buildPiBlockExplorerTxUrl(payoutTxid || null, spNetwork);
+                          const canRequestReview = spStatus === 'UNPAID_LEDGER_ACCRUED' || spStatus === 'FAILED';
+                          return (
+                            <tr key={spId}>
+                              <td className="py-2.5 pr-3 font-mono text-ink whitespace-nowrap">
+                                <PrivacyMask>{spOrderRef}</PrivacyMask>
+                                <div className="text-[10px] text-ink-muted">{getPiNetworkDisplayLabel(spNetwork)}</div>
+                              </td>
+                              <td className="py-2.5 pr-3 font-mono tabular-nums whitespace-nowrap">
+                                <div className="text-ink">
+                                  Net: <span className="font-semibold text-accent"><PrivacyMask>{formatPi(String(sp.netPayoutPi || '0'))}</PrivacyMask></span>
+                                </div>
+                                <div className="text-[10px] text-ink-muted">
+                                  Gross {formatPi(String(sp.grossPi || '0'))} · Fee {formatPi(String(sp.commissionPi || '0'))}
+                                </div>
+                              </td>
+                              <td className="py-2.5 pr-3 whitespace-nowrap">
+                                <StatusText
+                                  tone={
+                                    spStatus === 'SETTLED'
+                                      ? 'good'
+                                      : spStatus === 'REVERSED_REFUND' || spStatus === 'FAILED'
+                                        ? 'bad'
+                                        : 'warn'
+                                  }
+                                >
+                                  {humanizeStatus(spStatus)}
+                                </StatusText>
+                              </td>
+                              <td className="py-2.5 pr-3 font-mono text-[11px]">
+                                {payoutTxid ? (
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="text-good max-w-[140px] truncate" title={payoutTxid}>
+                                      <PrivacyMask>{payoutTxid}</PrivacyMask>
+                                    </span>
+                                    {payoutExplorerHref && (
+                                      <a
+                                        href={payoutExplorerHref}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="inline-flex items-center gap-0.5 font-sans text-[10px] font-medium text-accent hover:underline"
+                                      >
+                                        <span>Explorer</span>
+                                        <ExternalLink className="h-2.5 w-2.5" />
+                                      </a>
+                                    )}
+                                  </div>
+                                ) : (
+                                  <span className="font-sans text-ink-muted">Not paid out on-chain yet</span>
+                                )}
+                              </td>
+                              <td className="py-2.5 text-right whitespace-nowrap">
+                                {canRequestReview ? (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="secondary"
+                                    disabled={payoutBusyId === spId}
+                                    onClick={() => void handleRequestManualPayout(spId, spOrderRef)}
+                                  >
+                                    {payoutBusyId === spId ? 'Queueing...' : 'Request Manual Review'}
+                                  </Button>
+                                ) : spStatus === 'MANUAL_REVIEW' ? (
+                                  <span className="text-warn font-medium">Queued for Review</span>
+                                ) : spStatus === 'SETTLED' ? (
+                                  <span className="text-good font-medium">Verified Settled</span>
+                                ) : (
+                                  <span className="text-ink-muted">—</span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
                 )}
               </div>
 
@@ -3755,6 +4051,140 @@ export function MerchantDashboardPage({
           )}
         </div>
       </div>
+
+      <Modal
+        open={Boolean(selectedOrderDetail)}
+        title={
+          selectedOrderDetail
+            ? `Order · ${String(selectedOrderDetail.order_reference || selectedOrderDetail.id)}`
+            : 'Order Blockchain Details'
+        }
+        eyebrow="Blockchain & Settlement Audit"
+        onClose={() => setSelectedOrderDetail(null)}
+      >
+        {selectedOrderDetail && (() => {
+          const o = selectedOrderDetail;
+          const buyerTxid = o.pi_txid ? String(o.pi_txid) : '';
+          const networkEnv = String(o.network_environment || 'TESTNET');
+          const buyerExplorerHref = buildPiBlockExplorerTxUrl(buyerTxid || null, networkEnv);
+          const sellerPayoutTxid = o.seller_payout_txid ? String(o.seller_payout_txid) : '';
+          const sellerPayoutExplorerHref = buildPiBlockExplorerTxUrl(sellerPayoutTxid || null, networkEnv);
+          const verifiedByPi = Boolean(Number(o.verified_by_pi_api || 0));
+          const confirmTs = o.pi_completed_at || o.payment_completed_at;
+          return (
+            <div className="space-y-4 text-xs">
+              <div className="divide-y divide-subtle rounded-md border border-subtle bg-surface-alt px-3.5">
+                <div className="flex justify-between gap-4 py-2.5">
+                  <span className="text-ink-muted">Buyer</span>
+                  <span className="text-ink">{String(o.buyer_email || 'Customer')}</span>
+                </div>
+                <div className="flex justify-between gap-4 py-2.5">
+                  <span className="text-ink-muted">Order Status / Payment Status</span>
+                  <span className="font-mono text-ink">
+                    {humanizeStatus(o.status)} / {humanizeStatus(o.payment_status || 'UNPAID')}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-4 py-2.5">
+                  <span className="text-ink-muted">Verified Network</span>
+                  <span className="font-mono font-semibold text-accent">{getPiNetworkDisplayLabel(networkEnv)}</span>
+                </div>
+                <div className="flex justify-between gap-4 py-2.5">
+                  <span className="text-ink-muted">Pi API Verification</span>
+                  <StatusText tone={verifiedByPi ? 'good' : 'warn'}>
+                    {verifiedByPi ? 'Verified by Pi Platform API' : 'Pending / Unverified'}
+                  </StatusText>
+                </div>
+                <div className="flex justify-between gap-4 py-2.5">
+                  <span className="text-ink-muted">Pi Payment ID</span>
+                  <span className="font-mono text-ink break-all text-right max-w-[260px]">
+                    {o.pi_payment_id ? <PrivacyMask>{String(o.pi_payment_id)}</PrivacyMask> : 'Not created yet'}
+                  </span>
+                </div>
+                <div className="flex flex-col gap-1.5 py-2.5">
+                  <span className="text-ink-muted">Buyer Payment TXID (User-to-App)</span>
+                  <span className="font-mono text-ink break-all">
+                    {buyerTxid ? <PrivacyMask>{buyerTxid}</PrivacyMask> : 'No confirmed on-chain TXID'}
+                  </span>
+                  {buyerExplorerHref ? (
+                    <a
+                      href={buyerExplorerHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex w-fit items-center gap-1.5 rounded border border-accent bg-accent-soft px-2.5 py-1 text-[11px] font-semibold text-accent hover:underline"
+                    >
+                      <ExternalLink className="h-3 w-3" />
+                      <span>Verify Buyer TX on Pi Block Explorer</span>
+                    </a>
+                  ) : (
+                    <a
+                      href={PI_BLOCK_EXPLORER_HOME}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex w-fit items-center gap-1 text-[11px] text-ink-muted hover:text-accent hover:underline"
+                    >
+                      <ExternalLink className="h-3 w-3" />
+                      <span>Open Official Pi Block Explorer</span>
+                    </a>
+                  )}
+                </div>
+                <div className="flex justify-between gap-4 py-2.5">
+                  <span className="text-ink-muted">Sender Public Address</span>
+                  <span className="font-mono text-ink break-all text-right max-w-[260px]">
+                    {o.sender_address ? <PrivacyMask>{String(o.sender_address)}</PrivacyMask> : 'Visible on Pi Block Explorer'}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-4 py-2.5">
+                  <span className="text-ink-muted">Receiver App Wallet</span>
+                  <span className="font-mono text-ink break-all text-right max-w-[260px]">
+                    {o.receiver_address ? <PrivacyMask>{String(o.receiver_address)}</PrivacyMask> : 'TRADE CONNECT PI App Wallet'}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-4 py-2.5">
+                  <span className="text-ink-muted">Confirmation Timestamp</span>
+                  <span className="font-mono text-ink tabular-nums">
+                    {confirmTs ? formatDateTime(confirmTs) : 'Pending'}
+                  </span>
+                </div>
+                <div className="flex flex-col gap-1 py-2.5">
+                  <div className="flex justify-between gap-4">
+                    <span className="text-ink-muted">Seller Payout Status (Separate)</span>
+                    <span className="font-mono text-ink">
+                      {o.seller_payout_status ? humanizeStatus(o.seller_payout_status) : 'Accrued in Seller Ledger (Unpaid)'}
+                    </span>
+                  </div>
+                  {sellerPayoutTxid ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <span className="font-mono text-[11px] text-good break-all">
+                        Payout TXID: <PrivacyMask>{sellerPayoutTxid}</PrivacyMask>
+                      </span>
+                      {sellerPayoutExplorerHref && (
+                        <a
+                          href={sellerPayoutExplorerHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-accent hover:underline"
+                        >
+                          <span>Verify Payout TX</span>
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      )}
+                    </div>
+                  ) : (
+                    <span className="text-[11px] text-ink-muted">
+                      No on-chain seller payout TXID recorded yet. Buyer U2A TXID is never reused as a payout TXID.
+                    </span>
+                  )}
+                </div>
+              </div>
+              <div className="flex justify-end">
+                <Button type="button" variant="secondary" size="sm" onClick={() => setSelectedOrderDetail(null)}>
+                  Close
+                </Button>
+              </div>
+            </div>
+          );
+        })()}
+      </Modal>
 
       <ConfirmDialog
         open={Boolean(confirmState?.open)}

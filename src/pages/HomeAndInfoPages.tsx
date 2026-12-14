@@ -433,15 +433,15 @@ export function HowItWorksPage({ onNavigate }: { onNavigate: (p: PageRoute, subT
         </h2>
         <div className="grid grid-cols-1 gap-6 md:grid-cols-2 text-sm text-ink-2">
           <div className="space-y-2">
-            <div className="font-semibold text-ink">Direct Merchant App Mode (Default)</div>
+            <div className="font-semibold text-ink">Self-Hosted Merchant Pi App vs. Marketplace U2A</div>
             <p className="leading-relaxed">
-              Merchants use their own Pi Developer App credentials on WooCommerce or custom storefronts. Buyer Pi settles straight into the merchant&apos;s wallet while TRADE CONNECT PI handles order verification, analytics, and invoices.
+              External WooCommerce or custom storefronts connected with the merchant&apos;s own Pi Developer App settle buyer Pi directly into that merchant&apos;s Pi App Wallet. Marketplace checkouts hosted on TRADE CONNECT PI use Pi User-to-App (U2A) payments into the verified platform App Wallet, while seller net earnings accrue transparently in the merchant payout ledger.
             </p>
           </div>
           <div className="space-y-2">
-            <div className="font-semibold text-ink">Facilitated Payouts (KYB-Gated)</div>
+            <div className="font-semibold text-ink">Seller Payouts &amp; Pi A2U Gate</div>
             <p className="leading-relaxed">
-              Automated platform payouts (<span className="font-mono text-ink">ENABLE_CUSTODIAL_A2U_PAYOUTS=false</span>) and high-value commercial settlements remain locked until full business KYB and compliance checks are approved.
+              Automated platform App-to-User payouts (<span className="font-mono text-ink">ENABLE_CUSTODIAL_A2U_PAYOUTS=false</span>) remain disabled until full business KYB, official Pi A2U eligibility, and owner approval are completed. Accrued ledger balances are never misrepresented as completed on-chain payouts.
             </p>
           </div>
         </div>

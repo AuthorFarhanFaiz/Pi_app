@@ -27,11 +27,74 @@ import {
 } from '../middleware/security.ts';
 import { dispatchMerchantWebhook } from '../services/webhook-dispatcher.ts';
 
+function isMissingSchemaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /no such table|no such column|has no column named/i.test(msg);
+}
+
 export function createPaymentsRouter(
   db: Database.Database,
   piClient: PiNetworkClient = new PiNetworkClient()
 ): Router {
   const router = Router();
+
+  function persistPaymentBlockchainMetadata(
+    paymentId: string,
+    piDto: { from_address?: string | null; to_address?: string | null; direction?: string | null } | null | undefined
+  ) {
+    if (!piDto) return;
+    const senderAddress = piDto.from_address ? String(piDto.from_address).trim() || null : null;
+    const receiverAddress = piDto.to_address ? String(piDto.to_address).trim() || null : null;
+    const piDirection = piDto.direction ? String(piDto.direction).trim() || 'user_to_app' : 'user_to_app';
+    try {
+      db.prepare(
+        `UPDATE payments
+         SET sender_address = COALESCE(?, sender_address),
+             receiver_address = COALESCE(?, receiver_address),
+             pi_direction = COALESCE(?, pi_direction),
+             updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(senderAddress, receiverAddress, piDirection, paymentId);
+    } catch (err) {
+      if (!isMissingSchemaError(err)) throw err;
+    }
+  }
+
+  function ensureSellerPayoutLedgerRow(params: {
+    merchant: Record<string, unknown>;
+    payment: Record<string, unknown>;
+    order: Record<string, unknown>;
+    commission: { grossStroops: number; feeStroops: number; netSellerStroops: number };
+  }) {
+    const { merchant, payment, order, commission } = params;
+    const paymentId = String(payment.id);
+    const networkEnv = payment.network_environment === 'MAINNET' ? 'MAINNET' : 'TESTNET';
+    const destWallet = merchant.pi_app_wallet_public ? String(merchant.pi_app_wallet_public).trim() || null : null;
+    try {
+      db.prepare(
+        `INSERT OR IGNORE INTO seller_payouts (
+           id, merchant_id, order_id, payment_id, network_environment,
+           gross_stroops, commission_stroops, net_payout_stroops,
+           destination_wallet, payout_method, status, idempotency_key, notes
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'A2U_DISABLED_PENDING_ELIGIBILITY', 'UNPAID_LEDGER_ACCRUED', ?, ?)`
+      ).run(
+        `payo_${crypto.randomUUID().replace(/-/g, '')}`,
+        String(merchant.id),
+        String(order.id),
+        paymentId,
+        networkEnv,
+        commission.grossStroops,
+        commission.feeStroops,
+        commission.netSellerStroops,
+        destWallet,
+        `payout_${paymentId}`,
+        'Accrued net seller earnings recorded from verified buyer U2A payment. Automated Pi A2U payout is disabled pending Pi KYB, A2U eligibility, and owner approval.'
+      );
+    } catch (err) {
+      if (!isMissingSchemaError(err)) throw err;
+    }
+  }
 
   function getComplianceSettings() {
     const rows = db.prepare('SELECT key, value FROM system_settings').all() as Array<{ key: string; value: string }>;
@@ -481,6 +544,7 @@ export function createPaymentsRouter(
     });
 
     const txResult = dbTx();
+    ensureSellerPayoutLedgerRow({ merchant, payment, order, commission });
     return { merchant, commission, settlementMode, alreadySettled: txResult.alreadySettled };
   }
 
@@ -788,12 +852,15 @@ export function createPaymentsRouter(
         );
       });
       tx();
+      persistPaymentBlockchainMetadata(String(payment.id), piDto);
 
       return res.json({
         approved: true,
         status: PaymentStatus.APPROVED,
         piPaymentId: payment.pi_payment_id,
         network: piDto.network,
+        senderAddress: piDto.from_address || null,
+        receiverAddress: piDto.to_address || null,
       });
     } catch (err) {
       if (err instanceof PaymentStateConflictError) {
@@ -890,6 +957,9 @@ export function createPaymentsRouter(
 
     let piConfirmedOnPlatform = Boolean(payment.pi_completed_at);
     let piNetworkName: string = payment.network_environment === 'MAINNET' ? 'Pi Network' : 'Pi Testnet';
+    let senderAddress: string | null = payment.sender_address ? String(payment.sender_address) : null;
+    let receiverAddress: string | null = payment.receiver_address ? String(payment.receiver_address) : null;
+    let piDirection: string = payment.pi_direction ? String(payment.pi_direction) : 'user_to_app';
 
     try {
       if (!piConfirmedOnPlatform) {
@@ -941,6 +1011,9 @@ export function createPaymentsRouter(
           throw new Error('Pi Platform did not verify completion and blockchain transaction');
         }
         piNetworkName = piDto.network || piNetworkName;
+        if (piDto.from_address) senderAddress = String(piDto.from_address).trim() || senderAddress;
+        if (piDto.to_address) receiverAddress = String(piDto.to_address).trim() || receiverAddress;
+        if (piDto.direction) piDirection = String(piDto.direction).trim() || piDirection;
 
         db.prepare(
           `UPDATE payments
@@ -954,6 +1027,7 @@ export function createPaymentsRouter(
                updated_at = datetime('now')
            WHERE id = ?`
         ).run(txid, String(payment.id));
+        persistPaymentBlockchainMetadata(String(payment.id), piDto);
         piConfirmedOnPlatform = true;
       }
 
@@ -1000,6 +1074,9 @@ export function createPaymentsRouter(
           netSellerPi: settled.commission.netSellerPi,
           network: piNetworkName,
           verifiedByPiApi: true,
+          senderAddress,
+          receiverAddress,
+          piDirection,
         },
       });
     } catch (err) {
@@ -1128,6 +1205,7 @@ export function createPaymentsRouter(
     try {
       let piDto = await piClient.getPayment(String(payment.pi_payment_id));
       validateLivePiPaymentDto(piDto, String(payment.pi_payment_id), Number(payment.amount_stroops));
+      persistPaymentBlockchainMetadata(String(payment.id), piDto);
 
       let reconciledStatus = String(payment.status);
       let localSettlementStatus = String(payment.local_settlement_status || 'NONE');
@@ -1298,6 +1376,8 @@ export function createPaymentsRouter(
         actionTaken = 'MARKED_APPROVED';
       }
 
+      persistPaymentBlockchainMetadata(String(payment.id), piDto);
+
       return res.json({
         reconciled: true,
         actionTaken,
@@ -1306,6 +1386,9 @@ export function createPaymentsRouter(
         piStatus: piDto.status,
         txid: piDto.transaction?.txid ?? payment.pi_txid ?? null,
         transactionVerified: Boolean(piDto.status.transaction_verified),
+        senderAddress: piDto.from_address ?? payment.sender_address ?? null,
+        receiverAddress: piDto.to_address ?? payment.receiver_address ?? null,
+        piDirection: piDto.direction ?? payment.pi_direction ?? 'user_to_app',
       });
     } catch (err) {
       return res.status(400).json({
@@ -1316,31 +1399,65 @@ export function createPaymentsRouter(
   });
 
   router.get('/history/me', requireAuth, (req, res) => {
-    const rows = db
-      .prepare(
-        `SELECT p.*, o.order_reference, o.status as order_status, m.business_name,
-                m.pi_app_wallet_public as recipient_address,
-                m.support_email as merchant_support_email,
-                (SELECT t.id FROM transactions t WHERE t.payment_id = p.id AND t.tx_type = 'PAYMENT_CAPTURE' LIMIT 1) as transaction_id,
-                COALESCE(tn.label, '') as private_label,
-                COALESCE(tn.note, '') as private_note,
-                d.id as dispute_id,
-                d.status as dispute_status,
-                d.reason_category as dispute_reason_category,
-                d.description as dispute_description,
-                d.evidence_json as dispute_evidence_json,
-                d.merchant_response as dispute_merchant_response,
-                d.updated_at as dispute_updated_at
-         FROM payments p
-         JOIN orders o ON o.id = p.order_id
-         JOIN merchants m ON m.id = p.merchant_id
-         LEFT JOIN transaction_notes tn ON tn.payment_id = p.id AND tn.user_id = ?
-         LEFT JOIN disputes d ON d.payment_id = p.id
-         WHERE o.buyer_user_id = ? OR (? != '' AND LOWER(o.buyer_email) = LOWER(?))
-         ORDER BY p.created_at DESC
-         LIMIT 50`
-      )
-      .all(req.auth!.userId, req.auth!.userId, req.auth!.email || '', req.auth!.email || '') as Array<Record<string, unknown>>;
+    let rows: Array<Record<string, unknown>>;
+    try {
+      rows = db
+        .prepare(
+          `SELECT p.*, o.order_reference, o.status as order_status, m.business_name,
+                  m.pi_app_wallet_public as recipient_address,
+                  m.support_email as merchant_support_email,
+                  (SELECT t.id FROM transactions t WHERE t.payment_id = p.id AND t.tx_type = 'PAYMENT_CAPTURE' LIMIT 1) as transaction_id,
+                  COALESCE(tn.label, '') as private_label,
+                  COALESCE(tn.note, '') as private_note,
+                  d.id as dispute_id,
+                  d.status as dispute_status,
+                  d.reason_category as dispute_reason_category,
+                  d.description as dispute_description,
+                  d.evidence_json as dispute_evidence_json,
+                  d.merchant_response as dispute_merchant_response,
+                  d.updated_at as dispute_updated_at,
+                  sp.status as seller_payout_status,
+                  sp.payout_txid as seller_payout_txid,
+                  sp.verified_at as seller_payout_verified_at
+           FROM payments p
+           JOIN orders o ON o.id = p.order_id
+           JOIN merchants m ON m.id = p.merchant_id
+           LEFT JOIN transaction_notes tn ON tn.payment_id = p.id AND tn.user_id = ?
+           LEFT JOIN disputes d ON d.payment_id = p.id
+           LEFT JOIN seller_payouts sp ON sp.payment_id = p.id
+           WHERE o.buyer_user_id = ? OR (? != '' AND LOWER(o.buyer_email) = LOWER(?))
+           ORDER BY p.created_at DESC
+           LIMIT 50`
+        )
+        .all(req.auth!.userId, req.auth!.userId, req.auth!.email || '', req.auth!.email || '') as Array<Record<string, unknown>>;
+    } catch (err) {
+      if (!isMissingSchemaError(err)) throw err;
+      rows = db
+        .prepare(
+          `SELECT p.*, o.order_reference, o.status as order_status, m.business_name,
+                  m.pi_app_wallet_public as recipient_address,
+                  m.support_email as merchant_support_email,
+                  (SELECT t.id FROM transactions t WHERE t.payment_id = p.id AND t.tx_type = 'PAYMENT_CAPTURE' LIMIT 1) as transaction_id,
+                  COALESCE(tn.label, '') as private_label,
+                  COALESCE(tn.note, '') as private_note,
+                  d.id as dispute_id,
+                  d.status as dispute_status,
+                  d.reason_category as dispute_reason_category,
+                  d.description as dispute_description,
+                  d.evidence_json as dispute_evidence_json,
+                  d.merchant_response as dispute_merchant_response,
+                  d.updated_at as dispute_updated_at
+           FROM payments p
+           JOIN orders o ON o.id = p.order_id
+           JOIN merchants m ON m.id = p.merchant_id
+           LEFT JOIN transaction_notes tn ON tn.payment_id = p.id AND tn.user_id = ?
+           LEFT JOIN disputes d ON d.payment_id = p.id
+           WHERE o.buyer_user_id = ? OR (? != '' AND LOWER(o.buyer_email) = LOWER(?))
+           ORDER BY p.created_at DESC
+           LIMIT 50`
+        )
+        .all(req.auth!.userId, req.auth!.userId, req.auth!.email || '', req.auth!.email || '') as Array<Record<string, unknown>>;
+    }
 
     const favorites = db
       .prepare(
@@ -1547,6 +1664,14 @@ export function createPaymentsRouter(
     const events = db
       .prepare('SELECT * FROM payment_events WHERE payment_id = ? ORDER BY created_at ASC')
       .all(String(payment.id));
+    let sellerPayout: Record<string, unknown> | undefined;
+    try {
+      sellerPayout = db
+        .prepare('SELECT * FROM seller_payouts WHERE payment_id = ? LIMIT 1')
+        .get(String(payment.id)) as Record<string, unknown> | undefined;
+    } catch (err) {
+      if (!isMissingSchemaError(err)) throw err;
+    }
 
     const isPrivilegedViewer =
       Boolean(req.auth) &&
@@ -1569,6 +1694,14 @@ export function createPaymentsRouter(
         amountPi: stroopsToPi(Number(payment.amount_stroops)),
       },
       events,
+      sellerPayout: sellerPayout
+        ? {
+            ...sellerPayout,
+            grossPi: stroopsToPi(Number(sellerPayout.gross_stroops || 0)),
+            commissionPi: stroopsToPi(Number(sellerPayout.commission_stroops || 0)),
+            netPayoutPi: stroopsToPi(Number(sellerPayout.net_payout_stroops || 0)),
+          }
+        : null,
     });
   });
 

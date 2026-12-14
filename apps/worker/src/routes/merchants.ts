@@ -26,6 +26,11 @@ import {
 import type { WorkerEnv, WorkerVariables } from '../types.ts';
 import { dispatchMerchantWebhook } from '../webhook-dispatcher.ts';
 
+function isMissingSchemaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /no such table|no such column|has no column named/i.test(msg);
+}
+
 function computeNextBillingIso(interval: string): string {
   const now = new Date();
   switch (interval) {
@@ -70,6 +75,79 @@ export function createMerchantsRoutes(
     const db = c.env.DB;
     const cfg = c.get('runtimeConfig');
 
+    const queryRecentOrders = async () => {
+      try {
+        return await db
+          .prepare(
+            `SELECT o.*, p.id as payment_id, p.status as payment_status, p.pi_payment_id, p.pi_txid,
+                    p.network_environment, p.local_settlement_status, p.verified_by_pi_api,
+                    p.sender_address, p.receiver_address, p.pi_direction,
+                    p.completed_at as payment_completed_at, p.pi_completed_at,
+                    sp.status as seller_payout_status, sp.payout_txid as seller_payout_txid
+             FROM orders o
+             LEFT JOIN payments p ON p.order_id = o.id
+             LEFT JOIN seller_payouts sp ON sp.payment_id = p.id
+             WHERE o.merchant_id = ?
+             ORDER BY o.created_at DESC
+             LIMIT 25`
+          )
+          .bind(merchantId)
+          .all<Record<string, unknown>>();
+      } catch (err) {
+        if (!isMissingSchemaError(err)) throw err;
+        return await db
+          .prepare(
+            `SELECT o.*, p.id as payment_id, p.status as payment_status, p.pi_payment_id, p.pi_txid,
+                    p.network_environment, p.local_settlement_status, p.verified_by_pi_api,
+                    p.completed_at as payment_completed_at, p.pi_completed_at
+             FROM orders o
+             LEFT JOIN payments p ON p.order_id = o.id
+             WHERE o.merchant_id = ?
+             ORDER BY o.created_at DESC
+             LIMIT 25`
+          )
+          .bind(merchantId)
+          .all<Record<string, unknown>>();
+      }
+    };
+
+    const querySellerPayouts = async () => {
+      try {
+        return await db
+          .prepare(
+            `SELECT sp.*, o.order_reference, p.pi_payment_id as buyer_pi_payment_id, p.pi_txid as buyer_pi_txid
+             FROM seller_payouts sp
+             JOIN orders o ON o.id = sp.order_id
+             JOIN payments p ON p.id = sp.payment_id
+             WHERE sp.merchant_id = ?
+             ORDER BY sp.created_at DESC
+             LIMIT 50`
+          )
+          .bind(merchantId)
+          .all<Record<string, unknown>>();
+      } catch (err) {
+        if (isMissingSchemaError(err)) return { results: [] as Array<Record<string, unknown>> };
+        throw err;
+      }
+    };
+
+    const queryPayoutTotals = async () => {
+      try {
+        return await db
+          .prepare(
+            `SELECT
+               COALESCE(SUM(CASE WHEN status = 'SETTLED' AND payout_txid IS NOT NULL THEN net_payout_stroops ELSE 0 END), 0) as settled_stroops,
+               COALESCE(SUM(CASE WHEN status IN ('UNPAID_LEDGER_ACCRUED', 'MANUAL_REVIEW', 'READY_FOR_PAYOUT', 'PROCESSING', 'FAILED') THEN net_payout_stroops ELSE 0 END), 0) as unpaid_stroops
+             FROM seller_payouts WHERE merchant_id = ?`
+          )
+          .bind(merchantId)
+          .first<{ settled_stroops: number; unpaid_stroops: number }>();
+      } catch (err) {
+        if (isMissingSchemaError(err)) return { settled_stroops: 0, unpaid_stroops: 0 };
+        throw err;
+      }
+    };
+
     const [
       merchant,
       storesRes,
@@ -78,6 +156,9 @@ export function createMerchantsRoutes(
       webhookLogsRes,
       stats,
       feeTotals,
+      refundTotals,
+      payoutTotals,
+      sellerPayoutsRes,
       recentOrdersRes,
       refundsRes,
       disputesRes,
@@ -128,22 +209,24 @@ export function createMerchantsRoutes(
         .first<{ total_orders: number; paid_orders: number; gross_stroops: number }>(),
       db
         .prepare(
-          `SELECT COALESCE(SUM(fee_stroops), 0) as total_fees, COALESCE(SUM(net_seller_stroops), 0) as total_net
-           FROM commissions WHERE merchant_id = ?`
+          `SELECT COALESCE(SUM(c.fee_stroops), 0) as total_fees, COALESCE(SUM(c.net_seller_stroops), 0) as total_net
+           FROM commissions c
+           JOIN transactions t ON t.id = c.transaction_id
+           JOIN orders o ON o.id = t.order_id
+           WHERE c.merchant_id = ? AND o.status IN ('PAID', 'FULFILLED')`
         )
         .bind(merchantId)
         .first<{ total_fees: number; total_net: number }>(),
       db
         .prepare(
-          `SELECT o.*, p.status as payment_status, p.pi_payment_id, p.pi_txid, p.network_environment, p.local_settlement_status
-           FROM orders o
-           LEFT JOIN payments p ON p.order_id = o.id
-           WHERE o.merchant_id = ?
-           ORDER BY o.created_at DESC
-           LIMIT 25`
+          `SELECT COALESCE(SUM(amount_stroops), 0) as total_refunded
+           FROM refunds WHERE merchant_id = ? AND status = 'REFUNDED'`
         )
         .bind(merchantId)
-        .all(),
+        .first<{ total_refunded: number }>(),
+      queryPayoutTotals(),
+      querySellerPayouts(),
+      queryRecentOrders(),
       db
         .prepare(
           `SELECT r.*, o.order_reference, o.buyer_email, p.pi_payment_id, p.pi_txid as original_pi_txid, p.network_environment
@@ -237,6 +320,9 @@ export function createMerchantsRoutes(
       custodialSetting?.value ? custodialSetting.value === 'true' : cfg.enableCustodialA2uPayouts;
     const mfaEnabled = Boolean(userSec?.mfa_enabled);
     const mfaSetupRequired = auth.role === UserRole.MERCHANT && !mfaEnabled;
+    const accruedNetStroops = Number(feeTotals?.total_net || 0);
+    const verifiedPayoutsStroops = Number(payoutTotals?.settled_stroops || 0);
+    const unpaidSellerBalanceStroops = Math.max(0, accruedNetStroops - verifiedPayoutsStroops);
 
     return c.json({
       merchant,
@@ -251,8 +337,18 @@ export function createMerchantsRoutes(
         paidOrders: stats?.paid_orders || 0,
         grossPi: stroopsToPi(stats?.gross_stroops || 0),
         feesPi: stroopsToPi(feeTotals?.total_fees || 0),
-        netSellerPi: stroopsToPi(feeTotals?.total_net || 0),
+        netSellerPi: stroopsToPi(accruedNetStroops),
+        accruedNetPi: stroopsToPi(accruedNetStroops),
+        refundedPi: stroopsToPi(refundTotals?.total_refunded || 0),
+        verifiedPayoutsPi: stroopsToPi(verifiedPayoutsStroops),
+        unpaidSellerBalancePi: stroopsToPi(unpaidSellerBalanceStroops),
       },
+      sellerPayouts: (sellerPayoutsRes.results || []).map((sp) => ({
+        ...sp,
+        grossPi: stroopsToPi(Number(sp.gross_stroops || 0)),
+        commissionPi: stroopsToPi(Number(sp.commission_stroops || 0)),
+        netPayoutPi: stroopsToPi(Number(sp.net_payout_stroops || 0)),
+      })),
       recentOrders: recentOrdersRes.results || [],
       refunds: (refundsRes.results || []).map((r) => ({
         ...r,
@@ -2413,6 +2509,21 @@ export function createMerchantsRoutes(
     await db.batch(batchStmts);
 
     try {
+      await db
+        .prepare(
+          `UPDATE seller_payouts
+           SET status = 'REVERSED_REFUND',
+               notes = ?,
+               updated_at = datetime('now')
+           WHERE payment_id = ? AND status != 'SETTLED'`
+        )
+        .bind(`Reversed due to verified refund ${refundId} (txid: ${refundTxid}).`, String(refund.payment_id))
+        .run();
+    } catch (err) {
+      if (!isMissingSchemaError(err)) throw err;
+    }
+
+    try {
       await dispatchMerchantWebhook(
         c.env,
         cfg,
@@ -2441,6 +2552,250 @@ export function createMerchantsRoutes(
       refundTxid,
       amountPi: stroopsToPi(amountStroops),
       verification,
+    });
+  });
+
+  app.get('/payouts', async (c) => {
+    const auth = c.get('auth')!;
+    const merchantId = auth.merchantId;
+    if (!merchantId) return c.json({ error: 'MERCHANT_NOT_FOUND' }, 404);
+
+    const db = c.env.DB;
+    const cfg = c.get('runtimeConfig');
+    const [custodialSetting, feeTotals] = await Promise.all([
+      db.prepare("SELECT value FROM system_settings WHERE key = 'custodial_a2u_payouts_enabled'").first<{ value: string }>(),
+      db
+        .prepare(
+          `SELECT COALESCE(SUM(c.net_seller_stroops), 0) as total_net
+           FROM commissions c
+           JOIN transactions t ON t.id = c.transaction_id
+           JOIN orders o ON o.id = t.order_id
+           WHERE c.merchant_id = ? AND o.status IN ('PAID', 'FULFILLED')`
+        )
+        .bind(merchantId)
+        .first<{ total_net: number }>(),
+    ]);
+    const custodialA2uEnabled =
+      custodialSetting?.value ? custodialSetting.value === 'true' : cfg.enableCustodialA2uPayouts;
+    const accruedNetStroops = Number(feeTotals?.total_net || 0);
+
+    try {
+      const [payoutsRes, totals] = await Promise.all([
+        db
+          .prepare(
+            `SELECT sp.*, o.order_reference, p.pi_payment_id as buyer_pi_payment_id, p.pi_txid as buyer_pi_txid
+             FROM seller_payouts sp
+             JOIN orders o ON o.id = sp.order_id
+             JOIN payments p ON p.id = sp.payment_id
+             WHERE sp.merchant_id = ?
+             ORDER BY sp.created_at DESC
+             LIMIT 100`
+          )
+          .bind(merchantId)
+          .all<Record<string, unknown>>(),
+        db
+          .prepare(
+            `SELECT COALESCE(SUM(CASE WHEN status = 'SETTLED' AND payout_txid IS NOT NULL THEN net_payout_stroops ELSE 0 END), 0) as settled_stroops
+             FROM seller_payouts WHERE merchant_id = ?`
+          )
+          .bind(merchantId)
+          .first<{ settled_stroops: number }>(),
+      ]);
+
+      const verifiedPayoutsStroops = Number(totals?.settled_stroops || 0);
+      const unpaidSellerBalanceStroops = Math.max(0, accruedNetStroops - verifiedPayoutsStroops);
+      return c.json({
+        custodialA2uEnabled,
+        migrationRequired: false,
+        accruedNetPi: stroopsToPi(accruedNetStroops),
+        verifiedPayoutsPi: stroopsToPi(verifiedPayoutsStroops),
+        unpaidSellerBalancePi: stroopsToPi(unpaidSellerBalanceStroops),
+        payouts: (payoutsRes.results || []).map((sp) => ({
+          ...sp,
+          grossPi: stroopsToPi(Number(sp.gross_stroops || 0)),
+          commissionPi: stroopsToPi(Number(sp.commission_stroops || 0)),
+          netPayoutPi: stroopsToPi(Number(sp.net_payout_stroops || 0)),
+        })),
+      });
+    } catch (err) {
+      if (isMissingSchemaError(err)) {
+        return c.json({
+          custodialA2uEnabled,
+          migrationRequired: true,
+          accruedNetPi: stroopsToPi(accruedNetStroops),
+          verifiedPayoutsPi: '0',
+          unpaidSellerBalancePi: stroopsToPi(accruedNetStroops),
+          payouts: [],
+        });
+      }
+      throw err;
+    }
+  });
+
+  app.post('/payouts/:payoutId/request', async (c) => {
+    const auth = c.get('auth')!;
+    const merchantId = auth.merchantId;
+    if (!merchantId) return c.json({ error: 'MERCHANT_NOT_FOUND' }, 404);
+
+    const body = await c.req.json().catch(() => ({}));
+    const parsed = z
+      .object({
+        mode: z.enum(['MANUAL_REVIEW', 'AUTO_A2U']).default('MANUAL_REVIEW'),
+        notes: z.string().trim().max(400).optional(),
+      })
+      .safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+    }
+
+    const db = c.env.DB;
+    const cfg = c.get('runtimeConfig');
+    const custodialSetting = await db
+      .prepare("SELECT value FROM system_settings WHERE key = 'custodial_a2u_payouts_enabled'")
+      .first<{ value: string }>();
+    const custodialA2uEnabled =
+      custodialSetting?.value ? custodialSetting.value === 'true' : cfg.enableCustodialA2uPayouts;
+
+    if (parsed.data.mode === 'AUTO_A2U') {
+      if (!custodialA2uEnabled) {
+        return c.json(
+          {
+            error: 'CUSTODIAL_A2U_PAYOUTS_DISABLED',
+            message:
+              'Automated Pi App-to-User (A2U) seller payouts are disabled by default until official Pi KYB, A2U eligibility, and owner approval are confirmed.',
+          },
+          403
+        );
+      }
+      return c.json(
+        {
+          error: 'PI_A2U_WALLET_PROVISIONING_REQUIRED',
+          message:
+            'Official Pi Outgoing A2U wallet credentials must be provisioned and authorized before automated disbursement.',
+        },
+        501
+      );
+    }
+
+    const payoutId = c.req.param('payoutId');
+    let payout: Record<string, unknown> | null;
+    try {
+      payout = await db
+        .prepare(
+          `SELECT sp.*, o.status as order_status, o.order_reference, m.pi_app_wallet_public
+           FROM seller_payouts sp
+           JOIN orders o ON o.id = sp.order_id
+           JOIN merchants m ON m.id = sp.merchant_id
+           WHERE sp.id = ? AND sp.merchant_id = ?`
+        )
+        .bind(payoutId, merchantId)
+        .first<Record<string, unknown>>();
+    } catch (err) {
+      if (isMissingSchemaError(err)) {
+        return c.json(
+          {
+            error: 'DATABASE_MIGRATION_REQUIRED',
+            message: 'Seller payout ledger migration (0012) must be applied before requesting payout review.',
+          },
+          503
+        );
+      }
+      throw err;
+    }
+
+    if (!payout) {
+      return c.json({ error: 'PAYOUT_NOT_FOUND', message: 'Seller payout ledger record not found.' }, 404);
+    }
+
+    const wallet = String(payout.pi_app_wallet_public || '').trim();
+    if (wallet.length < 8) {
+      return c.json(
+        {
+          error: 'PAYOUT_WALLET_REQUIRED',
+          message: 'Configure your public Pi settlement wallet address in Merchant Profile before requesting payout review.',
+        },
+        400
+      );
+    }
+
+    const orderStatus = String(payout.order_status || '');
+    if (['REFUNDED', 'REFUND_PENDING', 'DISPUTED', 'CANCELLED'].includes(orderStatus)) {
+      return c.json(
+        {
+          error: 'PAYOUT_BLOCKED_BY_ORDER_STATE',
+          message: `Cannot request seller payout while order status is "${orderStatus}".`,
+        },
+        409
+      );
+    }
+
+    const currentStatus = String(payout.status || '');
+    if (currentStatus === 'SETTLED' || currentStatus === 'REVERSED_REFUND') {
+      return c.json(
+        {
+          error: 'PAYOUT_ALREADY_FINALIZED',
+          message: `Seller payout is already finalized with status "${currentStatus}".`,
+        },
+        409
+      );
+    }
+
+    if (currentStatus === 'MANUAL_REVIEW') {
+      return c.json({
+        payoutId,
+        status: 'MANUAL_REVIEW',
+        payoutMethod: 'MANUAL_REVIEW',
+        destinationWallet: wallet,
+        payoutTxid: null,
+        idempotent: true,
+        message: 'Payout is already queued for manual settlement review. No Pi transfer has been executed yet.',
+      });
+    }
+
+    const reviewNote =
+      parsed.data.notes ||
+      `Queued for manual seller settlement review to public wallet ${wallet}. No on-chain payout TXID exists until transfer is verified.`;
+
+    const auditStmt = await buildAuditInsertStatement(db, {
+      actorUserId: auth.userId,
+      actorRole: auth.role,
+      action: 'SELLER_PAYOUT_MANUAL_REVIEW_REQUESTED',
+      entityType: 'seller_payout',
+      entityId: payoutId,
+      natureOfChange: `Requested manual payout review of ${stroopsToPi(Number(payout.net_payout_stroops || 0))} Pi for order ${String(payout.order_reference)}`,
+      metadata: {
+        orderId: payout.order_id,
+        paymentId: payout.payment_id,
+        destinationWallet: wallet,
+        previousStatus: currentStatus,
+      },
+      ipAddress: getClientIp(c.req.raw.headers),
+    });
+
+    await db.batch([
+      db
+        .prepare(
+          `UPDATE seller_payouts
+           SET status = 'MANUAL_REVIEW',
+               payout_method = 'MANUAL_REVIEW',
+               destination_wallet = ?,
+               retry_count = CASE WHEN status = 'FAILED' THEN retry_count + 1 ELSE retry_count END,
+               notes = ?,
+               updated_at = datetime('now')
+           WHERE id = ? AND merchant_id = ? AND status IN ('UNPAID_LEDGER_ACCRUED', 'FAILED')`
+        )
+        .bind(wallet, reviewNote, payoutId, merchantId),
+      auditStmt.statement,
+    ]);
+
+    return c.json({
+      payoutId,
+      status: 'MANUAL_REVIEW',
+      payoutMethod: 'MANUAL_REVIEW',
+      destinationWallet: wallet,
+      payoutTxid: null,
+      idempotent: false,
+      message: 'Seller payout queued for manual settlement review. On-chain TXID will remain empty until a verified payout completes.',
     });
   });
 
