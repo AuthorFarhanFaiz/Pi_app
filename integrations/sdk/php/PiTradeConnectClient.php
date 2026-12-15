@@ -23,11 +23,12 @@ final class PiTradeConnectClient
         return $this->request('POST', '/api/v1/commerce/orders', $payload, $idempotencyKey);
     }
 
-    public function registerPayment(string $orderId, string $piPaymentId, ?string $idempotencyKey = null): array
+    public function registerPayment(string $orderId, string $piPaymentId, ?string $idempotencyKey = null, ?string $payerPiUid = null): array
     {
         return $this->request('POST', '/api/v1/payments/create', [
             'orderId'        => $orderId,
             'piPaymentId'    => $piPaymentId,
+            'payerPiUid'     => $payerPiUid,
             'idempotencyKey' => $idempotencyKey,
         ], $idempotencyKey);
     }
