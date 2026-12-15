@@ -243,12 +243,31 @@ describe('Cloudflare Workers + Hono + D1 Full-Stack Suite', () => {
         version: string;
         configReady: boolean;
         bindings: { d1: boolean; kv: boolean; r2: boolean };
+        diagnostics: {
+          errors: string[];
+          warnings: string[];
+          variables: Array<{ name: string; status: string; requiredInProduction: boolean; scope: string }>;
+        };
       };
       expect(health.status).toBe('healthy');
       expect(health.runtime).toBe('cloudflare-workers-hono-d1');
       expect(health.version).toBe('1.0.1');
       expect(health.configReady).toBe(true);
       expect(health.bindings).toMatchObject({ d1: true, kv: true, r2: true });
+      expect(health.diagnostics.errors).toEqual([]);
+      expect(health.diagnostics.variables.map((variable) => variable.name)).toEqual(
+        expect.arrayContaining([
+          'SESSION_SECRET',
+          'COOKIE_SECRET',
+          'WEBHOOK_SIGNING_SECRET',
+          'CREDENTIAL_ENCRYPTION_KEY',
+          'PI_API_KEY',
+        ])
+      );
+      expect(JSON.stringify(health.diagnostics)).not.toContain('1'.repeat(64));
+      expect(JSON.stringify(health.diagnostics)).not.toContain('2'.repeat(64));
+      expect(JSON.stringify(health.diagnostics)).not.toContain('3'.repeat(64));
+      expect(JSON.stringify(health.diagnostics)).not.toContain('4'.repeat(64));
 
       // Missing API path returns explicit JSON 404 (never HTML SPA)
       const api404 = await workerEntry.fetch(
