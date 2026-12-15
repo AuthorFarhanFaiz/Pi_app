@@ -373,6 +373,7 @@ describe('Pi Testnet 3-Phase Payment & WooCommerce Integration', () => {
     let mockPiState: 'approved' | 'user_cancelled' = 'approved';
     let mockCompleteAmount = 10;
     let mockCompleteNetwork = 'Pi Testnet';
+    const mockPaymentOrderIds = new Map<string, string>();
     const mockPiServer = http.createServer((req, res) => {
       const chunks: Buffer[] = [];
       req.on('data', (c: Buffer) => chunks.push(c));
@@ -395,7 +396,7 @@ describe('Pi Testnet 3-Phase Payment & WooCommerce Integration', () => {
               user_uid: 'live_pi_user_1',
               amount: 10,
               memo: 'Testnet order',
-              metadata: {},
+              metadata: { orderId: mockPaymentOrderIds.get(paymentId) || '' },
               from_address: 'GFROM',
               to_address: 'GTO',
               direction: 'user_to_app',
@@ -534,6 +535,7 @@ describe('Pi Testnet 3-Phase Payment & WooCommerce Integration', () => {
       });
       const { order: o1 } = (await o1Res.json()) as { order: { id: string } };
       const pid1 = 'pi_live_retry_01';
+      mockPaymentOrderIds.set(pid1, o1.id);
 
       const buyerAuthHeaders = {
         'Content-Type': 'application/json',
@@ -546,7 +548,7 @@ describe('Pi Testnet 3-Phase Payment & WooCommerce Integration', () => {
           await fetch(`${liveUrl}/api/v1/payments/create`, {
             method: 'POST',
             headers: buyerAuthHeaders,
-            body: JSON.stringify({ orderId: o1.id, piPaymentId: pid1 }),
+            body: JSON.stringify({ orderId: o1.id, piPaymentId: pid1, payerPiUid: 'live_pi_user_1' }),
           })
         ).status
       ).toBe(201);
@@ -586,12 +588,13 @@ describe('Pi Testnet 3-Phase Payment & WooCommerce Integration', () => {
       });
       const { order: o2 } = (await o2Res.json()) as { order: { id: string } };
       const pid2 = 'pi_live_reconcile_02';
+      mockPaymentOrderIds.set(pid2, o2.id);
       expect(
         (
           await fetch(`${liveUrl}/api/v1/payments/create`, {
             method: 'POST',
             headers: buyerAuthHeaders,
-            body: JSON.stringify({ orderId: o2.id, piPaymentId: pid2 }),
+            body: JSON.stringify({ orderId: o2.id, piPaymentId: pid2, payerPiUid: 'live_pi_user_1' }),
           })
         ).status
       ).toBe(201);
