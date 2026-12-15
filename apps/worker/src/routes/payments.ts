@@ -1366,7 +1366,7 @@ export function createPaymentsRoutes(
 
     try {
       let piDto = await piClient.getPayment(String(payment.pi_payment_id));
-      validateLivePiPaymentDto(piClient, piDto, String(payment.pi_payment_id), Number(payment.amount_stroops));
+      validateLivePiPaymentDto(piClient, piDto, String(payment.pi_payment_id), Number(payment.amount_stroops), String(payment.payer_pi_uid || ''), String(payment.order_id));
       await persistPaymentBlockchainMetadata(db, String(payment.id), piDto);
 
       let reconciledStatus = String(payment.status);
