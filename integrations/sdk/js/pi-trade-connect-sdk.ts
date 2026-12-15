@@ -34,10 +34,11 @@ export class PiTradeConnectSDK {
     }, input.idempotencyKey);
   }
 
-  public async registerPayment(orderId: string, piPaymentId: string, idempotencyKey?: string) {
+  public async registerPayment(orderId: string, piPaymentId: string, idempotencyKey?: string, payerPiUid?: string) {
     return this.request('POST', '/api/v1/payments/create', {
       orderId,
       piPaymentId,
+      payerPiUid,
       idempotencyKey,
     }, idempotencyKey);
   }
