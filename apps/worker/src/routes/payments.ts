@@ -658,10 +658,6 @@ export function createPaymentsRoutes(
     const auth = c.get('auth');
     const cfg = c.get('runtimeConfig');
 
-    if (piClient.getMode() !== 'testnet_sandbox' && (!payerPiUid || !payerPiUid.trim())) {
-      return c.json({ error: 'PAYER_PI_UID_REQUIRED', message: 'Pi Browser payer identity is required before creating a live Pi payment.' }, 400);
-    }
-
     if (piClient.getMode() !== 'testnet_sandbox') {
       if (piPaymentId.startsWith('pi_sandbox_') || (payerPiUid && payerPiUid.startsWith('testnet_sandbox_'))) {
         return c.json(
@@ -680,6 +676,9 @@ export function createPaymentsRoutes(
           },
           503
         );
+      }
+      if (!payerPiUid || !payerPiUid.trim()) {
+        return c.json({ error: 'PAYER_PI_UID_REQUIRED', message: 'Pi Browser payer identity is required before creating a live Pi payment.' }, 400);
       }
     }
 
