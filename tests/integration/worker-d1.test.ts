@@ -14,7 +14,7 @@ import {
   verifyHmacSignatureAsync,
   verifyPasswordAsync,
 } from '../../apps/worker/src/crypto.ts';
-import { buildConfigDiagnostics } from '../../apps/worker/src/config.ts';
+import { buildConfigDiagnostics, loadWorkerConfig } from '../../apps/worker/src/config.ts';
 import type { WorkerEnv } from '../../apps/worker/src/types.ts';
 import { decryptSecret, encryptSecret, hashPassword } from '../../packages/security/src/crypto.ts';
 import { openConfiguredDatabase } from '../../packages/payment-core/src/db.ts';
@@ -544,6 +544,43 @@ describe('Cloudflare Workers + Hono + D1 Full-Stack Suite', () => {
     } finally {
       db.close();
     }
+  });
+
+  it('treats Cloudflare Preview as production for security gates and reports missing secrets without leaking values', async () => {
+    const previewEnv = {
+      ENVIRONMENT: 'preview',
+      APP_URL: 'https://b6be0b5a-pi-app.farhanfaiz-author.workers.dev',
+      PI_NETWORK_MODE: 'testnet_live',
+      PI_API_KEY: '',
+      SESSION_SECRET: '',
+      COOKIE_SECRET: '',
+      WEBHOOK_SIGNING_SECRET: '',
+      CREDENTIAL_ENCRYPTION_KEY: '',
+    } as Partial<WorkerEnv>;
+
+    const config = loadWorkerConfig(previewEnv);
+    expect(config.environment).toBe('production');
+    expect(config.isProduction).toBe(true);
+    expect(config.securitySecretsReady).toBe(false);
+
+    const report = await buildConfigDiagnostics(config, undefined, previewEnv);
+    expect(report.overallReady).toBe(false);
+    expect(report.errors).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('SESSION_SECRET'),
+        expect.stringContaining('COOKIE_SECRET'),
+        expect.stringContaining('WEBHOOK_SIGNING_SECRET'),
+        expect.stringContaining('CREDENTIAL_ENCRYPTION_KEY'),
+        expect.stringContaining('PI_API_KEY'),
+        expect.stringContaining('D1 binding "DB"'),
+      ])
+    );
+    const serialized = JSON.stringify(report);
+    expect(serialized).not.toContain('SESSION_SECRET=');
+    expect(serialized).not.toContain('COOKIE_SECRET=');
+    expect(serialized).not.toContain('WEBHOOK_SIGNING_SECRET=');
+    expect(serialized).not.toContain('CREDENTIAL_ENCRYPTION_KEY=');
+    expect(serialized).not.toContain('PI_API_KEY=');
   });
 
   it('audits Cloudflare Worker config readiness and verifies SQLite-to-D1 exporter produces clean D1 SQL', async () => {
