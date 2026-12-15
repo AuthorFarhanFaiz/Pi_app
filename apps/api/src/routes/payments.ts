@@ -578,13 +578,7 @@ export function createPaymentsRouter(
     }
 
     if (piClient.getMode() !== 'testnet_sandbox') {
-      if (!payerPiUid || !payerPiUid.trim()) {
-        return res.status(400).json({
-          error: 'PAYER_PI_UID_REQUIRED',
-          message: 'Pi Browser payer identity is required before creating a live Pi payment.',
-        });
-      }
-      if (piPaymentId.startsWith('pi_sandbox_') || payerPiUid.startsWith('testnet_sandbox_')) {
+      if (piPaymentId.startsWith('pi_sandbox_') || (payerPiUid && payerPiUid.startsWith('testnet_sandbox_'))) {
         return res.status(400).json({
           error: 'SANDBOX_PAYLOAD_REJECTED_IN_LIVE_MODE',
           message: `Sandbox payment IDs and simulated payer UIDs are disabled when PI_NETWORK_MODE="${piClient.getMode()}".`,
@@ -594,6 +588,12 @@ export function createPaymentsRouter(
         return res.status(503).json({
           error: 'PI_API_KEY_NOT_CONFIGURED',
           message: `PI_API_KEY must be configured on the backend before creating ${piClient.getMode()} payments.`,
+        });
+      }
+      if (!payerPiUid || !payerPiUid.trim()) {
+        return res.status(400).json({
+          error: 'PAYER_PI_UID_REQUIRED',
+          message: 'Pi Browser payer identity is required before creating a live Pi payment.',
         });
       }
     }
