@@ -1,6 +1,8 @@
 name: PR 2 Testnet Preview Recovery
 
 on:
+  push:
+    branches: [fix/pi-payment-validation-recovery]
   pull_request:
     types: [opened, synchronize, reopened]
     branches: [main]
@@ -15,7 +17,7 @@ concurrency:
 
 jobs:
   preview:
-    if: github.event.pull_request.number == 2 && github.event.pull_request.head.ref == 'fix/pi-payment-validation-recovery'
+    if: github.ref == 'refs/heads/fix/pi-payment-validation-recovery' || (github.event_name == 'pull_request' && github.event.pull_request.number == 2 && github.event.pull_request.head.ref == 'fix/pi-payment-validation-recovery')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
