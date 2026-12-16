@@ -1157,6 +1157,9 @@ export function CheckoutPage({
             }).catch(() => {});
           }
         });
+        if (!authResult?.user?.uid) {
+          throw new Error('Pi Network did not return a verified payer identity. Reopen Pi Browser and sign in before paying.');
+        }
         if (authResult?.accessToken) {
           pushLog(`Pi account verified as @${authResult.user?.username || 'pioneer'}.`);
           await apiRequest('/api/v1/auth/pi-verify', {

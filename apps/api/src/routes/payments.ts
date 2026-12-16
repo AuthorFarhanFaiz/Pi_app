@@ -338,38 +338,47 @@ export function createPaymentsRouter(
   function validateLivePiPaymentDto(
     piDto: {
       identifier?: string;
+      user_uid?: string;
       amount?: number;
+      metadata?: Record<string, unknown> | null;
       network?: string;
       transaction?: { txid?: string; verified?: boolean } | null;
     },
     expectedPaymentId: string,
     expectedAmountStroops: number,
+    expectedPayerPiUid: string,
+    expectedOrderId: string,
     expectedTxid?: string
   ) {
     if (piClient.isSandboxHarnessActive()) return;
-    if (piDto.identifier && piDto.identifier !== expectedPaymentId) {
-      throw new Error(`Pi payment identifier mismatch: expected ${expectedPaymentId}, got ${piDto.identifier}`);
+    if (!expectedPayerPiUid || !expectedOrderId) {
+      throw new Error('PAYMENT_IDENTITY_CONTEXT_MISSING: payer Pi UID and order ID are required for live payment verification.');
     }
-    if (typeof piDto.amount === 'number' && piDto.amount > 0) {
-      const expectedPi = Number(stroopsToPi(expectedAmountStroops));
-      if (Math.abs(piDto.amount - expectedPi) > 0.0000001) {
-        throw new Error(`Pi amount mismatch: expected ${expectedPi}, got ${piDto.amount}`);
-      }
+    if (!piDto.identifier || piDto.identifier !== expectedPaymentId) {
+      throw new Error('PI_PAYMENT_IDENTIFIER_MISMATCH');
     }
-    if (expectedTxid && piDto.transaction?.txid && piDto.transaction.txid !== expectedTxid) {
-      throw new Error(`Pi blockchain txid mismatch: expected ${expectedTxid}, got ${piDto.transaction.txid}`);
+    if (!piDto.user_uid || piDto.user_uid !== expectedPayerPiUid) {
+      throw new Error('PI_PAYMENT_PAYER_MISMATCH');
+    }
+    if (!piDto.metadata || String(piDto.metadata.orderId || '') !== expectedOrderId) {
+      throw new Error('PI_PAYMENT_ORDER_METADATA_MISMATCH');
+    }
+    if (typeof piDto.amount !== 'number' || !Number.isFinite(piDto.amount) || piDto.amount <= 0) {
+      throw new Error('PI_PAYMENT_AMOUNT_MISSING_OR_INVALID');
+    }
+    const expectedPi = Number(stroopsToPi(expectedAmountStroops));
+    if (Math.abs(piDto.amount - expectedPi) > 0.0000001) {
+      throw new Error(`Pi amount mismatch: expected ${expectedPi}, got ${piDto.amount}`);
     }
     const mode = piClient.getMode();
-    if (piDto.network) {
-      if (mode === 'mainnet' && piDto.network !== 'Pi Network') {
-        throw new Error(`Pi network mismatch: Mainnet expected "Pi Network", got "${piDto.network}"`);
-      }
-      if ((mode === 'testnet_sandbox' || mode === 'testnet_live') && piDto.network !== 'Pi Testnet') {
-        throw new Error(`Pi network mismatch: Testnet expected "Pi Testnet", got "${piDto.network}"`);
-      }
+    const expectedNetwork = mode === 'mainnet' ? 'Pi Network' : 'Pi Testnet';
+    if (piDto.network !== expectedNetwork) {
+      throw new Error(`Pi network mismatch: expected "${expectedNetwork}", got "${String(piDto.network || '')}"`);
+    }
+    if (expectedTxid && (!piDto.transaction?.txid || piDto.transaction.txid !== expectedTxid)) {
+      throw new Error('PI_PAYMENT_TXID_MISMATCH');
     }
   }
-
   class PaymentStateConflictError extends Error {
     constructor(message: string) {
       super(message);
@@ -579,6 +588,12 @@ export function createPaymentsRouter(
         return res.status(503).json({
           error: 'PI_API_KEY_NOT_CONFIGURED',
           message: `PI_API_KEY must be configured on the backend before creating ${piClient.getMode()} payments.`,
+        });
+      }
+      if (!payerPiUid || !payerPiUid.trim()) {
+        return res.status(400).json({
+          error: 'PAYER_PI_UID_REQUIRED',
+          message: 'Pi Browser payer identity is required before creating a live Pi payment.',
         });
       }
     }
@@ -829,7 +844,7 @@ export function createPaymentsRouter(
     try {
       assertValidPaymentTransition(payment.status as PaymentStatus, PaymentStatus.APPROVED);
       const piDto = await piClient.approvePayment(String(payment.pi_payment_id));
-      validateLivePiPaymentDto(piDto, String(payment.pi_payment_id), Number(payment.amount_stroops));
+      validateLivePiPaymentDto(piDto, String(payment.pi_payment_id), Number(payment.amount_stroops), String(payment.payer_pi_uid || ''), String(payment.order_id));
 
       const tx = db.transaction(() => {
         const upd = db
@@ -1005,7 +1020,7 @@ export function createPaymentsRouter(
             throw completeErr;
           }
         }
-        validateLivePiPaymentDto(piDto, piPaymentId, Number(payment.amount_stroops), txid);
+        validateLivePiPaymentDto(piDto, piPaymentId, Number(payment.amount_stroops), String(payment.payer_pi_uid || ''), String(payment.order_id), txid);
 
         if (!piDto.status.developer_completed || !piDto.status.transaction_verified) {
           throw new Error('Pi Platform did not verify completion and blockchain transaction');
@@ -1204,7 +1219,7 @@ export function createPaymentsRouter(
 
     try {
       let piDto = await piClient.getPayment(String(payment.pi_payment_id));
-      validateLivePiPaymentDto(piDto, String(payment.pi_payment_id), Number(payment.amount_stroops));
+      validateLivePiPaymentDto(piDto, String(payment.pi_payment_id), Number(payment.amount_stroops), String(payment.payer_pi_uid || ''), String(payment.order_id));
       persistPaymentBlockchainMetadata(String(payment.id), piDto);
 
       let reconciledStatus = String(payment.status);
@@ -1239,7 +1254,7 @@ export function createPaymentsRouter(
               throw completeErr;
             }
           }
-          validateLivePiPaymentDto(piDto, String(payment.pi_payment_id), Number(payment.amount_stroops), candidateTxid);
+          validateLivePiPaymentDto(piDto, String(payment.pi_payment_id), Number(payment.amount_stroops), String(payment.payer_pi_uid || ''), String(payment.order_id), candidateTxid);
         }
       }
 

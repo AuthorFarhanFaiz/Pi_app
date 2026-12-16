@@ -1174,8 +1174,8 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       }
       override async approvePayment(paymentId: string) {
         const payRow = sqlite
-          .prepare('SELECT amount_stroops FROM payments WHERE pi_payment_id = ?')
-          .get(paymentId) as { amount_stroops: number } | undefined;
+          .prepare('SELECT amount_stroops, order_id FROM payments WHERE pi_payment_id = ?')
+          .get(paymentId) as { amount_stroops: number; order_id: string } | undefined;
         if (paymentId === 'pi_approve_race_001') {
           // Simulate a concurrent worker updating payment status right before our guarded UPDATE commits
           sqlite.prepare("UPDATE payments SET status = 'CANCELLED' WHERE pi_payment_id = ?").run(paymentId);
@@ -1185,7 +1185,7 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
           user_uid: 'pi_uid_test_1',
           amount: (payRow?.amount_stroops ?? 50000000) / 10000000,
           memo: 'Race test',
-          metadata: {},
+          metadata: { orderId: String(payRow?.order_id || '') },
           from_address: 'G_FROM',
           to_address: 'G_TO',
           direction: 'user_to_app' as const,
@@ -1207,14 +1207,14 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
           throw new Error('Pi /complete must NOT be called twice after durable pi_completed_at checkpoint!');
         }
         const payRow = sqlite
-          .prepare('SELECT amount_stroops FROM payments WHERE pi_payment_id = ?')
-          .get(paymentId) as { amount_stroops: number } | undefined;
+          .prepare('SELECT amount_stroops, order_id FROM payments WHERE pi_payment_id = ?')
+          .get(paymentId) as { amount_stroops: number; order_id: string } | undefined;
         return {
           identifier: paymentId,
           user_uid: 'pi_uid_test_1',
           amount: (payRow?.amount_stroops ?? 100000000) / 10000000,
           memo: 'Complete test',
-          metadata: {},
+          metadata: { orderId: String(payRow?.order_id || '') },
           from_address: 'G_FROM',
           to_address: 'G_TO',
           direction: 'user_to_app' as const,
@@ -1232,14 +1232,14 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       }
       override async getPayment(paymentId: string) {
         const payRow = sqlite
-          .prepare('SELECT amount_stroops, pi_txid FROM payments WHERE pi_payment_id = ?')
-          .get(paymentId) as { amount_stroops: number; pi_txid: string | null } | undefined;
+          .prepare('SELECT amount_stroops, pi_txid, order_id FROM payments WHERE pi_payment_id = ?')
+          .get(paymentId) as { amount_stroops: number; pi_txid: string | null; order_id: string } | undefined;
         return {
           identifier: paymentId,
           user_uid: 'pi_uid_test_1',
           amount: (payRow?.amount_stroops ?? 100000000) / 10000000,
           memo: 'Reconcile test',
-          metadata: {},
+          metadata: { orderId: String(payRow?.order_id || '') },
           from_address: 'G_FROM',
           to_address: 'G_TO',
           direction: 'user_to_app' as const,
@@ -1319,7 +1319,7 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       await call('/api/v1/payments/create', {
         method: 'POST',
         headers: raceHeaders,
-        body: JSON.stringify({ orderId: raceOrd.id, piPaymentId: 'pi_approve_race_001' }),
+        body: JSON.stringify({ orderId: raceOrd.id, piPaymentId: 'pi_approve_race_001', payerPiUid: 'pi_uid_test_1' }),
       });
 
       const appConflictRes = await call('/api/v1/payments/approve', {
@@ -1353,7 +1353,7 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       await call('/api/v1/payments/create', {
         method: 'POST',
         headers: multiHeaders,
-        body: JSON.stringify({ orderId: multiOrd.id, piPaymentId: 'pi_multi_rollback_1' }),
+        body: JSON.stringify({ orderId: multiOrd.id, piPaymentId: 'pi_multi_rollback_1', payerPiUid: 'pi_uid_test_1' }),
       });
       await call('/api/v1/payments/approve', {
         method: 'POST',
@@ -1390,7 +1390,7 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       await call('/api/v1/payments/create', {
         method: 'POST',
         headers: recHeaders,
-        body: JSON.stringify({ orderId: recOrd.id, piPaymentId: 'pi_recovery_flow_1' }),
+        body: JSON.stringify({ orderId: recOrd.id, piPaymentId: 'pi_recovery_flow_1', payerPiUid: 'pi_uid_test_1' }),
       });
       await call('/api/v1/payments/approve', {
         method: 'POST',
@@ -1476,14 +1476,14 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       }
       override async approvePayment(paymentId: string) {
         const payRow = sqlite
-          .prepare('SELECT amount_stroops FROM payments WHERE pi_payment_id = ?')
-          .get(paymentId) as { amount_stroops: number } | undefined;
+          .prepare('SELECT amount_stroops, order_id FROM payments WHERE pi_payment_id = ?')
+          .get(paymentId) as { amount_stroops: number; order_id: string } | undefined;
         return {
           identifier: paymentId,
           user_uid: 'pi_uid_race_1',
           amount: (payRow?.amount_stroops ?? 50000000) / 10000000,
           memo: 'Concurrency test',
-          metadata: {},
+          metadata: { orderId: String(payRow?.order_id || '') },
           from_address: 'G_FROM',
           to_address: 'G_TO',
           direction: 'user_to_app' as const,
@@ -1504,14 +1504,14 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
           throw new Error('Pi /complete failed (400): Payment already completed externally');
         }
         const payRow = sqlite
-          .prepare('SELECT amount_stroops FROM payments WHERE pi_payment_id = ?')
-          .get(paymentId) as { amount_stroops: number } | undefined;
+          .prepare('SELECT amount_stroops, order_id FROM payments WHERE pi_payment_id = ?')
+          .get(paymentId) as { amount_stroops: number; order_id: string } | undefined;
         return {
           identifier: paymentId,
           user_uid: 'pi_uid_race_1',
           amount: (payRow?.amount_stroops ?? 50000000) / 10000000,
           memo: 'Concurrency test',
-          metadata: {},
+          metadata: { orderId: String(payRow?.order_id || '') },
           from_address: 'G_FROM',
           to_address: 'G_TO',
           direction: 'user_to_app' as const,
@@ -1529,14 +1529,14 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       }
       override async getPayment(paymentId: string) {
         const payRow = sqlite
-          .prepare('SELECT amount_stroops FROM payments WHERE pi_payment_id = ?')
-          .get(paymentId) as { amount_stroops: number } | undefined;
+          .prepare('SELECT amount_stroops, order_id FROM payments WHERE pi_payment_id = ?')
+          .get(paymentId) as { amount_stroops: number; order_id: string } | undefined;
         return {
           identifier: paymentId,
           user_uid: 'pi_uid_race_1',
           amount: (payRow?.amount_stroops ?? 50000000) / 10000000,
           memo: 'External recovery check',
-          metadata: {},
+          metadata: { orderId: String(payRow?.order_id || '') },
           from_address: 'G_FROM',
           to_address: 'G_TO',
           direction: 'user_to_app' as const,
@@ -1604,7 +1604,7 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       await call('/api/v1/payments/create', {
         method: 'POST',
         headers: ord1Headers,
-        body: JSON.stringify({ orderId: ord1.id, piPaymentId: 'pi_concurrent_complete_1' }),
+        body: JSON.stringify({ orderId: ord1.id, piPaymentId: 'pi_concurrent_complete_1', payerPiUid: 'pi_uid_race_1' }),
       });
       await call('/api/v1/payments/approve', {
         method: 'POST',
@@ -1649,7 +1649,7 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       await call('/api/v1/payments/create', {
         method: 'POST',
         headers: ord2Headers,
-        body: JSON.stringify({ orderId: ord2.id, piPaymentId: 'pi_ext_completed_rec_2' }),
+        body: JSON.stringify({ orderId: ord2.id, piPaymentId: 'pi_ext_completed_rec_2', payerPiUid: 'pi_uid_race_1' }),
       });
       await call('/api/v1/payments/approve', {
         method: 'POST',
@@ -1686,13 +1686,13 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
         return false;
       }
       override async approvePayment(paymentId: string) {
-        const payRow = expDb.prepare('SELECT amount_stroops FROM payments WHERE pi_payment_id = ?').get(paymentId) as { amount_stroops: number };
+        const payRow = expDb.prepare('SELECT amount_stroops, order_id FROM payments WHERE pi_payment_id = ?').get(paymentId) as { amount_stroops: number; order_id: string };
         return {
           identifier: paymentId,
           user_uid: 'pi_exp_uid_1',
           amount: payRow.amount_stroops / 10000000,
           memo: 'Express recovery',
-          metadata: {},
+          metadata: { orderId: String(payRow?.order_id || '') },
           from_address: 'G_FROM',
           to_address: 'G_TO',
           direction: 'user_to_app' as const,
@@ -1706,13 +1706,13 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
         throw new Error('Pi /complete failed (400): Payment already completed externally');
       }
       override async getPayment(paymentId: string) {
-        const payRow = expDb.prepare('SELECT amount_stroops FROM payments WHERE pi_payment_id = ?').get(paymentId) as { amount_stroops: number };
+        const payRow = expDb.prepare('SELECT amount_stroops, order_id FROM payments WHERE pi_payment_id = ?').get(paymentId) as { amount_stroops: number; order_id: string };
         return {
           identifier: paymentId,
           user_uid: 'pi_exp_uid_1',
           amount: payRow.amount_stroops / 10000000,
           memo: 'Express recovery',
-          metadata: {},
+          metadata: { orderId: String(payRow?.order_id || '') },
           from_address: 'G_FROM',
           to_address: 'G_TO',
           direction: 'user_to_app' as const,
@@ -1770,7 +1770,7 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       await fetch(`${expUrl}/api/v1/payments/create`, {
         method: 'POST',
         headers: guestHeaders,
-        body: JSON.stringify({ orderId: order.id, piPaymentId: 'pi_exp_ext_rec_1' }),
+        body: JSON.stringify({ orderId: order.id, piPaymentId: 'pi_exp_ext_rec_1', payerPiUid: 'pi_exp_uid_1' }),
       });
       await fetch(`${expUrl}/api/v1/payments/approve`, {
         method: 'POST',

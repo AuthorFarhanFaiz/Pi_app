@@ -14,7 +14,7 @@ import {
   verifyHmacSignatureAsync,
   verifyPasswordAsync,
 } from '../../apps/worker/src/crypto.ts';
-import { buildConfigDiagnostics } from '../../apps/worker/src/config.ts';
+import { buildConfigDiagnostics, loadWorkerConfig } from '../../apps/worker/src/config.ts';
 import type { WorkerEnv } from '../../apps/worker/src/types.ts';
 import { decryptSecret, encryptSecret, hashPassword } from '../../packages/security/src/crypto.ts';
 import { openConfiguredDatabase } from '../../packages/payment-core/src/db.ts';
@@ -243,12 +243,31 @@ describe('Cloudflare Workers + Hono + D1 Full-Stack Suite', () => {
         version: string;
         configReady: boolean;
         bindings: { d1: boolean; kv: boolean; r2: boolean };
+        diagnostics: {
+          errors: string[];
+          warnings: string[];
+          variables: Array<{ name: string; status: string; requiredInProduction: boolean; scope: string }>;
+        };
       };
       expect(health.status).toBe('healthy');
       expect(health.runtime).toBe('cloudflare-workers-hono-d1');
       expect(health.version).toBe('1.0.1');
       expect(health.configReady).toBe(true);
       expect(health.bindings).toMatchObject({ d1: true, kv: true, r2: true });
+      expect(health.diagnostics.errors).toEqual([]);
+      expect(health.diagnostics.variables.map((variable) => variable.name)).toEqual(
+        expect.arrayContaining([
+          'SESSION_SECRET',
+          'COOKIE_SECRET',
+          'WEBHOOK_SIGNING_SECRET',
+          'CREDENTIAL_ENCRYPTION_KEY',
+          'PI_API_KEY',
+        ])
+      );
+      expect(JSON.stringify(health.diagnostics)).not.toContain('1'.repeat(64));
+      expect(JSON.stringify(health.diagnostics)).not.toContain('2'.repeat(64));
+      expect(JSON.stringify(health.diagnostics)).not.toContain('3'.repeat(64));
+      expect(JSON.stringify(health.diagnostics)).not.toContain('4'.repeat(64));
 
       // Missing API path returns explicit JSON 404 (never HTML SPA)
       const api404 = await workerEntry.fetch(
@@ -525,6 +544,43 @@ describe('Cloudflare Workers + Hono + D1 Full-Stack Suite', () => {
     } finally {
       db.close();
     }
+  });
+
+  it('treats Cloudflare Preview as production for security gates and reports missing secrets without leaking values', async () => {
+    const previewEnv = {
+      ENVIRONMENT: 'preview',
+      APP_URL: 'https://b6be0b5a-pi-app.farhanfaiz-author.workers.dev',
+      PI_NETWORK_MODE: 'testnet_live',
+      PI_API_KEY: '',
+      SESSION_SECRET: '',
+      COOKIE_SECRET: '',
+      WEBHOOK_SIGNING_SECRET: '',
+      CREDENTIAL_ENCRYPTION_KEY: '',
+    } as Partial<WorkerEnv>;
+
+    const config = loadWorkerConfig(previewEnv);
+    expect(config.environment).toBe('production');
+    expect(config.isProduction).toBe(true);
+    expect(config.securitySecretsReady).toBe(false);
+
+    const report = await buildConfigDiagnostics(config, undefined, previewEnv);
+    expect(report.overallReady).toBe(false);
+    expect(report.errors).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('SESSION_SECRET'),
+        expect.stringContaining('COOKIE_SECRET'),
+        expect.stringContaining('WEBHOOK_SIGNING_SECRET'),
+        expect.stringContaining('CREDENTIAL_ENCRYPTION_KEY'),
+        expect.stringContaining('PI_API_KEY'),
+        expect.stringContaining('D1 binding "DB"'),
+      ])
+    );
+    const serialized = JSON.stringify(report);
+    expect(serialized).not.toContain('SESSION_SECRET=');
+    expect(serialized).not.toContain('COOKIE_SECRET=');
+    expect(serialized).not.toContain('WEBHOOK_SIGNING_SECRET=');
+    expect(serialized).not.toContain('CREDENTIAL_ENCRYPTION_KEY=');
+    expect(serialized).not.toContain('PI_API_KEY=');
   });
 
   it('audits Cloudflare Worker config readiness and verifies SQLite-to-D1 exporter produces clean D1 SQL', async () => {

@@ -204,6 +204,17 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
       aiProviderConfigured: pub.aiProviderConfigured,
       configReady: diag.overallReady,
       bindings: diag.runtime.bindings,
+      // Safe, value-free diagnostics: expose only variable names and status, never secret values.
+      diagnostics: {
+        errors: diag.errors,
+        warnings: diag.warnings,
+        variables: diag.variables.map(({ name, status, requiredInProduction, scope }) => ({
+          name,
+          status,
+          requiredInProduction,
+          scope,
+        })),
+      },
       timestamp: new Date().toISOString(),
     });
   });
