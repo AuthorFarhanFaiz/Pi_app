@@ -22,6 +22,7 @@ crons = ["*/15 * * * *"]
 binding = "DB"
 database_name = "pi-trade-connect-db"
 database_id = "58608f7e-4d97-40e6-89cc-cc107160110f"
+preview_database_id = "74baa04d-21a6-4db7-a585-1e2af1d3f341"
 migrations_dir = "database/d1/migrations"
 
 # Public, non-secret runtime configuration variables
@@ -43,6 +44,31 @@ VITE_API_BASE_URL = ""
 # TRADE CONNECT AI Gateway (secret key pushed via: npx wrangler secret put GEMINI_API_KEY)
 AI_PROVIDER = "gemini"
 AI_MODEL = "gemini-4-hydrogen"
+
+# Isolated Cloudflare preview configuration. Never points to production D1.
+[previews.vars]
+ENVIRONMENT = "preview"
+APP_URL = "https://testnet.pi-trade-connect.site"
+ALLOWED_ORIGINS = "https://testnet.pi-trade-connect.site,https://pi-app.farhanfaiz-author.workers.dev"
+WEBAUTHN_RP_ID = "testnet.pi-trade-connect.site"
+WEBAUTHN_ORIGIN = "https://testnet.pi-trade-connect.site"
+PI_NETWORK_MODE = "testnet_live"
+PI_API_BASE_URL = "https://api.minepi.com/v2"
+PI_APP_ID = "trade-connect-pi-bcay"
+ENABLE_CUSTODIAL_A2U_PAYOUTS = "false"
+ENABLE_HIGH_VALUE_PAYMENTS = "false"
+HIGH_VALUE_THRESHOLD_STROOPS = "10000000000"
+SINGLE_TX_MAX_STROOPS = "50000000000"
+REQUIRE_MANUAL_REVIEW_ABOVE_STROOPS = "5000000000"
+VITE_API_BASE_URL = ""
+AI_PROVIDER = "gemini"
+AI_MODEL = "gemini-4-hydrogen"
+
+[[previews.d1_databases]]
+binding = "DB"
+database_name = "pi-app-preview-db"
+database_id = "74baa04d-21a6-4db7-a585-1e2af1d3f341"
+migrations_dir = "database/d1/migrations"
 
 # Optional KV — disabled until separately provisioned
 # [[kv_namespaces]]

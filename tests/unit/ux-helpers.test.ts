@@ -11,7 +11,14 @@ import {
   humanizeStatus,
 } from '../../src/lib/format.ts';
 import { parsePathToRoute, routeToPath } from '../../src/lib/router.ts';
-import { detectWebAuthnCapabilities, isPiBrowserEnvironment } from '../../src/lib/pi-sdk.ts';
+import {
+  buildIncompletePaymentHandler,
+  clearPendingIncompletePayments,
+  detectWebAuthnCapabilities,
+  flushPendingIncompletePayments,
+  getPendingIncompletePayments,
+  isPiBrowserEnvironment,
+} from '../../src/lib/pi-sdk.ts';
 import {
   applyThemeToDocument,
   getInitialTheme,
@@ -21,8 +28,11 @@ import {
 const originalWindow = (globalThis as { window?: unknown }).window;
 const originalDocument = (globalThis as { document?: unknown }).document;
 const originalNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+const originalFetch = globalThis.fetch;
 
 afterEach(() => {
+  clearPendingIncompletePayments();
+  globalThis.fetch = originalFetch;
   if (originalNavigatorDesc) {
     Object.defineProperty(globalThis, 'navigator', originalNavigatorDesc);
   } else {
@@ -178,5 +188,61 @@ describe('UX Formatting, Error Translation, Theme & Friendly Route Aliases', () 
     expect(isPiBrowserEnvironment()).toBe(true);
     const piCaps = await detectWebAuthnCapabilities();
     expect(piCaps.isPiBrowser).toBe(true);
+  });
+
+  it('queues pre-session incomplete Pi payments without calling reconcile and flushes them after login', async () => {
+    const fetchCalls: Array<{ url: string; method?: string; body?: string }> = [];
+    let nextStatus = 401;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      fetchCalls.push({
+        url,
+        method: init?.method,
+        body: typeof init?.body === 'string' ? init.body : undefined,
+      });
+      if (nextStatus === 401) {
+        return new Response(JSON.stringify({ error: 'AUTHENTICATION_REQUIRED' }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ reconciled: true, localStatus: 'COMPLETED' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const logs: string[] = [];
+    const deferredHandler = buildIncompletePaymentHandler((msg) => logs.push(msg), {
+      deferUntilAuthenticated: true,
+    });
+
+    // Trigger pre-login incomplete payment detection -> queued, zero network calls
+    deferredHandler({ identifier: 'pi_pre_login_1', transaction: { txid: 'tx_pre_login_abc' } });
+    expect(fetchCalls.length).toBe(0);
+    expect(getPendingIncompletePayments()).toEqual([
+      { identifier: 'pi_pre_login_1', txid: 'tx_pre_login_abc' },
+    ]);
+    expect(logs.some((m) => m.includes('queued for recovery after sign-in'))).toBe(true);
+
+    // Flushing while still unauthenticated (401) keeps item in queue
+    const flushed401 = await flushPendingIncompletePayments({ onLog: (msg) => logs.push(msg) });
+    expect(flushed401).toBe(0);
+    expect(fetchCalls.length).toBe(1);
+    expect(getPendingIncompletePayments().length).toBe(1);
+
+    // Flushing after login (200) calls /reconcile with txid and drains the queue
+    nextStatus = 200;
+    const flushed200 = await flushPendingIncompletePayments({
+      headers: { 'X-Guest-Checkout-Token': 'guest_tok_test' },
+      onLog: (msg) => logs.push(msg),
+    });
+    expect(flushed200).toBe(1);
+    expect(fetchCalls.length).toBe(2);
+    expect(fetchCalls[1].url).toContain('/api/v1/payments/pi_pre_login_1/reconcile');
+    expect(fetchCalls[1].method).toBe('POST');
+    expect(fetchCalls[1].body).toContain('tx_pre_login_abc');
+    expect(getPendingIncompletePayments()).toEqual([]);
   });
 });

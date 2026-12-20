@@ -1434,7 +1434,7 @@ describe('TRADE CONNECT PI — Testnet E2E Readiness & Parity Suite', () => {
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Guest-Checkout-Token': ord1.guestCheckoutToken },
-        body: JSON.stringify({ orderId: ord1.id, piPaymentId: piCancelId }),
+        body: JSON.stringify({ orderId: ord1.id, piPaymentId: piCancelId, payerPiUid: 'pi_uid_guest_1' }),
       },
       env
     );
@@ -1452,6 +1452,8 @@ describe('TRADE CONNECT PI — Testnet E2E Readiness & Parity Suite', () => {
           return new Response(
             JSON.stringify({
               identifier: piCancelId,
+              user_uid: 'pi_uid_guest_1',
+              metadata: { orderId: ord1.id },
               amount: 1,
               network: 'Pi Testnet',
               status: { developer_approved: true, transaction_verified: false, developer_completed: false, cancelled: false, user_cancelled: true },
@@ -1465,6 +1467,8 @@ describe('TRADE CONNECT PI — Testnet E2E Readiness & Parity Suite', () => {
           return new Response(
             JSON.stringify({
               identifier: 'pi_live_interrupted_002',
+              user_uid: 'pi_uid_guest_2',
+              metadata: { orderId: ord2.id },
               amount: 1,
               network: 'Pi Testnet',
               status: { developer_approved: true, transaction_verified: true, developer_completed: false, cancelled: false, user_cancelled: false },
@@ -1477,6 +1481,8 @@ describe('TRADE CONNECT PI — Testnet E2E Readiness & Parity Suite', () => {
           return new Response(
             JSON.stringify({
               identifier: 'pi_live_interrupted_002',
+              user_uid: 'pi_uid_guest_2',
+              metadata: { orderId: ord2.id },
               amount: 1,
               network: 'Pi Testnet',
               status: { developer_approved: true, transaction_verified: true, developer_completed: true, cancelled: false, user_cancelled: false },
@@ -1530,7 +1536,7 @@ describe('TRADE CONNECT PI — Testnet E2E Readiness & Parity Suite', () => {
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-Guest-Checkout-Token': ord2.guestCheckoutToken },
-          body: JSON.stringify({ orderId: ord2.id, piPaymentId: 'pi_live_interrupted_002' }),
+          body: JSON.stringify({ orderId: ord2.id, piPaymentId: 'pi_live_interrupted_002', payerPiUid: 'pi_uid_guest_2' }),
         },
         env
       );
@@ -1695,7 +1701,7 @@ describe('TRADE CONNECT PI — Testnet E2E Readiness & Parity Suite', () => {
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Cookie: buyer.cookie, 'X-CSRF-Token': buyer.csrf },
-        body: JSON.stringify({ orderId: orderA.id, piPaymentId: 'pi_merchant_reconcile_001' }),
+        body: JSON.stringify({ orderId: orderA.id, piPaymentId: 'pi_merchant_reconcile_001', payerPiUid: 'pi_uid_buyer_1' }),
       },
       env
     );
@@ -1719,7 +1725,7 @@ describe('TRADE CONNECT PI — Testnet E2E Readiness & Parity Suite', () => {
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Cookie: buyer.cookie, 'X-CSRF-Token': buyer.csrf },
-        body: JSON.stringify({ orderId: orderB.id, piPaymentId: 'pi_buyer_reconcile_002' }),
+        body: JSON.stringify({ orderId: orderB.id, piPaymentId: 'pi_buyer_reconcile_002', payerPiUid: 'pi_uid_buyer_1' }),
       },
       env
     );

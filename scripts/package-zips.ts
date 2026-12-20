@@ -3,6 +3,8 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
 const ROOT = process.cwd();
+const INCLUDE_RAW_MEDIA = process.argv.includes('--include-media');
+
 const EXCLUDE_TOP = new Set([
   'node_modules',
   '.git',
@@ -18,7 +20,23 @@ const EXCLUDE_TOP = new Set([
   'PI-TRADE-CONNECT-WOOCOMMERCE-PLUGIN.zip',
 ]);
 
-const EXCLUDE_REL_PATHS = new Set(['public/assets/aistudio']);
+const EXCLUDE_REL_PATHS = new Set([
+  'public/assets/aistudio',
+  ...(INCLUDE_RAW_MEDIA
+    ? []
+    : [
+        'deliverables/final-video/assets',
+        'deliverables/final-video/clips',
+        'deliverables/final-video/frames',
+        'deliverables/final-video/verify',
+        'deliverables/final-video/audio/cues',
+        'deliverables/final-video/audio/cues_final',
+        'deliverables/final-video/audio/cues_trimmed',
+        'deliverables/final-video/audio/bg_music_raw.wav',
+        'deliverables/final-video/audio/narration_master.wav',
+        'deliverables/final-video/TRADE_CONNECT_PI_FINAL_THUMBNAIL.png',
+      ]),
+]);
 
 function copyFilteredDir(src: string, dest: string) {
   fs.mkdirSync(dest, { recursive: true });
@@ -26,12 +44,13 @@ function copyFilteredDir(src: string, dest: string) {
     if (EXCLUDE_TOP.has(entry.name)) continue;
     if (
       entry.name === '.env' ||
-      (entry.name.startsWith('.env.') && entry.name !== '.env.example') ||
+      (entry.name.startsWith('.env.') && !entry.name.endsWith('.example')) ||
       entry.name === '.dev.vars' ||
       entry.name.endsWith('.db') ||
       entry.name.endsWith('.db-wal') ||
       entry.name.endsWith('.db-shm') ||
-      entry.name.endsWith('.zip')
+      entry.name.endsWith('.zip') ||
+      entry.name.endsWith('.log')
     ) {
       continue;
     }
@@ -51,8 +70,9 @@ function createZipFromDir(sourceDir: string, outZipPath: string, rootFolderInZip
   const pyScript = `
 import os, sys, zipfile
 src, out_zip, prefix = sys.argv[1], sys.argv[2], sys.argv[3]
-with zipfile.ZipFile(out_zip, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
-    for root, _, files in os.walk(src):
+with zipfile.ZipFile(out_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    for root, dirs, files in os.walk(src):
+        dirs.sort()
         for fname in sorted(files):
             full = os.path.join(root, fname)
             rel = os.path.relpath(full, src)

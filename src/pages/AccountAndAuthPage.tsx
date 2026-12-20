@@ -47,6 +47,7 @@ import {
   detectWebAuthnCapabilities,
   ensurePiSdkInitialized,
   fetchPublicPiConfig,
+  flushPendingIncompletePayments,
   getWindowPi,
   isPiBrowserEnvironment,
   waitForWindowPi,
@@ -430,7 +431,7 @@ export function AuthRegisterPage({
           ensurePiSdkInitialized(cfg);
           const authRes = await pi.authenticate(
             ['username', 'wallet_address'],
-            buildIncompletePaymentHandler()
+            buildIncompletePaymentHandler(undefined, { deferUntilAuthenticated: true })
           );
           if (!authRes?.accessToken) {
             throw new Error('Pi Network authentication did not return an access token.');
@@ -441,6 +442,7 @@ export function AuthRegisterPage({
               body: JSON.stringify({ accessToken: authRes.accessToken }),
             });
             await refreshMe();
+            void flushPendingIncompletePayments();
             setLinkStepUpOpen(false);
             setLinkReauthPw('');
             setLinkReauthMfa('');
@@ -462,6 +464,7 @@ export function AuthRegisterPage({
             if (verified.webviewSessionToken) setWebViewSessionToken(verified.webviewSessionToken);
             setCsrfToken(verified.csrfToken);
             onAuthChange(verified.user);
+            void flushPendingIncompletePayments();
             if (verified.user.role === 'ADMIN' || verified.user.role === 'SUPER_ADMIN') {
               onNavigate('admin');
             } else if (verified.user.role === 'MERCHANT') {
@@ -655,6 +658,7 @@ export function AuthRegisterPage({
       if (verified.webviewSessionToken) setWebViewSessionToken(verified.webviewSessionToken);
       setCsrfToken(verified.csrfToken);
       onAuthChange(verified.user);
+      void flushPendingIncompletePayments();
       setPiSdkMfaToken('');
       setPiSdkMfaCode('');
       if (verified.user.role === 'ADMIN' || verified.user.role === 'SUPER_ADMIN') {

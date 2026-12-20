@@ -916,7 +916,7 @@ export function SecurityAndCompliancePage({ onNavigate }: { onNavigate?: (p: Pag
           {
             title: 'Account & Device Security',
             items: [
-              'Passwords hashed with salted scrypt so plain credentials are never stored.',
+              'Passwords hashed with salted PBKDF2-SHA256 / scrypt so plain credentials are never stored.',
               'HttpOnly authentication cookies paired with CSRF protection on account actions.',
               'AES-256-GCM encrypted TOTP 2FA secrets paired with 10 single-use hashed recovery codes.',
               'Mandatory TOTP Two-Factor Authentication for all merchant dashboards.',
@@ -1062,7 +1062,7 @@ const privacySections: Array<{ title: string; paragraphs: string[]; bullets?: st
   { title: '2. Information We Collect', paragraphs: [
     'The information collected depends on the features you use, the choices you make, and the information supplied by other participants or service providers. We aim to collect information relevant to operating, securing, and supporting the requested service.'
   ], bullets: [
-    'Account and identity details: name, email address, account role, salted scrypt password hashes (never plain passwords), single-use password reset token hashes, encrypted (AES-256-GCM) Two-Factor Authentication TOTP secrets, salted cryptographic hashes of single-use 2FA recovery codes, and registered WebAuthn device passkey public keys/credential IDs.',
+    'Account and identity details: name, email address, account role, salted PBKDF2-SHA256 / scrypt password hashes (never plain passwords), single-use password reset token hashes, encrypted (AES-256-GCM) Two-Factor Authentication TOTP secrets, salted cryptographic hashes of single-use 2FA recovery codes, and registered WebAuthn device passkey public keys/credential IDs.',
     'Business and merchant details: business or trading name, country or region, entity type, website, support contact, storefront details, KYB verification submissions, and merchant configuration.',
     'Commerce information: product or service listings, descriptions, prices, stock or availability details, purchase requests, quotes, orders, invoices, delivery or fulfilment updates, reviews, refund requests, and dispute evidence.',
     'Pi and payment information: Pi username or UID and public wallet address linked via authorized Pi OAuth (username and wallet_address scopes) or official Pi Browser SDK authentication, payment identifier, amount, Testnet/network label, transaction identifier, payment status, timestamps, and verification or reconciliation records.',
@@ -1096,8 +1096,8 @@ const privacySections: Array<{ title: string; paragraphs: string[]; bullets?: st
     'A payment shown as submitted, approved, pending, completed, failed, or refunded in the Platform is subject to the actual payment protocol and verification records. On Pi Network Testnet, transactions use Test-Pi with zero Mainnet monetary value.'
   ]},
   { title: '7. Cookies, Local Storage and Similar Technologies', paragraphs: [
-    'The Platform uses strictly necessary HttpOnly session cookies, CSRF security tokens, and minimal browser preferences to keep you signed in securely, remember your selected appearance theme (ptc_theme — Light Paper default or Dark Obsidian), remember amount-masking preference (ptc_privacy_mode), and maintain session idle timeout warnings.',
-    'You can control cookies and site storage through your browser settings. Blocking essential security cookies will prevent sign-in, 2FA management, or checkout from functioning.'
+    'The Platform uses strictly necessary HttpOnly session cookies, CSRF security tokens, and minimal browser storage keys to keep you signed in securely and preserve essential preferences: localStorage keys for appearance theme (ptc_theme — Light Paper default or Dark Obsidian), amount-masking preference (ptc_privacy_mode), inactivity timeout synchronization and warnings (ptc_last_activity_ts, ptc_idle_timeout_override_sec, ptc_idle_logout_ts), and dismissed onboarding banners (ptc_guide_dismissed_*), plus tab-scoped sessionStorage keys for embedded WebView session continuity (ptc_wv_session_v1), active checkout recovery (ptc_active_checkout_order), and temporary AI assistant conversation state (ptc_ai_session_v1:*).',
+    'You can control cookies and site storage through your browser settings. Blocking essential security cookies or session storage inside embedded browsers will prevent sign-in, 2FA management, or checkout from functioning.'
   ]},
   { title: '8. When We Share Information', paragraphs: [
     'We do not sell personal information for money. We may disclose relevant information only where reasonably necessary for the purposes described in this Policy, including to:'
@@ -1118,7 +1118,7 @@ const privacySections: Array<{ title: string; paragraphs: string[]; bullets?: st
     'Because the Platform is designed for international use, information may be processed in countries other than the country where you live. Those countries may have different data-protection laws. Where required, we will use an appropriate transfer mechanism or safeguard, such as contractual protections or another mechanism recognized by applicable law.'
   ]},
   { title: '11. Data Security', paragraphs: [
-    'We use technical and organizational safeguards intended to protect information against unauthorized access, loss, misuse, alteration, or disclosure. Safeguards include salted scrypt password hashing, AES-256-GCM encryption for stored TOTP secrets, SHA-256 hashing of single-use recovery and password reset tokens, WebAuthn public-key verification, HttpOnly session cookies paired with CSRF protections, API-key hashing, webhook HMAC signature verification, rate limiting, and SHA-256 tamper-evident audit chains.',
+    'We use technical and organizational safeguards intended to protect information against unauthorized access, loss, misuse, alteration, or disclosure. Safeguards include salted PBKDF2-SHA256 / scrypt password hashing, AES-256-GCM encryption for stored TOTP secrets, SHA-256 hashing of single-use recovery and password reset tokens, WebAuthn public-key verification, HttpOnly session cookies paired with CSRF protections, API-key hashing, webhook HMAC signature verification, rate limiting, and SHA-256 tamper-evident audit chains.',
     'No website, network, storage system, or transmission method is completely secure. We cannot promise absolute security. You are responsible for using a unique strong password, protecting your devices, keeping backup recovery codes offline, keeping API credentials confidential, and promptly reporting suspected compromise.'
   ]},
   { title: '12. Retention and Deletion', paragraphs: [

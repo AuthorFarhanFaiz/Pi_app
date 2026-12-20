@@ -226,6 +226,33 @@ export function createApiApp(options?: AppBuildOptions): { app: Express; db: Dat
   app.use('/api/v1/admin', createAdminRouter(db, piClient));
   app.use('/api/v1/ai', createAiRouter(db, options?.aiAdapter));
 
+  // Dedicated direct download & streaming endpoint for the Official Final Submission MP4 (<24 MiB Cloud Run-safe)
+  app.get('/downloads/official-submission-video.mp4', (req, res) => {
+    const filename = 'TRADE_CONNECT_PI_OFFICIAL_FINAL_SUBMISSION.mp4';
+    const fullPath = path.resolve(process.cwd(), 'deliverables', 'final-video', filename);
+    if (!fs.existsSync(fullPath)) {
+      return res.status(404).json({ error: 'DELIVERABLE_NOT_FOUND' });
+    }
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.type('video/mp4');
+    if (req.query.inline === '1') {
+      return res.sendFile(fullPath);
+    }
+    return res.download(fullPath, filename);
+  });
+
+  // Dedicated Express-served preview page (independent of Vite/static fallback)
+  app.get('/official-submission-video', (_req, res) => {
+    const htmlPath = path.resolve(process.cwd(), 'public', 'final-video.html');
+    if (!fs.existsSync(htmlPath)) {
+      return res.status(404).json({ error: 'PREVIEW_NOT_FOUND' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    return res.sendFile(htmlPath);
+  });
+
   // Direct verified ZIP archive downloads
   app.get('/downloads/:filename', (req, res) => {
     const allowedFiles = new Set([
@@ -289,6 +316,8 @@ export function createApiApp(options?: AppBuildOptions): { app: Express; db: Dat
     if (!fs.existsSync(fullPath)) {
       return res.status(404).json({ error: 'DELIVERABLE_NOT_FOUND' });
     }
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Cache-Control', 'no-store');
     if (req.query.download === '1' || filename.endsWith('.zip') || filename.endsWith('.sh')) {
       return res.download(fullPath, filename);
     }

@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """
-Fast broadcast-grade renderer for TRADE_CONNECT_PI_OFFICIAL_FINAL_SUBMISSION.mp4
-(1920x1080, 30 FPS, H.264 High Profile + Stereo AAC 48 kHz).
-Uses pre-scaled 2048x1152 backgrounds and single-decode RAM looping (loop=-1:size=1)
-so all 10 animated scenes render in ~60-90 seconds total with silky 30FPS motion.
+Fast parallel broadcast renderer for TRADE_CONNECT_PI_OFFICIAL_FINAL_SUBMISSION.mp4
+(1920x1080, 30 FPS, H.264 High Profile + Stereo AAC 48 kHz, ~18-22 MB Cloud Run-safe size).
 """
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import subprocess
@@ -16,7 +15,7 @@ SCALED_DIR = "deliverables/final-video/assets/scaled"
 ASS_PATH = "deliverables/final-video/audio/subtitles.ass"
 NARRATION_WAV = "deliverables/final-video/audio/narration_master.wav"
 MUSIC_WAV = "deliverables/final-video/audio/bg_music_raw.wav"
-MASTER_AUDIO = "deliverables/final-video/audio/master_mix.wav"
+MASTER_AUDIO = "deliverables/final-video/audio/master_mix.m4a"
 FINAL_MP4 = "deliverables/final-video/TRADE_CONNECT_PI_OFFICIAL_FINAL_SUBMISSION.mp4"
 
 SCENE_SPECS = {
@@ -88,17 +87,17 @@ def prepare_scaled_bgs() -> dict[str, str]:
     return cache
 
 
-def render_scene(scene_id: str, duration: float, is_first: bool, is_last: bool, bg_cache: dict[str, str]) -> str:
+def render_scene(args: tuple[str, float, bool, bool, dict[str, str]]) -> str:
+    scene_id, duration, is_first, is_last, bg_cache = args
     out_mp4 = os.path.join(SCENES_DIR, f"{scene_id}.mp4")
-    if os.path.exists(out_mp4) and os.path.getsize(out_mp4) > 200000:
-        print(f"Cached scene {scene_id} -> {out_mp4}")
+    if os.path.exists(out_mp4) and os.path.getsize(out_mp4) > 150000:
+        print(f"Cached scene {scene_id} -> {out_mp4}", flush=True)
         return out_mp4
 
     bg_path, layers, motion = SCENE_SPECS[scene_id]
     scaled_bg = bg_cache[bg_path]
     n_frames = int(round(duration * 30))
 
-    # Single-frame decode + in-RAM loop=loop=-1:size=1 -> 15x faster than -loop 1!
     inputs = ["-i", scaled_bg]
     for fname, _, _, _ in layers:
         inputs += ["-i", os.path.join(FRAMES_DIR, fname)]
@@ -146,7 +145,7 @@ def render_scene(scene_id: str, duration: float, is_first: bool, is_last: bool, 
     fc.append(",".join(post) + "[vout]")
 
     cmd = (
-        ["ffmpeg", "-y", "-v", "error"]
+        ["ffmpeg", "-y", "-v", "error", "-threads", "2"]
         + inputs
         + [
             "-filter_complex", ";".join(fc),
@@ -154,21 +153,18 @@ def render_scene(scene_id: str, duration: float, is_first: bool, is_last: bool, 
             "-r", "30",
             "-t", f"{duration:.3f}",
             "-c:v", "libx264",
-            "-preset", "veryfast",
+            "-preset", "ultrafast",
             "-crf", "16",
             "-pix_fmt", "yuv420p",
             out_mp4,
         ]
     )
     subprocess.run(cmd, check=True)
-    print(f"Rendered scene {scene_id} ({duration:.2f}s) -> {out_mp4}")
+    print(f"Rendered scene {scene_id} ({duration:.2f}s) -> {out_mp4}", flush=True)
     return out_mp4
 
 
 def mix_master_audio(total_sec: float) -> None:
-    if os.path.exists(MASTER_AUDIO) and os.path.getsize(MASTER_AUDIO) > 1000000:
-        print(f"Cached stereo audio master -> {MASTER_AUDIO}")
-        return
     fc = (
         f"[0:a]aresample=48000,aformat=channel_layouts=stereo,atrim=0:{total_sec:.3f},asetpts=PTS-STARTPTS,asplit=2[voice][voice_sc];"
         f"[1:a]aresample=48000,aformat=channel_layouts=stereo,atrim=0:{total_sec:.3f},asetpts=PTS-STARTPTS,"
@@ -185,12 +181,12 @@ def mix_master_audio(total_sec: float) -> None:
             "-i", MUSIC_WAV,
             "-filter_complex", fc,
             "-map", "[aout]",
-            "-ar", "48000", "-ac", "2",
+            "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2",
             MASTER_AUDIO,
         ],
         check=True,
     )
-    print(f"Mastered stereo audio mix -> {MASTER_AUDIO}")
+    print(f"Mastered stereo audio -> {MASTER_AUDIO}", flush=True)
 
 
 def assemble_final_mp4(manifest: dict, scene_files: list[str]) -> None:
@@ -222,6 +218,8 @@ def assemble_final_mp4(manifest: dict, scene_files: list[str]) -> None:
         f"format=yuv420p[vfinal]"
     )
 
+    # Cloud Run-safe target (~18-22 MB, well below 32 MiB HTTP/1.1 response limit)
+    # while preserving crisp 1920x1080 30FPS H.264 High Profile quality
     cmd = (
         ["ffmpeg", "-y", "-v", "error"]
         + inputs
@@ -234,20 +232,21 @@ def assemble_final_mp4(manifest: dict, scene_files: list[str]) -> None:
             "-profile:v", "high",
             "-level:v", "4.1",
             "-preset", "fast",
-            "-crf", "19",
+            "-crf", "22",
+            "-maxrate", "950k",
+            "-bufsize", "1900k",
+            "-g", "60",
             "-pix_fmt", "yuv420p",
-            "-c:a", "aac",
-            "-b:a", "192k",
-            "-ar", "48000",
-            "-ac", "2",
+            "-c:a", "copy",
             "-movflags", "+faststart",
             "-shortest",
             FINAL_MP4,
         ]
     )
-    print("Assembling final 1920x1080 30FPS H.264 MP4 with xfade transitions, progress bar, subtitles & stereo audio...")
+    print("Assembling Cloud Run-safe 1920x1080 30FPS H.264 MP4...", flush=True)
     subprocess.run(cmd, check=True)
-    print(f"FINAL MP4 RENDERED -> {FINAL_MP4}")
+    size_mb = os.path.getsize(FINAL_MP4) / (1024 * 1024)
+    print(f"FINAL MP4 RENDERED -> {FINAL_MP4} ({size_mb:.2f} MiB)", flush=True)
 
 
 def main():
@@ -257,15 +256,17 @@ def main():
 
     scenes = manifest["scenes"]
     total_sec = float(manifest["totalDurationSec"])
-    print(f"Fast-rendering {len(scenes)} scenes | Target total duration: {total_sec:.2f}s")
+    print(f"Rendering {len(scenes)} scenes in parallel | Target total: {total_sec:.2f}s", flush=True)
 
     bg_cache = prepare_scaled_bgs()
     mix_master_audio(total_sec)
 
-    scene_files = []
-    for i, s in enumerate(scenes):
-        sf = render_scene(s["id"], float(s["sceneDurationSec"]), is_first=(i == 0), is_last=(i == len(scenes) - 1), bg_cache=bg_cache)
-        scene_files.append(sf)
+    tasks = [
+        (s["id"], float(s["sceneDurationSec"]), i == 0, i == len(scenes) - 1, bg_cache)
+        for i, s in enumerate(scenes)
+    ]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        scene_files = list(pool.map(render_scene, tasks))
 
     assemble_final_mp4(manifest, scene_files)
 

@@ -106,7 +106,11 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
     const corsMiddleware = cors({
       origin: (origin) => {
         if (!origin) return undefined;
-        if (!cfg.isProduction || cfg.allowedOrigins.includes(origin)) {
+        if (
+          !cfg.isProduction ||
+          cfg.allowedOrigins.includes(origin) ||
+          (cfg.isPreview && /^https:\/\/[a-z0-9-]+-pi-app\.farhanfaiz-author\.workers\.dev$/i.test(origin))
+        ) {
           return origin;
         }
         return undefined;
@@ -204,6 +208,17 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
       aiProviderConfigured: pub.aiProviderConfigured,
       configReady: diag.overallReady,
       bindings: diag.runtime.bindings,
+      // Safe, value-free diagnostics: expose only variable names and status, never secret values.
+      diagnostics: {
+        errors: diag.errors,
+        warnings: diag.warnings,
+        variables: diag.variables.map(({ name, status, requiredInProduction, scope }) => ({
+          name,
+          status,
+          requiredInProduction,
+          scope,
+        })),
+      },
       timestamp: new Date().toISOString(),
     });
   });

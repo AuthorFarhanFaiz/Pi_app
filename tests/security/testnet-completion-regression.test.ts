@@ -1174,8 +1174,8 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       }
       override async approvePayment(paymentId: string) {
         const payRow = sqlite
-          .prepare('SELECT amount_stroops FROM payments WHERE pi_payment_id = ?')
-          .get(paymentId) as { amount_stroops: number } | undefined;
+          .prepare('SELECT amount_stroops, order_id FROM payments WHERE pi_payment_id = ?')
+          .get(paymentId) as { amount_stroops: number; order_id: string } | undefined;
         if (paymentId === 'pi_approve_race_001') {
           // Simulate a concurrent worker updating payment status right before our guarded UPDATE commits
           sqlite.prepare("UPDATE payments SET status = 'CANCELLED' WHERE pi_payment_id = ?").run(paymentId);
@@ -1185,7 +1185,7 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
           user_uid: 'pi_uid_test_1',
           amount: (payRow?.amount_stroops ?? 50000000) / 10000000,
           memo: 'Race test',
-          metadata: {},
+          metadata: { orderId: String(payRow?.order_id || '') },
           from_address: 'G_FROM',
           to_address: 'G_TO',
           direction: 'user_to_app' as const,
@@ -1207,14 +1207,14 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
           throw new Error('Pi /complete must NOT be called twice after durable pi_completed_at checkpoint!');
         }
         const payRow = sqlite
-          .prepare('SELECT amount_stroops FROM payments WHERE pi_payment_id = ?')
-          .get(paymentId) as { amount_stroops: number } | undefined;
+          .prepare('SELECT amount_stroops, order_id FROM payments WHERE pi_payment_id = ?')
+          .get(paymentId) as { amount_stroops: number; order_id: string } | undefined;
         return {
           identifier: paymentId,
           user_uid: 'pi_uid_test_1',
           amount: (payRow?.amount_stroops ?? 100000000) / 10000000,
           memo: 'Complete test',
-          metadata: {},
+          metadata: { orderId: String(payRow?.order_id || '') },
           from_address: 'G_FROM',
           to_address: 'G_TO',
           direction: 'user_to_app' as const,
@@ -1232,14 +1232,14 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       }
       override async getPayment(paymentId: string) {
         const payRow = sqlite
-          .prepare('SELECT amount_stroops, pi_txid FROM payments WHERE pi_payment_id = ?')
-          .get(paymentId) as { amount_stroops: number; pi_txid: string | null } | undefined;
+          .prepare('SELECT amount_stroops, pi_txid, order_id FROM payments WHERE pi_payment_id = ?')
+          .get(paymentId) as { amount_stroops: number; pi_txid: string | null; order_id: string } | undefined;
         return {
           identifier: paymentId,
           user_uid: 'pi_uid_test_1',
           amount: (payRow?.amount_stroops ?? 100000000) / 10000000,
           memo: 'Reconcile test',
-          metadata: {},
+          metadata: { orderId: String(payRow?.order_id || '') },
           from_address: 'G_FROM',
           to_address: 'G_TO',
           direction: 'user_to_app' as const,
@@ -1319,7 +1319,7 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       await call('/api/v1/payments/create', {
         method: 'POST',
         headers: raceHeaders,
-        body: JSON.stringify({ orderId: raceOrd.id, piPaymentId: 'pi_approve_race_001' }),
+        body: JSON.stringify({ orderId: raceOrd.id, piPaymentId: 'pi_approve_race_001', payerPiUid: 'pi_uid_test_1' }),
       });
 
       const appConflictRes = await call('/api/v1/payments/approve', {
@@ -1353,7 +1353,7 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       await call('/api/v1/payments/create', {
         method: 'POST',
         headers: multiHeaders,
-        body: JSON.stringify({ orderId: multiOrd.id, piPaymentId: 'pi_multi_rollback_1' }),
+        body: JSON.stringify({ orderId: multiOrd.id, piPaymentId: 'pi_multi_rollback_1', payerPiUid: 'pi_uid_test_1' }),
       });
       await call('/api/v1/payments/approve', {
         method: 'POST',
@@ -1390,7 +1390,7 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       await call('/api/v1/payments/create', {
         method: 'POST',
         headers: recHeaders,
-        body: JSON.stringify({ orderId: recOrd.id, piPaymentId: 'pi_recovery_flow_1' }),
+        body: JSON.stringify({ orderId: recOrd.id, piPaymentId: 'pi_recovery_flow_1', payerPiUid: 'pi_uid_test_1' }),
       });
       await call('/api/v1/payments/approve', {
         method: 'POST',
@@ -1476,14 +1476,14 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       }
       override async approvePayment(paymentId: string) {
         const payRow = sqlite
-          .prepare('SELECT amount_stroops FROM payments WHERE pi_payment_id = ?')
-          .get(paymentId) as { amount_stroops: number } | undefined;
+          .prepare('SELECT amount_stroops, order_id FROM payments WHERE pi_payment_id = ?')
+          .get(paymentId) as { amount_stroops: number; order_id: string } | undefined;
         return {
           identifier: paymentId,
           user_uid: 'pi_uid_race_1',
           amount: (payRow?.amount_stroops ?? 50000000) / 10000000,
           memo: 'Concurrency test',
-          metadata: {},
+          metadata: { orderId: String(payRow?.order_id || '') },
           from_address: 'G_FROM',
           to_address: 'G_TO',
           direction: 'user_to_app' as const,
@@ -1504,14 +1504,14 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
           throw new Error('Pi /complete failed (400): Payment already completed externally');
         }
         const payRow = sqlite
-          .prepare('SELECT amount_stroops FROM payments WHERE pi_payment_id = ?')
-          .get(paymentId) as { amount_stroops: number } | undefined;
+          .prepare('SELECT amount_stroops, order_id FROM payments WHERE pi_payment_id = ?')
+          .get(paymentId) as { amount_stroops: number; order_id: string } | undefined;
         return {
           identifier: paymentId,
           user_uid: 'pi_uid_race_1',
           amount: (payRow?.amount_stroops ?? 50000000) / 10000000,
           memo: 'Concurrency test',
-          metadata: {},
+          metadata: { orderId: String(payRow?.order_id || '') },
           from_address: 'G_FROM',
           to_address: 'G_TO',
           direction: 'user_to_app' as const,
@@ -1529,14 +1529,14 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       }
       override async getPayment(paymentId: string) {
         const payRow = sqlite
-          .prepare('SELECT amount_stroops FROM payments WHERE pi_payment_id = ?')
-          .get(paymentId) as { amount_stroops: number } | undefined;
+          .prepare('SELECT amount_stroops, order_id FROM payments WHERE pi_payment_id = ?')
+          .get(paymentId) as { amount_stroops: number; order_id: string } | undefined;
         return {
           identifier: paymentId,
           user_uid: 'pi_uid_race_1',
           amount: (payRow?.amount_stroops ?? 50000000) / 10000000,
           memo: 'External recovery check',
-          metadata: {},
+          metadata: { orderId: String(payRow?.order_id || '') },
           from_address: 'G_FROM',
           to_address: 'G_TO',
           direction: 'user_to_app' as const,
@@ -1604,7 +1604,7 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       await call('/api/v1/payments/create', {
         method: 'POST',
         headers: ord1Headers,
-        body: JSON.stringify({ orderId: ord1.id, piPaymentId: 'pi_concurrent_complete_1' }),
+        body: JSON.stringify({ orderId: ord1.id, piPaymentId: 'pi_concurrent_complete_1', payerPiUid: 'pi_uid_race_1' }),
       });
       await call('/api/v1/payments/approve', {
         method: 'POST',
@@ -1649,7 +1649,7 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       await call('/api/v1/payments/create', {
         method: 'POST',
         headers: ord2Headers,
-        body: JSON.stringify({ orderId: ord2.id, piPaymentId: 'pi_ext_completed_rec_2' }),
+        body: JSON.stringify({ orderId: ord2.id, piPaymentId: 'pi_ext_completed_rec_2', payerPiUid: 'pi_uid_race_1' }),
       });
       await call('/api/v1/payments/approve', {
         method: 'POST',
@@ -1686,13 +1686,13 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
         return false;
       }
       override async approvePayment(paymentId: string) {
-        const payRow = expDb.prepare('SELECT amount_stroops FROM payments WHERE pi_payment_id = ?').get(paymentId) as { amount_stroops: number };
+        const payRow = expDb.prepare('SELECT amount_stroops, order_id FROM payments WHERE pi_payment_id = ?').get(paymentId) as { amount_stroops: number; order_id: string };
         return {
           identifier: paymentId,
           user_uid: 'pi_exp_uid_1',
           amount: payRow.amount_stroops / 10000000,
           memo: 'Express recovery',
-          metadata: {},
+          metadata: { orderId: String(payRow?.order_id || '') },
           from_address: 'G_FROM',
           to_address: 'G_TO',
           direction: 'user_to_app' as const,
@@ -1706,13 +1706,13 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
         throw new Error('Pi /complete failed (400): Payment already completed externally');
       }
       override async getPayment(paymentId: string) {
-        const payRow = expDb.prepare('SELECT amount_stroops FROM payments WHERE pi_payment_id = ?').get(paymentId) as { amount_stroops: number };
+        const payRow = expDb.prepare('SELECT amount_stroops, order_id FROM payments WHERE pi_payment_id = ?').get(paymentId) as { amount_stroops: number; order_id: string };
         return {
           identifier: paymentId,
           user_uid: 'pi_exp_uid_1',
           amount: payRow.amount_stroops / 10000000,
           memo: 'Express recovery',
-          metadata: {},
+          metadata: { orderId: String(payRow?.order_id || '') },
           from_address: 'G_FROM',
           to_address: 'G_TO',
           direction: 'user_to_app' as const,
@@ -1770,7 +1770,7 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       await fetch(`${expUrl}/api/v1/payments/create`, {
         method: 'POST',
         headers: guestHeaders,
-        body: JSON.stringify({ orderId: order.id, piPaymentId: 'pi_exp_ext_rec_1' }),
+        body: JSON.stringify({ orderId: order.id, piPaymentId: 'pi_exp_ext_rec_1', payerPiUid: 'pi_exp_uid_1' }),
       });
       await fetch(`${expUrl}/api/v1/payments/approve`, {
         method: 'POST',
@@ -1803,5 +1803,114 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       await new Promise<void>((resolve) => expServer.close(() => resolve()));
       expDb.close();
     }
+  });
+
+  it('enforces 403 PAYER_PI_UID_MISMATCH on Worker+D1 and preserves WooCommerce live Pi payment compatibility contract', async () => {
+    const { sqlite, d1 } = createWorkerD1();
+    const env = makeEnv(d1);
+    const call = (p: string, init: RequestInit = {}) =>
+      workerEntry.fetch(new Request(`https://pi-app.farhanfaiz-author.workers.dev${p}`, init), env, {} as ExecutionContext);
+
+    try {
+      const merchRes = await call('/api/v1/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'worker-uid-merch@example.com',
+          password: 'MerchPassword123!',
+          fullName: 'Worker UID Merch',
+          accountType: 'MERCHANT',
+          businessName: 'Worker UID Store',
+        }),
+      });
+      expect(merchRes.status).toBe(201);
+      const merchCookie = merchRes.headers.get('set-cookie')!.split(';')[0];
+      const merchJson = (await merchRes.json()) as { csrfToken: string };
+
+      const prodRes = await call('/api/v1/merchants/products', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: merchCookie, 'X-CSRF-Token': merchJson.csrfToken },
+        body: JSON.stringify({
+          sku: 'UID-WRK-1',
+          title: 'Worker Payer Binding Product',
+          description: 'Verifies linked pi_uid enforcement on /payments/create',
+          categoryId: 'cat_electronics',
+          pricePi: '7',
+          stock: 3,
+        }),
+      });
+      expect(prodRes.status).toBe(201);
+      const { productId } = (await prodRes.json()) as { productId: string };
+
+      const buyerRes = await call('/api/v1/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'worker-uid-buyer@example.com',
+          password: 'BuyerPassword123!',
+          fullName: 'Worker UID Buyer',
+          accountType: 'BUYER',
+        }),
+      });
+      expect(buyerRes.status).toBe(201);
+      const buyerCookie = buyerRes.headers.get('set-cookie')!.split(';')[0];
+      const buyerJson = (await buyerRes.json()) as { csrfToken: string; user: { id: string } };
+      sqlite.prepare('UPDATE users SET pi_uid = ? WHERE id = ?').run('pi_bound_worker_1', buyerJson.user.id);
+
+      const ordRes = await call('/api/v1/commerce/orders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: buyerCookie, 'X-CSRF-Token': buyerJson.csrfToken },
+        body: JSON.stringify({ listingType: 'PRODUCT', listingId: productId, quantity: 1 }),
+      });
+      expect(ordRes.status).toBe(201);
+      const { order } = (await ordRes.json()) as { order: { id: string } };
+
+      const mismatchRes = await call('/api/v1/payments/create', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: buyerCookie, 'X-CSRF-Token': buyerJson.csrfToken },
+        body: JSON.stringify({
+          orderId: order.id,
+          piPaymentId: 'pi_worker_uid_mismatch_1',
+          payerPiUid: 'pi_other_wallet_999',
+        }),
+      });
+      expect(mismatchRes.status).toBe(403);
+      expect(((await mismatchRes.json()) as { error: string }).error).toBe('PAYER_PI_UID_MISMATCH');
+
+      const matchRes = await call('/api/v1/payments/create', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: buyerCookie, 'X-CSRF-Token': buyerJson.csrfToken },
+        body: JSON.stringify({
+          orderId: order.id,
+          piPaymentId: 'pi_worker_uid_match_1',
+          payerPiUid: 'pi_bound_worker_1',
+        }),
+      });
+      expect(matchRes.status).toBe(201);
+    } finally {
+      sqlite.close();
+    }
+
+    // Verify WooCommerce plugin & SDK live Pi validation contract
+    const wcCheckoutJs = fs.readFileSync(path.resolve(process.cwd(), 'integrations/woocommerce/assets/js/ptc-checkout.js'), 'utf8');
+    const wcGatewayPhp = fs.readFileSync(path.resolve(process.cwd(), 'integrations/woocommerce/includes/class-ptc-gateway.php'), 'utf8');
+    const wcApiClientPhp = fs.readFileSync(path.resolve(process.cwd(), 'integrations/woocommerce/includes/class-ptc-api-client.php'), 'utf8');
+
+    expect(wcCheckoutJs).toContain('authResult.user.uid');
+    expect(wcCheckoutJs).toContain('orderId: ptcOrderId');
+    expect(wcCheckoutJs).toContain('return postAjax(');
+    expect(wcCheckoutJs).toContain("action: 'ptc_approve_payment'");
+    expect(wcCheckoutJs).toContain('payerPiUid: payerPiUid');
+    expect(wcCheckoutJs).toContain("action: 'ptc_cancel_payment'");
+    expect(wcCheckoutJs).toContain("action: 'ptc_reconcile_payment'");
+
+    expect(wcGatewayPhp).toContain("wp_ajax_ptc_cancel_payment");
+    expect(wcGatewayPhp).toContain("wp_ajax_ptc_reconcile_payment");
+    expect(wcGatewayPhp).toContain("'payerPiUid'  => $payer_pi_uid");
+    expect(wcGatewayPhp).toContain('ajax_cancel_payment');
+    expect(wcGatewayPhp).toContain('ajax_reconcile_payment');
+
+    expect(wcApiClientPhp).toContain('/api/v1/payments/cancel');
+    expect(wcApiClientPhp).toContain('/reconcile');
   });
 });

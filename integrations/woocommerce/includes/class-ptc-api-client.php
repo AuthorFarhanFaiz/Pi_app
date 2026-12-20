@@ -38,6 +38,29 @@ class PTC_API_Client {
 		);
 	}
 
+	public function cancel_payment( string $pi_payment_id, string $reason = 'Buyer cancelled payment' ): array {
+		return $this->request(
+			'POST',
+			'/api/v1/payments/cancel',
+			array(
+				'piPaymentId' => $pi_payment_id,
+				'reason'      => $reason,
+			)
+		);
+	}
+
+	public function reconcile_payment( string $pi_payment_id, ?string $txid = null ): array {
+		$payload = array();
+		if ( null !== $txid && '' !== $txid ) {
+			$payload['txid'] = $txid;
+		}
+		return $this->request(
+			'POST',
+			'/api/v1/payments/' . rawurlencode( $pi_payment_id ) . '/reconcile',
+			$payload
+		);
+	}
+
 	public function get_payment( string $pi_payment_id ): array {
 		return $this->request( 'GET', '/api/v1/payments/' . rawurlencode( $pi_payment_id ) );
 	}

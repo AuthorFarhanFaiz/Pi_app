@@ -14,7 +14,7 @@ import {
   verifyHmacSignatureAsync,
   verifyPasswordAsync,
 } from '../../apps/worker/src/crypto.ts';
-import { buildConfigDiagnostics } from '../../apps/worker/src/config.ts';
+import { buildConfigDiagnostics, loadWorkerConfig } from '../../apps/worker/src/config.ts';
 import type { WorkerEnv } from '../../apps/worker/src/types.ts';
 import { decryptSecret, encryptSecret, hashPassword } from '../../packages/security/src/crypto.ts';
 import { openConfiguredDatabase } from '../../packages/payment-core/src/db.ts';
@@ -243,12 +243,31 @@ describe('Cloudflare Workers + Hono + D1 Full-Stack Suite', () => {
         version: string;
         configReady: boolean;
         bindings: { d1: boolean; kv: boolean; r2: boolean };
+        diagnostics: {
+          errors: string[];
+          warnings: string[];
+          variables: Array<{ name: string; status: string; requiredInProduction: boolean; scope: string }>;
+        };
       };
       expect(health.status).toBe('healthy');
       expect(health.runtime).toBe('cloudflare-workers-hono-d1');
       expect(health.version).toBe('1.0.1');
       expect(health.configReady).toBe(true);
       expect(health.bindings).toMatchObject({ d1: true, kv: true, r2: true });
+      expect(health.diagnostics.errors).toEqual([]);
+      expect(health.diagnostics.variables.map((variable) => variable.name)).toEqual(
+        expect.arrayContaining([
+          'SESSION_SECRET',
+          'COOKIE_SECRET',
+          'WEBHOOK_SIGNING_SECRET',
+          'CREDENTIAL_ENCRYPTION_KEY',
+          'PI_API_KEY',
+        ])
+      );
+      expect(JSON.stringify(health.diagnostics)).not.toContain('1'.repeat(64));
+      expect(JSON.stringify(health.diagnostics)).not.toContain('2'.repeat(64));
+      expect(JSON.stringify(health.diagnostics)).not.toContain('3'.repeat(64));
+      expect(JSON.stringify(health.diagnostics)).not.toContain('4'.repeat(64));
 
       // Missing API path returns explicit JSON 404 (never HTML SPA)
       const api404 = await workerEntry.fetch(
@@ -527,6 +546,98 @@ describe('Cloudflare Workers + Hono + D1 Full-Stack Suite', () => {
     }
   });
 
+  it('treats Cloudflare Preview as production for security gates and reports missing secrets without leaking values', async () => {
+    const previewEnv = {
+      ENVIRONMENT: 'preview',
+      APP_URL: 'https://b6be0b5a-pi-app.farhanfaiz-author.workers.dev',
+      PI_NETWORK_MODE: 'testnet_live',
+      PI_API_KEY: '',
+      SESSION_SECRET: '',
+      COOKIE_SECRET: '',
+      WEBHOOK_SIGNING_SECRET: '',
+      CREDENTIAL_ENCRYPTION_KEY: '',
+    } as Partial<WorkerEnv>;
+
+    const config = loadWorkerConfig(previewEnv);
+    expect(config.environment).toBe('production');
+    expect(config.isProduction).toBe(true);
+    expect(config.securitySecretsReady).toBe(false);
+
+    const report = await buildConfigDiagnostics(config, undefined, previewEnv);
+    expect(report.overallReady).toBe(false);
+    expect(report.errors).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('SESSION_SECRET'),
+        expect.stringContaining('COOKIE_SECRET'),
+        expect.stringContaining('WEBHOOK_SIGNING_SECRET'),
+        expect.stringContaining('CREDENTIAL_ENCRYPTION_KEY'),
+        expect.stringContaining('PI_API_KEY'),
+        expect.stringContaining('D1 binding "DB"'),
+      ])
+    );
+    const serialized = JSON.stringify(report);
+    expect(serialized).not.toContain('SESSION_SECRET=');
+    expect(serialized).not.toContain('COOKIE_SECRET=');
+    expect(serialized).not.toContain('WEBHOOK_SIGNING_SECRET=');
+    expect(serialized).not.toContain('CREDENTIAL_ENCRYPTION_KEY=');
+    expect(serialized).not.toContain('PI_API_KEY=');
+  });
+
+  it('allows Cloudflare preview worker origins only when ENVIRONMENT=preview and blocks them in production', async () => {
+    const { db, d1 } = createSqliteD1Adapter();
+    try {
+      const previewOrigin = 'https://pr2-pi-app.farhanfaiz-author.workers.dev';
+      const untrustedOrigin = 'https://evil-phish.example.com';
+
+      const previewEnv = createTestEnv(d1, {
+        ENVIRONMENT: 'preview',
+        APP_URL: 'https://pi-app.farhanfaiz-author.workers.dev',
+        ALLOWED_ORIGINS: 'https://testnet.pi-trade-connect.site',
+      });
+      const previewCfg = loadWorkerConfig(previewEnv);
+      expect(previewCfg.isPreview).toBe(true);
+      expect(previewCfg.isProduction).toBe(true);
+
+      const previewAllowed = await workerEntry.fetch(
+        new Request('https://pr2-pi-app.farhanfaiz-author.workers.dev/api/v1/health', {
+          headers: { Origin: previewOrigin },
+        }),
+        previewEnv,
+        {} as ExecutionContext
+      );
+      expect(previewAllowed.status).toBe(200);
+      expect(previewAllowed.headers.get('access-control-allow-origin')).toBe(previewOrigin);
+
+      const previewBlocked = await workerEntry.fetch(
+        new Request('https://pr2-pi-app.farhanfaiz-author.workers.dev/api/v1/health', {
+          headers: { Origin: untrustedOrigin },
+        }),
+        previewEnv,
+        {} as ExecutionContext
+      );
+      expect(previewBlocked.headers.get('access-control-allow-origin')).toBeNull();
+
+      const prodEnv = createTestEnv(d1, {
+        ENVIRONMENT: 'production',
+        APP_URL: 'https://testnet.pi-trade-connect.site',
+        ALLOWED_ORIGINS: 'https://testnet.pi-trade-connect.site',
+      });
+      const prodCfg = loadWorkerConfig(prodEnv);
+      expect(prodCfg.isPreview).toBe(false);
+
+      const prodBlocksPreviewOrigin = await workerEntry.fetch(
+        new Request('https://testnet.pi-trade-connect.site/api/v1/health', {
+          headers: { Origin: previewOrigin },
+        }),
+        prodEnv,
+        {} as ExecutionContext
+      );
+      expect(prodBlocksPreviewOrigin.headers.get('access-control-allow-origin')).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
   it('audits Cloudflare Worker config readiness and verifies SQLite-to-D1 exporter produces clean D1 SQL', async () => {
     const { db, d1 } = createSqliteD1Adapter();
     try {
@@ -538,6 +649,7 @@ describe('Cloudflare Workers + Hono + D1 Full-Stack Suite', () => {
         {
           environment: 'production',
           isProduction: true,
+          isPreview: false,
           appUrl: 'https://pi-app.farhanfaiz-author.workers.dev',
           sessionSecret: '1'.repeat(64),
           cookieSecret: '2'.repeat(64),
