@@ -21,6 +21,7 @@ crons = ["*/15 * * * *"]
 binding = "DB"
 database_name = "pi-trade-connect-db"
 database_id = "58608f7e-4d97-40e6-89cc-cc107160110f"
+preview_database_id = "74baa04d-21a6-4db7-a585-1e2af1d3f341"
 migrations_dir = "database/d1/migrations"
 
 # Public, non-secret runtime configuration variables
