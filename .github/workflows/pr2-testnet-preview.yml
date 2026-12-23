@@ -3,9 +3,7 @@ name: PR 2 Testnet Preview Recovery
 on:
   push:
     branches: [fix/pi-payment-validation-recovery]
-  pull_request:
-    types: [opened, synchronize, reopened]
-    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -13,11 +11,11 @@ permissions:
 
 concurrency:
   group: pi-app-pr2-testnet-preview
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   preview:
-    if: github.ref == 'refs/heads/fix/pi-payment-validation-recovery' || (github.event_name == 'pull_request' && github.event.pull_request.number == 2 && github.event.pull_request.head.ref == 'fix/pi-payment-validation-recovery')
+    if: github.ref == 'refs/heads/fix/pi-payment-validation-recovery' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -40,11 +38,48 @@ jobs:
           npm run lint
           npm test
           npm run security:scan
+          npm run env:check
           npm run build
+          npm run worker:dry-run
+
+      - name: Verify isolated preview D1 configuration (fail-closed guard)
+        run: |
+          node -e '
+          const fs = require("fs");
+          const toml = fs.readFileSync("wrangler.toml", "utf8");
+          const prodId = "58608f7e-4d97-40e6-89cc-cc107160110f";
+          const previewId = "74baa04d-21a6-4db7-a585-1e2af1d3f341";
+
+          const d1Block = toml.match(/\[\[d1_databases\]\][\s\S]*?(?=\n\[|\s*$)/)?.[0] || "";
+          const previewsD1Block = toml.match(/\[\[previews\.d1_databases\]\][\s\S]*?(?=\n\[|\s*$)/)?.[0] || "";
+          const previewsVarsBlock = toml.match(/\[previews\.vars\][\s\S]*?(?=\n\[|\s*$)/)?.[0] || "";
+
+          if (!d1Block.includes(`database_id = "${prodId}"`)) {
+            throw new Error("Primary [[d1_databases]] database_id mismatch");
+          }
+          if (!d1Block.includes(`preview_database_id = "${previewId}"`)) {
+            throw new Error("Primary [[d1_databases]] is missing preview_database_id = " + previewId);
+          }
+          if (!previewsD1Block.includes(`database_id = "${previewId}"`) || previewsD1Block.includes(prodId)) {
+            throw new Error("[[previews.d1_databases]] must target ONLY " + previewId);
+          }
+          if (!previewsVarsBlock.includes(`ENVIRONMENT = "preview"`) || !previewsVarsBlock.includes(`PI_NETWORK_MODE = "testnet_live"`)) {
+            throw new Error("[previews.vars] must keep ENVIRONMENT=preview and PI_NETWORK_MODE=testnet_live");
+          }
+          console.log("Verified preview isolation guard: ONLY preview D1 " + previewId + " is targeted.");
+          '
+
+      - name: Apply isolated preview D1 migrations (pi-app-preview-db only)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          npx --yes wrangler@4.166.0 d1 migrations apply pi-trade-connect-db --preview --remote --config wrangler.toml --force
+          npx --yes wrangler@4.166.0 d1 migrations list pi-trade-connect-db --preview --remote --config wrangler.toml
 
       - name: Create isolated Cloudflare Testnet Preview
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          npx --yes wrangler@4.166.0 preview --name pi-app-pr2-recovery --message "PR two isolated Testnet recovery preview"
+          npx --yes wrangler@4.166.0 preview --config wrangler.toml --name pi-app-pr2-recovery --message "PR 2 isolated Testnet recovery preview"
