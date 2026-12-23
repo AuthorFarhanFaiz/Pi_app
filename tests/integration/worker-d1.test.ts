@@ -583,6 +583,61 @@ describe('Cloudflare Workers + Hono + D1 Full-Stack Suite', () => {
     expect(serialized).not.toContain('PI_API_KEY=');
   });
 
+  it('allows Cloudflare preview worker origins only when ENVIRONMENT=preview and blocks them in production', async () => {
+    const { db, d1 } = createSqliteD1Adapter();
+    try {
+      const previewOrigin = 'https://pr2-pi-app.farhanfaiz-author.workers.dev';
+      const untrustedOrigin = 'https://evil-phish.example.com';
+
+      const previewEnv = createTestEnv(d1, {
+        ENVIRONMENT: 'preview',
+        APP_URL: 'https://pi-app.farhanfaiz-author.workers.dev',
+        ALLOWED_ORIGINS: 'https://testnet.pi-trade-connect.site',
+      });
+      const previewCfg = loadWorkerConfig(previewEnv);
+      expect(previewCfg.isPreview).toBe(true);
+      expect(previewCfg.isProduction).toBe(true);
+
+      const previewAllowed = await workerEntry.fetch(
+        new Request('https://pr2-pi-app.farhanfaiz-author.workers.dev/api/v1/health', {
+          headers: { Origin: previewOrigin },
+        }),
+        previewEnv,
+        {} as ExecutionContext
+      );
+      expect(previewAllowed.status).toBe(200);
+      expect(previewAllowed.headers.get('access-control-allow-origin')).toBe(previewOrigin);
+
+      const previewBlocked = await workerEntry.fetch(
+        new Request('https://pr2-pi-app.farhanfaiz-author.workers.dev/api/v1/health', {
+          headers: { Origin: untrustedOrigin },
+        }),
+        previewEnv,
+        {} as ExecutionContext
+      );
+      expect(previewBlocked.headers.get('access-control-allow-origin')).toBeNull();
+
+      const prodEnv = createTestEnv(d1, {
+        ENVIRONMENT: 'production',
+        APP_URL: 'https://testnet.pi-trade-connect.site',
+        ALLOWED_ORIGINS: 'https://testnet.pi-trade-connect.site',
+      });
+      const prodCfg = loadWorkerConfig(prodEnv);
+      expect(prodCfg.isPreview).toBe(false);
+
+      const prodBlocksPreviewOrigin = await workerEntry.fetch(
+        new Request('https://testnet.pi-trade-connect.site/api/v1/health', {
+          headers: { Origin: previewOrigin },
+        }),
+        prodEnv,
+        {} as ExecutionContext
+      );
+      expect(prodBlocksPreviewOrigin.headers.get('access-control-allow-origin')).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
   it('audits Cloudflare Worker config readiness and verifies SQLite-to-D1 exporter produces clean D1 SQL', async () => {
     const { db, d1 } = createSqliteD1Adapter();
     try {
@@ -594,6 +649,7 @@ describe('Cloudflare Workers + Hono + D1 Full-Stack Suite', () => {
         {
           environment: 'production',
           isProduction: true,
+          isPreview: false,
           appUrl: 'https://pi-app.farhanfaiz-author.workers.dev',
           sessionSecret: '1'.repeat(64),
           cookieSecret: '2'.repeat(64),
