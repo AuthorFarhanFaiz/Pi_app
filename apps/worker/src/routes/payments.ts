@@ -412,7 +412,6 @@ export function createPaymentsRoutes(
       throw new Error('PI_PAYMENT_TXID_MISMATCH');
     }
   }
-
   async function settleCompletedPaymentLocally(params: {
     db: D1Database;
     cfg: WorkerRuntimeConfig;

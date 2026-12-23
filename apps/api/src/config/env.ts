@@ -257,7 +257,10 @@ export function resolveEffectivePiMode(
   }
   // Explicit PI_NETWORK_MODE in env takes precedence if set to a non-default live mode,
   // otherwise use DB system_settings or normalized env mode.
-  const effectiveMode = normalizePiNetworkMode(dbMode || config.piNetworkMode);
+  const effectiveMode =
+    config.piNetworkMode !== 'testnet_sandbox'
+      ? config.piNetworkMode
+      : normalizePiNetworkMode(dbMode || config.piNetworkMode);
   return { effectiveMode, dbMode };
 }
 

@@ -617,6 +617,31 @@ describe('Cloudflare Workers + Hono + D1 Full-Stack Suite', () => {
       );
       expect(previewBlocked.headers.get('access-control-allow-origin')).toBeNull();
 
+      // Arbitrary *.workers.dev origins must NOT bypass preview CORS (no wildcard workers.dev allowlist)
+      const otherWorkersDevBlocked = await workerEntry.fetch(
+        new Request('https://pr2-pi-app.farhanfaiz-author.workers.dev/api/v1/health', {
+          headers: { Origin: 'https://other-worker.farhanfaiz-author.workers.dev' },
+        }),
+        previewEnv,
+        {} as ExecutionContext
+      );
+      expect(otherWorkersDevBlocked.headers.get('access-control-allow-origin')).toBeNull();
+
+      const previewPreflight = await workerEntry.fetch(
+        new Request('https://pr2-pi-app.farhanfaiz-author.workers.dev/api/v1/auth/me', {
+          method: 'OPTIONS',
+          headers: {
+            Origin: previewOrigin,
+            'Access-Control-Request-Method': 'POST',
+          },
+        }),
+        previewEnv,
+        {} as ExecutionContext
+      );
+      expect(previewPreflight.status).toBe(204);
+      expect(previewPreflight.headers.get('access-control-allow-origin')).toBe(previewOrigin);
+      expect(previewPreflight.headers.get('access-control-allow-credentials')).toBe('true');
+
       const prodEnv = createTestEnv(d1, {
         ENVIRONMENT: 'production',
         APP_URL: 'https://testnet.pi-trade-connect.site',

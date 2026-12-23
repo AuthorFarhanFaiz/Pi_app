@@ -30,12 +30,18 @@ final class PiTradeConnectClient
      */
     public function registerPayment(string $orderId, string $piPaymentId, ?string $idempotencyKey = null, ?string $payerPiUid = null): array
     {
-        return $this->request('POST', '/api/v1/payments/create', [
-            'orderId'        => $orderId,
-            'piPaymentId'    => $piPaymentId,
-            'payerPiUid'     => $payerPiUid,
-            'idempotencyKey' => $idempotencyKey,
-        ], $idempotencyKey);
+        $payload = [
+            'orderId'     => $orderId,
+            'piPaymentId' => $piPaymentId,
+        ];
+        if ($payerPiUid !== null && trim($payerPiUid) !== '') {
+            $payload['payerPiUid'] = trim($payerPiUid);
+        }
+        if ($idempotencyKey !== null && trim($idempotencyKey) !== '') {
+            $payload['idempotencyKey'] = trim($idempotencyKey);
+        }
+
+        return $this->request('POST', '/api/v1/payments/create', $payload, $idempotencyKey);
     }
 
     public function approvePayment(string $piPaymentId): array

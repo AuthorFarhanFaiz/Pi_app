@@ -379,7 +379,6 @@ export function createPaymentsRouter(
       throw new Error('PI_PAYMENT_TXID_MISMATCH');
     }
   }
-
   class PaymentStateConflictError extends Error {
     constructor(message: string) {
       super(message);

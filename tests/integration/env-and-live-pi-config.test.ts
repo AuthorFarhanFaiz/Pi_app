@@ -3,7 +3,12 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import { openConfiguredDatabase } from '../../packages/payment-core/src/db.ts';
 import { createApiApp } from '../../apps/api/src/app.ts';
-import { buildConfigDiagnostics, buildPublicClientConfig, loadRuntimeConfig } from '../../apps/api/src/config/env.ts';
+import {
+  buildConfigDiagnostics,
+  buildPublicClientConfig,
+  loadRuntimeConfig,
+  resolveEffectivePiMode,
+} from '../../apps/api/src/config/env.ts';
 import { PiNetworkClient } from '../../packages/payment-core/src/pi-network-client.ts';
 import {
   decryptSecret,
@@ -359,6 +364,15 @@ describe('Real Environment Configuration, Secret Decoupling & Strict Pi Mode Sep
       const probeJson = (await probeRes.json()) as { reachable: boolean; httpStatus: number };
       expect(probeJson.reachable).toBe(true);
       expect(probeJson.httpStatus).toBe(401);
+
+      // 6. Explicit live PI_NETWORK_MODE in env must not be downgraded by stale DB system_settings row
+      db.prepare("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('pi_network_mode', 'testnet_sandbox')").run();
+      const liveEnvCfg = loadRuntimeConfig({
+        NODE_ENV: 'production',
+        PI_NETWORK_MODE: 'testnet_live',
+        PI_API_KEY: 'live_key_value_for_mode_check_123456',
+      });
+      expect(resolveEffectivePiMode(liveEnvCfg, db).effectiveMode).toBe('testnet_live');
     });
   });
 });
