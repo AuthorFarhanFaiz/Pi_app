@@ -34,6 +34,11 @@ export class PiTradeConnectSDK {
     }, input.idempotencyKey);
   }
 
+  /**
+   * Register a Pi payment against a TRADE CONNECT PI order before server approval.
+   * In `testnet_live` and `mainnet`, `payerPiUid` (`authResult.user.uid`) is required and
+   * `Pi.createPayment` must set `metadata: { orderId }` matching the order ID.
+   */
   public async registerPayment(orderId: string, piPaymentId: string, idempotencyKey?: string, payerPiUid?: string) {
     return this.request('POST', '/api/v1/payments/create', {
       orderId,
