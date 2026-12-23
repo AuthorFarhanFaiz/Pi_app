@@ -132,15 +132,97 @@ export async function waitForWindowPi(timeoutMs = 5000): Promise<PiSdkInstance |
   return getWindowPi();
 }
 
-export function buildIncompletePaymentHandler(onLog?: (message: string) => void) {
+export interface PendingIncompletePayment {
+  identifier: string;
+  txid?: string;
+}
+
+const pendingIncompletePayments = new Map<string, PendingIncompletePayment>();
+
+export function queuePendingIncompletePayment(payment: {
+  identifier?: string;
+  transaction?: { txid?: string } | null;
+  txid?: string;
+}): PendingIncompletePayment | null {
+  const identifier = String(payment?.identifier || '').trim();
+  if (!identifier) return null;
+  const txidRaw = payment?.txid ?? payment?.transaction?.txid;
+  const txid = typeof txidRaw === 'string' && txidRaw.trim() ? txidRaw.trim() : undefined;
+  const existing = pendingIncompletePayments.get(identifier);
+  const entry: PendingIncompletePayment = {
+    identifier,
+    txid: txid || existing?.txid,
+  };
+  pendingIncompletePayments.set(identifier, entry);
+  return entry;
+}
+
+export function getPendingIncompletePayments(): PendingIncompletePayment[] {
+  return Array.from(pendingIncompletePayments.values());
+}
+
+export function clearPendingIncompletePayments(): void {
+  pendingIncompletePayments.clear();
+}
+
+export async function flushPendingIncompletePayments(options?: {
+  headers?: Record<string, string>;
+  onLog?: (message: string) => void;
+}): Promise<number> {
+  const entries = Array.from(pendingIncompletePayments.values());
+  if (entries.length === 0) return 0;
+
+  let flushed = 0;
+  for (const item of entries) {
+    try {
+      options?.onLog?.(`Reconciling queued incomplete payment (${item.identifier})...`);
+      await apiRequest(`/api/v1/payments/${encodeURIComponent(item.identifier)}/reconcile`, {
+        method: 'POST',
+        headers: { ...(options?.headers || {}), 'X-Session-Passive': '1' },
+        body: JSON.stringify({ txid: item.txid || undefined }),
+      });
+      pendingIncompletePayments.delete(item.identifier);
+      flushed += 1;
+    } catch (err) {
+      const status = (err as { status?: number } | null)?.status;
+      // Keep queued only when session auth hasn't completed yet (401); drop non-recoverable 4xx noise.
+      if (status !== 401) {
+        pendingIncompletePayments.delete(item.identifier);
+      }
+    }
+  }
+  return flushed;
+}
+
+export function buildIncompletePaymentHandler(
+  onLog?: (message: string) => void,
+  options?: {
+    deferUntilAuthenticated?: boolean;
+    headers?: Record<string, string>;
+  }
+) {
   return (incompletePayment: { identifier?: string; transaction?: { txid?: string } }) => {
-    if (!incompletePayment?.identifier) return;
-    onLog?.(`Found incomplete payment (${incompletePayment.identifier}); checking server status...`);
-    void apiRequest(`/api/v1/payments/${encodeURIComponent(incompletePayment.identifier)}/reconcile`, {
+    const queued = queuePendingIncompletePayment(incompletePayment);
+    if (!queued) return;
+    if (options?.deferUntilAuthenticated) {
+      onLog?.(`Found incomplete payment (${queued.identifier}); queued for recovery after sign-in.`);
+      return;
+    }
+    onLog?.(`Found incomplete payment (${queued.identifier}); checking server status...`);
+    void apiRequest(`/api/v1/payments/${encodeURIComponent(queued.identifier)}/reconcile`, {
       method: 'POST',
-      headers: { 'X-Session-Passive': '1' },
-      body: JSON.stringify({ txid: incompletePayment.transaction?.txid || undefined }),
-    }).catch(() => {});
+      headers: { ...(options?.headers || {}), 'X-Session-Passive': '1' },
+      body: JSON.stringify({ txid: queued.txid || undefined }),
+    })
+      .then(() => {
+        pendingIncompletePayments.delete(queued.identifier);
+      })
+      .catch((err) => {
+        const status = (err as { status?: number } | null)?.status;
+        if (status !== 401) {
+          pendingIncompletePayments.delete(queued.identifier);
+        }
+      });
   };
 }
 

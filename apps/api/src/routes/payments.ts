@@ -618,6 +618,24 @@ export function createPaymentsRouter(
       return res.status(authz.status).json({ error: authz.error, message: authz.message });
     }
 
+    const trimmedPayerPiUid = (payerPiUid || '').trim();
+    if (
+      req.auth?.authType === 'SESSION' &&
+      trimmedPayerPiUid &&
+      (req.auth.role === 'BUYER' || (order.buyer_user_id && String(order.buyer_user_id) === req.auth.userId))
+    ) {
+      const payerAccount = db
+        .prepare('SELECT pi_uid FROM users WHERE id = ?')
+        .get(req.auth.userId) as { pi_uid: string | null } | undefined;
+      const linkedPiUid = String(payerAccount?.pi_uid || '').trim();
+      if (linkedPiUid && linkedPiUid !== trimmedPayerPiUid) {
+        return res.status(403).json({
+          error: 'PAYER_PI_UID_MISMATCH',
+          message: 'Signed-in account Pi identity does not match the Pi Browser wallet payer UID.',
+        });
+      }
+    }
+
     // Idempotency return if already processed (strictly after order authorization)
     const existingIdem = db
       .prepare('SELECT response_status, response_body_json FROM idempotency_keys WHERE idempotency_key = ?')

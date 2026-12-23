@@ -701,6 +701,28 @@ export function createPaymentsRoutes(
       return c.json({ error: authz.error, message: authz.message }, authz.status);
     }
 
+    const trimmedPayerPiUid = (payerPiUid || '').trim();
+    if (
+      auth?.authType === 'SESSION' &&
+      trimmedPayerPiUid &&
+      (auth.role === 'BUYER' || (order.buyer_user_id && String(order.buyer_user_id) === auth.userId))
+    ) {
+      const payerAccount = await db
+        .prepare('SELECT pi_uid FROM users WHERE id = ?')
+        .bind(auth.userId)
+        .first<{ pi_uid: string | null }>();
+      const linkedPiUid = String(payerAccount?.pi_uid || '').trim();
+      if (linkedPiUid && linkedPiUid !== trimmedPayerPiUid) {
+        return c.json(
+          {
+            error: 'PAYER_PI_UID_MISMATCH',
+            message: 'Signed-in account Pi identity does not match the Pi Browser wallet payer UID.',
+          },
+          403
+        );
+      }
+    }
+
     const existingIdem = await db
       .prepare('SELECT response_status, response_body_json FROM idempotency_keys WHERE idempotency_key = ?')
       .bind(idempotencyKey)

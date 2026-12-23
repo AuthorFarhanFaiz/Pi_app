@@ -614,4 +614,87 @@ describe('Pi Testnet 3-Phase Payment & WooCommerce Integration', () => {
       liveDb.close();
     }
   });
+
+  it('enforces 403 PAYER_PI_UID_MISMATCH when Express buyer session pi_uid conflicts with payerPiUid', async () => {
+    const merchRes = await fetch(`${baseUrl}/api/v1/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'uid-check-merch@example.com',
+        password: 'MerchPassword123!',
+        fullName: 'UID Check Merch',
+        accountType: 'MERCHANT',
+        businessName: 'UID Check Store',
+      }),
+    });
+    expect(merchRes.status).toBe(201);
+    const merchCookie = merchRes.headers.get('set-cookie')!.split(';')[0];
+    const merchJson = (await merchRes.json()) as { csrfToken: string };
+
+    const prodRes = await fetch(`${baseUrl}/api/v1/merchants/products`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: merchCookie, 'X-CSRF-Token': merchJson.csrfToken },
+      body: JSON.stringify({
+        sku: 'UID-EXP-1',
+        title: 'Express Payer Binding Product',
+        description: 'Ensures Express buyer pi_uid matches payerPiUid on payment create',
+        categoryId: 'cat_electronics',
+        pricePi: '6',
+        stock: 3,
+      }),
+    });
+    expect(prodRes.status).toBe(201);
+    const { productId } = (await prodRes.json()) as { productId: string };
+
+    const buyerRes = await fetch(`${baseUrl}/api/v1/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'uid-check-buyer@example.com',
+        password: 'BuyerPassword123!',
+        fullName: 'UID Check Buyer',
+        accountType: 'BUYER',
+      }),
+    });
+    expect(buyerRes.status).toBe(201);
+    const buyerCookie = buyerRes.headers.get('set-cookie')!.split(';')[0];
+    const buyerJson = (await buyerRes.json()) as { csrfToken: string; user: { id: string } };
+    db.prepare('UPDATE users SET pi_uid = ? WHERE id = ?').run('pi_bound_exp_1', buyerJson.user.id);
+
+    const ordRes = await fetch(`${baseUrl}/api/v1/commerce/orders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: buyerCookie, 'X-CSRF-Token': buyerJson.csrfToken },
+      body: JSON.stringify({
+        listingType: 'PRODUCT',
+        listingId: productId,
+        quantity: 1,
+        buyerEmail: 'uid-check-buyer@example.com',
+      }),
+    });
+    expect(ordRes.status).toBe(201);
+    const { order } = (await ordRes.json()) as { order: { id: string } };
+
+    const mismatchRes = await fetch(`${baseUrl}/api/v1/payments/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: buyerCookie, 'X-CSRF-Token': buyerJson.csrfToken },
+      body: JSON.stringify({
+        orderId: order.id,
+        piPaymentId: 'pi_exp_uid_mismatch_1',
+        payerPiUid: 'pi_other_wallet_999',
+      }),
+    });
+    expect(mismatchRes.status).toBe(403);
+    expect(((await mismatchRes.json()) as { error: string }).error).toBe('PAYER_PI_UID_MISMATCH');
+
+    const matchRes = await fetch(`${baseUrl}/api/v1/payments/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: buyerCookie, 'X-CSRF-Token': buyerJson.csrfToken },
+      body: JSON.stringify({
+        orderId: order.id,
+        piPaymentId: 'pi_exp_uid_match_1',
+        payerPiUid: 'pi_bound_exp_1',
+      }),
+    });
+    expect(matchRes.status).toBe(201);
+  });
 });

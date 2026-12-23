@@ -161,6 +161,7 @@ export function loadWorkerConfig(env: Partial<WorkerEnv>, requestUrl?: string): 
   const environment: 'development' | 'production' | 'test' =
     rawEnvMode === 'development' ? 'development' : rawEnvMode === 'test' ? 'test' : 'production';
   const isProduction = environment === 'production';
+  const isPreview = rawEnvMode === 'preview';
 
   const parsedAppUrl = parseValidUrlOrigin(env.APP_URL) || parseValidUrlOrigin(requestUrl);
   const appUrl = parsedAppUrl?.origin || 'https://testnet.pi-trade-connect.site';

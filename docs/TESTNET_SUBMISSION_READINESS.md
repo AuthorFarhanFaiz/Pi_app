@@ -5,7 +5,8 @@
 - **Canonical Testnet URL**: `https://testnet.pi-trade-connect.site`
 - **Workers.dev Fallback**: `https://pi-app.farhanfaiz-author.workers.dev`
 - **Reserved Mainnet Domain (Untouched)**: `https://pi-trade-connect.site`
-- **D1 Database**: `pi-trade-connect-db` (`58608f7e-4d97-40e6-89cc-cc107160110f`, `migrations_dir = "database/d1/migrations"`)
+- **Production Testnet D1 Database**: `pi-trade-connect-db` (`58608f7e-4d97-40e6-89cc-cc107160110f`, `migrations_dir = "database/d1/migrations"`)
+- **Isolated Preview D1 Database**: `pi-app-preview-db` (`74baa04d-21a6-4db7-a585-1e2af1d3f341`)
 - **Pi Developer Portal App Slug**: `trade-connect-pi-bcay`
 - **OAuth Authorize Endpoint & Scopes**: `https://accounts.pinet.com/oauth/authorize` | `username wallet_address` | Callback: `https://testnet.pi-trade-connect.site/signin/callback`
 - **Privacy / Terms Paths**: `/privacy`, `/terms` (`LegalPage`, Version 2.1)
@@ -19,10 +20,11 @@
 
 ---
 
-## 2. Schema Migrations (`0001..0011`)
-All 11 migrations exist in both `database/d1/migrations/` and `database/migrations/`, are forward-only and additive (safe on populated databases), and protect financial and auth integrity:
+## 2. Schema Migrations (`0001..0012`)
+All 12 migrations exist in `database/d1/migrations/` (and local parity in `database/migrations/`), are forward-only and additive (safe on populated databases), and protect financial and auth integrity:
 - `0010_pi_oauth_and_recovery.sql`: Nullable `email`/`password_hash` for Pi OAuth buyers, non-negative `quantity_available` CHECK constraint, and crash-safe payment settlement tracking (`local_settlement_status`, `recovery_attempts`, `pi_completed_at`, `last_recovery_error`).
 - `0011_auth_2fa_recovery.sql`: Encrypted TOTP staging (`mfa_pending_secret`), step-replay prevention (`mfa_last_used_step`), single-use CSPRNG hashed recovery codes (`mfa_recovery_codes_json`), Pi link timestamp (`pi_linked_at`), and `password_reset_tokens` table with indexes.
+- `0012_blockchain_ledger_and_payouts.sql`: `sender_address`, `receiver_address`, `pi_direction` columns on `payments`, plus the non-custodial `seller_payouts` accrued settlement ledger (`UNPAID_LEDGER_ACCRUED` / `A2U_DISABLED_PENDING_ELIGIBILITY`).
 
 ---
 
@@ -42,17 +44,21 @@ Execute these commands from an authenticated Cloudflare & Git operator terminal 
 # 1. Verify Cloudflare account & D1 bindings
 npx wrangler whoami
 
-# 2. Apply forward-only D1 migrations on Testnet database ONLY
+# 2. Export a remote backup BEFORE applying migrations
+npx wrangler d1 export pi-trade-connect-db --remote \
+  --output "./backups/d1-backup-$(date -u +%Y%m%d-%H%M%S).sql"
+
+# 3. Apply forward-only D1 migrations on Testnet database ONLY
 npx wrangler d1 migrations apply pi-trade-connect-db --remote
 
-# 3. Verify Testnet secrets exist before deploy (set any missing secrets securely):
+# 4. Verify Testnet secrets exist before deploy (set any missing secrets securely):
 # npx wrangler secret list
 # npx wrangler secret put SESSION_SECRET
 # npx wrangler secret put COOKIE_SECRET
 # npx wrangler secret put WEBHOOK_SIGNING_SECRET
 # npx wrangler secret put CREDENTIAL_ENCRYPTION_KEY
 
-# 4. Run full local checks & deploy Testnet Worker + Assets
+# 5. Run full local checks & deploy Testnet Worker + Assets
 npm ci
 npm run lint
 npm test
@@ -63,6 +69,7 @@ npx wrangler deploy
 ```
 
 ## 5. Pi Developer Portal Verification Checklist
+See [Pi Ecosystem Submission Package](PI_ECOSYSTEM_SUBMISSION_PACKAGE.md) for the complete portal form copy, Testnet vs Mainnet rules, and verification steps.
 1. Open `https://testnet.pi-trade-connect.site/` in Chrome/Safari and inside Pi Browser (Testnet Sandbox).
 2. Confirm Light Paper loads by default and toggles cleanly to Dark Obsidian across `/` (Home), `/marketplace`, `/ai`, `/account`, `/merchant`, `/admin`, `/privacy`, and `/terms`.
 3. Verify `/validation-key.txt` returns HTTP `200` on `https://testnet.pi-trade-connect.site/validation-key.txt`.

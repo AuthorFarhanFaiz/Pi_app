@@ -47,6 +47,10 @@ class PTC_WC_Payment_Gateway extends WC_Payment_Gateway {
 		add_action( 'wp_ajax_nopriv_ptc_approve_payment', array( $this, 'ajax_approve_payment' ) );
 		add_action( 'wp_ajax_ptc_complete_payment', array( $this, 'ajax_complete_payment' ) );
 		add_action( 'wp_ajax_nopriv_ptc_complete_payment', array( $this, 'ajax_complete_payment' ) );
+		add_action( 'wp_ajax_ptc_cancel_payment', array( $this, 'ajax_cancel_payment' ) );
+		add_action( 'wp_ajax_nopriv_ptc_cancel_payment', array( $this, 'ajax_cancel_payment' ) );
+		add_action( 'wp_ajax_ptc_reconcile_payment', array( $this, 'ajax_reconcile_payment' ) );
+		add_action( 'wp_ajax_nopriv_ptc_reconcile_payment', array( $this, 'ajax_reconcile_payment' ) );
 	}
 
 	public function init_form_fields(): void {
@@ -292,8 +296,12 @@ class PTC_WC_Payment_Gateway extends WC_Payment_Gateway {
 		$wc_order_id   = isset( $_POST['wcOrderId'] ) ? absint( $_POST['wcOrderId'] ) : 0;
 		$order_key     = isset( $_POST['orderKey'] ) ? sanitize_text_field( wp_unslash( $_POST['orderKey'] ) ) : '';
 		$pi_payment_id = isset( $_POST['piPaymentId'] ) ? sanitize_text_field( wp_unslash( $_POST['piPaymentId'] ) ) : '';
+		$payer_pi_uid  = isset( $_POST['payerPiUid'] ) ? sanitize_text_field( wp_unslash( $_POST['payerPiUid'] ) ) : '';
 		if ( strlen( $pi_payment_id ) < 6 ) {
 			wp_send_json_error( array( 'message' => __( 'Invalid Pi payment identifier.', 'pi-trade-connect' ) ), 400 );
+		}
+		if ( '' === $payer_pi_uid ) {
+			wp_send_json_error( array( 'message' => __( 'Verified Pi payer identity is required.', 'pi-trade-connect' ) ), 400 );
 		}
 		$order        = $this->load_authorized_order( $wc_order_id, $order_key );
 		$ptc_order_id = (string) $order->get_meta( '_ptc_order_id' );
@@ -302,6 +310,7 @@ class PTC_WC_Payment_Gateway extends WC_Payment_Gateway {
 			array(
 				'orderId'     => $ptc_order_id,
 				'piPaymentId' => $pi_payment_id,
+				'payerPiUid'  => $payer_pi_uid,
 			),
 			'wc_pay_' . $wc_order_id . '_' . $pi_payment_id
 		);
@@ -316,8 +325,12 @@ class PTC_WC_Payment_Gateway extends WC_Payment_Gateway {
 		$pi_payment_id = isset( $_POST['piPaymentId'] ) ? sanitize_text_field( wp_unslash( $_POST['piPaymentId'] ) ) : '';
 		$wc_order_id   = isset( $_POST['wcOrderId'] ) ? absint( $_POST['wcOrderId'] ) : 0;
 		$order_key     = isset( $_POST['orderKey'] ) ? sanitize_text_field( wp_unslash( $_POST['orderKey'] ) ) : '';
+		$payer_pi_uid  = isset( $_POST['payerPiUid'] ) ? sanitize_text_field( wp_unslash( $_POST['payerPiUid'] ) ) : '';
 		if ( strlen( $pi_payment_id ) < 6 ) {
 			wp_send_json_error( array( 'message' => __( 'Invalid Pi payment identifier.', 'pi-trade-connect' ) ), 400 );
+		}
+		if ( '' === $payer_pi_uid ) {
+			wp_send_json_error( array( 'message' => __( 'Verified Pi payer identity is required.', 'pi-trade-connect' ) ), 400 );
 		}
 		$order = $this->load_authorized_order( $wc_order_id, $order_key );
 
@@ -327,6 +340,7 @@ class PTC_WC_Payment_Gateway extends WC_Payment_Gateway {
 			array(
 				'orderId'     => $ptc_order_id,
 				'piPaymentId' => $pi_payment_id,
+				'payerPiUid'  => $payer_pi_uid,
 			),
 			'wc_pay_' . $wc_order_id . '_' . $pi_payment_id
 		);
@@ -378,6 +392,62 @@ class PTC_WC_Payment_Gateway extends WC_Payment_Gateway {
 			WC()->cart->empty_cart();
 		}
 		wp_send_json_success( array( 'completed' => true, 'redirectUrl' => $this->get_return_url( $order ) ) );
+	}
+
+	public function ajax_cancel_payment(): void {
+		check_ajax_referer( 'ptc_pi_checkout', 'nonce' );
+		$wc_order_id   = isset( $_POST['wcOrderId'] ) ? absint( $_POST['wcOrderId'] ) : 0;
+		$order_key     = isset( $_POST['orderKey'] ) ? sanitize_text_field( wp_unslash( $_POST['orderKey'] ) ) : '';
+		$pi_payment_id = isset( $_POST['piPaymentId'] ) ? sanitize_text_field( wp_unslash( $_POST['piPaymentId'] ) ) : '';
+		$reason        = isset( $_POST['reason'] ) ? sanitize_text_field( wp_unslash( $_POST['reason'] ) ) : 'Buyer cancelled in Pi Wallet';
+		if ( strlen( $pi_payment_id ) < 6 ) {
+			wp_send_json_error( array( 'message' => __( 'Invalid Pi payment identifier.', 'pi-trade-connect' ) ), 400 );
+		}
+
+		$order  = $this->load_authorized_order( $wc_order_id, $order_key );
+		$client = new PTC_API_Client( $this->api_base_url, $this->merchant_api_key, $this->debug_logging );
+		$res    = $client->cancel_payment( $pi_payment_id, $reason );
+		if ( empty( $res['ok'] ) ) {
+			wp_send_json_error( $res['data'] ?? array( 'message' => 'Cancel failed' ), 400 );
+		}
+
+		$order->add_order_note( sprintf( __( 'Pi payment %s cancelled in Pi Wallet.', 'pi-trade-connect' ), $pi_payment_id ) );
+		$order->save();
+		wp_send_json_success( $res['data'] );
+	}
+
+	public function ajax_reconcile_payment(): void {
+		check_ajax_referer( 'ptc_pi_checkout', 'nonce' );
+		$wc_order_id   = isset( $_POST['wcOrderId'] ) ? absint( $_POST['wcOrderId'] ) : 0;
+		$order_key     = isset( $_POST['orderKey'] ) ? sanitize_text_field( wp_unslash( $_POST['orderKey'] ) ) : '';
+		$pi_payment_id = isset( $_POST['piPaymentId'] ) ? sanitize_text_field( wp_unslash( $_POST['piPaymentId'] ) ) : '';
+		$txid          = isset( $_POST['txid'] ) ? sanitize_text_field( wp_unslash( $_POST['txid'] ) ) : '';
+		if ( strlen( $pi_payment_id ) < 6 ) {
+			wp_send_json_error( array( 'message' => __( 'Invalid Pi payment identifier.', 'pi-trade-connect' ) ), 400 );
+		}
+
+		$order  = $this->load_authorized_order( $wc_order_id, $order_key );
+		$client = new PTC_API_Client( $this->api_base_url, $this->merchant_api_key, $this->debug_logging );
+		$res    = $client->reconcile_payment( $pi_payment_id, '' !== $txid ? $txid : null );
+		if ( empty( $res['ok'] ) ) {
+			wp_send_json_error( $res['data'] ?? array( 'message' => 'Reconciliation check failed' ), 400 );
+		}
+
+		$data          = $res['data'] ?? array();
+		$resolved_txid = ! empty( $data['txid'] ) ? sanitize_text_field( (string) $data['txid'] ) : $txid;
+		if ( 'COMPLETED' === (string) ( $data['localStatus'] ?? '' ) && ! empty( $resolved_txid ) && ! $order->is_paid() ) {
+			$order->update_meta_data( '_ptc_pi_payment_id', $pi_payment_id );
+			$order->update_meta_data( '_ptc_pi_txid', $resolved_txid );
+			$order->payment_complete( $resolved_txid );
+			$order->add_order_note( sprintf( __( 'Recovered completed Pi payment via reconciliation. TXID: %s', 'pi-trade-connect' ), $resolved_txid ) );
+			$order->save();
+			if ( function_exists( 'WC' ) && WC()->cart ) {
+				WC()->cart->empty_cart();
+			}
+			$data['redirectUrl'] = $this->get_return_url( $order );
+		}
+
+		wp_send_json_success( $data );
 	}
 
 	public function process_refund( $order_id, $amount = null, $reason = '' ) {

@@ -36,9 +36,11 @@ import { ApiError, apiRequest, asArray, type AuthUser, type PageRoute } from '..
 import { formatUserError, formatWebAuthnBrowserError } from '../lib/errors';
 import { formatDateTime, formatInteger, formatPi, humanizeNetworkMode, humanizeStatus } from '../lib/format';
 import {
+  buildIncompletePaymentHandler,
   detectWebAuthnCapabilities,
   ensurePiSdkInitialized,
   fetchPublicPiConfig,
+  flushPendingIncompletePayments,
   getWindowPi,
   isPiBrowserEnvironment,
   waitForWindowPi,
@@ -1162,6 +1164,7 @@ export function CheckoutPage({
         if (!authResult?.user?.uid) {
           throw new Error('Pi Network did not return a verified payer identity. Reopen Pi Browser and sign in before paying.');
         }
+void flushPendingIncompletePayments({ headers: checkoutHeaders, onLog: pushLog });
         if (authResult?.accessToken) {
           pushLog(`Pi account verified as @${authResult.user?.username || 'pioneer'}.`);
           await apiRequest('/api/v1/auth/pi-verify', {

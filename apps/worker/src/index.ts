@@ -106,10 +106,17 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
     const corsMiddleware = cors({
       origin: (origin) => {
         if (!origin) return undefined;
+        if (!origin) return undefined;
         const isApprovedPreviewWorkerOrigin =
           cfg.isPreview &&
           origin === 'https://pr2-pi-app.farhanfaiz-author.workers.dev';
         if (!cfg.isProduction || cfg.allowedOrigins.includes(origin) || isApprovedPreviewWorkerOrigin) {
+          return origin;
+        }
+        return undefined;
+      },
+      credentials: true,
+      allowHeaders: [
           return origin;
         }
         return undefined;

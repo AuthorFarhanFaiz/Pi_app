@@ -1804,4 +1804,163 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       expDb.close();
     }
   });
+
+  it('enforces 403 PAYER_PI_UID_MISMATCH on Worker+D1 and preserves WooCommerce live Pi payment compatibility contract', async () => {
+    const { sqlite, d1 } = createWorkerD1();
+    const env = makeEnv(d1);
+    const call = (p: string, init: RequestInit = {}) =>
+      workerEntry.fetch(new Request(`https://pi-app.farhanfaiz-author.workers.dev${p}`, init), env, {} as ExecutionContext);
+
+    try {
+      const merchRes = await call('/api/v1/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'worker-uid-merch@example.com',
+          password: 'MerchPassword123!',
+          fullName: 'Worker UID Merch',
+          accountType: 'MERCHANT',
+          businessName: 'Worker UID Store',
+        }),
+      });
+      expect(merchRes.status).toBe(201);
+      const merchCookie = merchRes.headers.get('set-cookie')!.split(';')[0];
+      const merchJson = (await merchRes.json()) as { csrfToken: string };
+
+      const prodRes = await call('/api/v1/merchants/products', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: merchCookie, 'X-CSRF-Token': merchJson.csrfToken },
+        body: JSON.stringify({
+          sku: 'UID-WRK-1',
+          title: 'Worker Payer Binding Product',
+          description: 'Verifies linked pi_uid enforcement on /payments/create',
+          categoryId: 'cat_electronics',
+          pricePi: '7',
+          stock: 3,
+        }),
+      });
+      expect(prodRes.status).toBe(201);
+      const { productId } = (await prodRes.json()) as { productId: string };
+
+      const buyerRes = await call('/api/v1/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'worker-uid-buyer@example.com',
+          password: 'BuyerPassword123!',
+          fullName: 'Worker UID Buyer',
+          accountType: 'BUYER',
+        }),
+      });
+      expect(buyerRes.status).toBe(201);
+      const buyerCookie = buyerRes.headers.get('set-cookie')!.split(';')[0];
+      const buyerJson = (await buyerRes.json()) as { csrfToken: string; user: { id: string } };
+      sqlite.prepare('UPDATE users SET pi_uid = ? WHERE id = ?').run('pi_bound_worker_1', buyerJson.user.id);
+
+      const ordRes = await call('/api/v1/commerce/orders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: buyerCookie, 'X-CSRF-Token': buyerJson.csrfToken },
+        body: JSON.stringify({ listingType: 'PRODUCT', listingId: productId, quantity: 1 }),
+      });
+      expect(ordRes.status).toBe(201);
+      const { order } = (await ordRes.json()) as { order: { id: string } };
+
+      const mismatchRes = await call('/api/v1/payments/create', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: buyerCookie, 'X-CSRF-Token': buyerJson.csrfToken },
+        body: JSON.stringify({
+          orderId: order.id,
+          piPaymentId: 'pi_worker_uid_mismatch_1',
+          payerPiUid: 'pi_other_wallet_999',
+        }),
+      });
+      expect(mismatchRes.status).toBe(403);
+      expect(((await mismatchRes.json()) as { error: string }).error).toBe('PAYER_PI_UID_MISMATCH');
+
+      const matchRes = await call('/api/v1/payments/create', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: buyerCookie, 'X-CSRF-Token': buyerJson.csrfToken },
+        body: JSON.stringify({
+          orderId: order.id,
+          piPaymentId: 'pi_worker_uid_match_1',
+          payerPiUid: 'pi_bound_worker_1',
+        }),
+      });
+      expect(matchRes.status).toBe(201);
+    } finally {
+      sqlite.close();
+    }
+
+    // Verify WooCommerce plugin & SDK live Pi validation contract
+    const wcCheckoutJs = fs.readFileSync(path.resolve(process.cwd(), 'integrations/woocommerce/assets/js/ptc-checkout.js'), 'utf8');
+    const wcGatewayPhp = fs.readFileSync(path.resolve(process.cwd(), 'integrations/woocommerce/includes/class-ptc-gateway.php'), 'utf8');
+    const wcApiClientPhp = fs.readFileSync(path.resolve(process.cwd(), 'integrations/woocommerce/includes/class-ptc-api-client.php'), 'utf8');
+
+    expect(wcCheckoutJs).toContain('authResult.user.uid');
+    expect(wcCheckoutJs).toContain('orderId: ptcOrderId');
+    expect(wcCheckoutJs).toContain('return postAjax(');
+    expect(wcCheckoutJs).toContain("action: 'ptc_approve_payment'");
+    expect(wcCheckoutJs).toContain('payerPiUid: payerPiUid');
+    expect(wcCheckoutJs).toContain("action: 'ptc_cancel_payment'");
+    expect(wcCheckoutJs).toContain("action: 'ptc_reconcile_payment'");
+
+    expect(wcGatewayPhp).toContain("wp_ajax_ptc_cancel_payment");
+    expect(wcGatewayPhp).toContain("wp_ajax_ptc_reconcile_payment");
+    expect(wcGatewayPhp).toContain("'payerPiUid'  => $payer_pi_uid");
+    expect(wcGatewayPhp).toContain('ajax_cancel_payment');
+    expect(wcGatewayPhp).toContain('ajax_reconcile_payment');
+
+    expect(wcApiClientPhp).toContain('/api/v1/payments/cancel');
+    expect(wcApiClientPhp).toContain('/reconcile');
+  });
+
+  it('enforces Wrangler v4 isolated preview D1 configuration and non-production PR #2 workflow guards', () => {
+    const wranglerToml = fs.readFileSync(path.resolve(process.cwd(), 'wrangler.toml'), 'utf8');
+    const previewWorkflow = fs.readFileSync(
+      path.resolve(process.cwd(), '.github/workflows/pr2-testnet-preview.yml'),
+      'utf8'
+    );
+
+    const prodDbId = '58608f7e-4d97-40e6-89cc-cc107160110f';
+    const previewDbId = '74baa04d-21a6-4db7-a585-1e2af1d3f341';
+
+    const primaryD1Section = wranglerToml.match(/\[\[d1_databases\]\][\s\S]*?(?=\n\[|\s*$)/)?.[0] ?? '';
+    const previewsD1Section = wranglerToml.match(/\[\[previews\.d1_databases\]\][\s\S]*?(?=\n\[|\s*$)/)?.[0] ?? '';
+    const previewsVarsSection = wranglerToml.match(/\[previews\.vars\][\s\S]*?(?=\n\[|\s*$)/)?.[0] ?? '';
+
+    expect(primaryD1Section).toContain('database_name = "pi-trade-connect-db"');
+    expect(primaryD1Section).toContain(`database_id = "${prodDbId}"`);
+    expect(primaryD1Section).toContain(`preview_database_id = "${previewDbId}"`);
+
+    expect(previewsD1Section).toContain('database_name = "pi-app-preview-db"');
+    expect(previewsD1Section).toContain(`database_id = "${previewDbId}"`);
+    expect(previewsD1Section).not.toContain(prodDbId);
+
+    expect(previewsVarsSection).toContain('ENVIRONMENT = "preview"');
+    expect(previewsVarsSection).toContain('PI_NETWORK_MODE = "testnet_live"');
+    expect(previewsVarsSection).toContain('ENABLE_CUSTODIAL_A2U_PAYOUTS = "false"');
+
+    // Workflow must never execute non-dry-run deploy or non-preview D1 migrations
+    const workflowLines = previewWorkflow.split(/\r?\n/).map((line) => line.trim());
+    const wranglerCmdLines = workflowLines.filter((line) => /^(?:npx(?:\s+--yes)?\s+)?wrangler(?:@\S+)?\s+/.test(line));
+    expect(wranglerCmdLines.length).toBeGreaterThanOrEqual(3);
+    for (const cmd of wranglerCmdLines) {
+      expect(cmd).not.toMatch(/\bdeploy\b(?![^\n]*--dry-run)/);
+      if (/\bd1\s+migrations\b/.test(cmd)) {
+        expect(cmd).toContain('--preview');
+        expect(cmd).toContain('--remote');
+        expect(cmd).toContain('--config wrangler.toml');
+      }
+    }
+    expect(previewWorkflow).toContain(
+      'd1 migrations apply pi-trade-connect-db --preview --remote --config wrangler.toml --force'
+    );
+    expect(previewWorkflow).toContain(
+      'd1 migrations list pi-trade-connect-db --preview --remote --config wrangler.toml'
+    );
+    expect(previewWorkflow).toContain(
+      'wrangler@4.166.0 preview --config wrangler.toml --name pi-app-pr2-recovery'
+    );
+  });
 });
+
