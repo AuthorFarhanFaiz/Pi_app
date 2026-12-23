@@ -1913,4 +1913,54 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
     expect(wcApiClientPhp).toContain('/api/v1/payments/cancel');
     expect(wcApiClientPhp).toContain('/reconcile');
   });
+
+  it('enforces Wrangler v4 isolated preview D1 configuration and non-production PR #2 workflow guards', () => {
+    const wranglerToml = fs.readFileSync(path.resolve(process.cwd(), 'wrangler.toml'), 'utf8');
+    const previewWorkflow = fs.readFileSync(
+      path.resolve(process.cwd(), '.github/workflows/pr2-testnet-preview.yml'),
+      'utf8'
+    );
+
+    const prodDbId = '58608f7e-4d97-40e6-89cc-cc107160110f';
+    const previewDbId = '74baa04d-21a6-4db7-a585-1e2af1d3f341';
+
+    const primaryD1Section = wranglerToml.match(/\[\[d1_databases\]\][\s\S]*?(?=\n\[|\s*$)/)?.[0] ?? '';
+    const previewsD1Section = wranglerToml.match(/\[\[previews\.d1_databases\]\][\s\S]*?(?=\n\[|\s*$)/)?.[0] ?? '';
+    const previewsVarsSection = wranglerToml.match(/\[previews\.vars\][\s\S]*?(?=\n\[|\s*$)/)?.[0] ?? '';
+
+    expect(primaryD1Section).toContain('database_name = "pi-trade-connect-db"');
+    expect(primaryD1Section).toContain(`database_id = "${prodDbId}"`);
+    expect(primaryD1Section).toContain(`preview_database_id = "${previewDbId}"`);
+
+    expect(previewsD1Section).toContain('database_name = "pi-app-preview-db"');
+    expect(previewsD1Section).toContain(`database_id = "${previewDbId}"`);
+    expect(previewsD1Section).not.toContain(prodDbId);
+
+    expect(previewsVarsSection).toContain('ENVIRONMENT = "preview"');
+    expect(previewsVarsSection).toContain('PI_NETWORK_MODE = "testnet_live"');
+    expect(previewsVarsSection).toContain('ENABLE_CUSTODIAL_A2U_PAYOUTS = "false"');
+
+    // Workflow must never execute non-dry-run deploy or non-preview D1 migrations
+    const workflowLines = previewWorkflow.split(/\r?\n/).map((line) => line.trim());
+    const wranglerCmdLines = workflowLines.filter((line) => /^(?:npx(?:\s+--yes)?\s+)?wrangler(?:@\S+)?\s+/.test(line));
+    expect(wranglerCmdLines.length).toBeGreaterThanOrEqual(3);
+    for (const cmd of wranglerCmdLines) {
+      expect(cmd).not.toMatch(/\bdeploy\b(?![^\n]*--dry-run)/);
+      if (/\bd1\s+migrations\b/.test(cmd)) {
+        expect(cmd).toContain('--preview');
+        expect(cmd).toContain('--remote');
+        expect(cmd).toContain('--config wrangler.toml');
+      }
+    }
+    expect(previewWorkflow).toContain(
+      'd1 migrations apply pi-trade-connect-db --preview --remote --config wrangler.toml --force'
+    );
+    expect(previewWorkflow).toContain(
+      'd1 migrations list pi-trade-connect-db --preview --remote --config wrangler.toml'
+    );
+    expect(previewWorkflow).toContain(
+      'wrangler@4.166.0 preview --config wrangler.toml --name pi-app-pr2-recovery'
+    );
+  });
 });
+
