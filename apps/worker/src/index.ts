@@ -1,3 +1,4 @@
+
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { secureHeaders } from 'hono/secure-headers';
@@ -101,18 +102,25 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
     })
   );
 
+  // CORS: allow configured origins and only the explicitly approved preview Worker.
   app.use('*', async (c, next) => {
     const cfg = c.get('runtimeConfig');
     const corsMiddleware = cors({
       origin: (origin) => {
         if (!origin) return undefined;
+
+        const isApprovedPreviewWorkerOrigin =
+          cfg.isPreview &&
+          origin === 'https://pr2-pi-app.farhanfaiz-author.workers.dev';
+
         if (
           !cfg.isProduction ||
           cfg.allowedOrigins.includes(origin) ||
-          (cfg.isPreview && /^https:\/\/[a-z0-9-]+-pi-app\.farhanfaiz-author\.workers\.dev$/i.test(origin))
+          isApprovedPreviewWorkerOrigin
         ) {
           return origin;
         }
+
         return undefined;
       },
       credentials: true,
