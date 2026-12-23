@@ -2,7 +2,7 @@ name: PR 2 Testnet Preview Recovery
 
 on:
   push:
-    branches: [fix/pi-payment-validation-recovery]
+    branches: [fix/pi-payment-validation-recovery, fix/pi-payment-validation-recovery-v2]
   workflow_dispatch:
 
 permissions:
@@ -15,14 +15,14 @@ concurrency:
 
 jobs:
   preview:
-    if: github.ref == 'refs/heads/fix/pi-payment-validation-recovery' || github.event_name == 'workflow_dispatch'
+    if: (github.ref == 'refs/heads/fix/pi-payment-validation-recovery' || github.ref == 'refs/heads/fix/pi-payment-validation-recovery-v2' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - name: Checkout PR branch
         uses: actions/checkout@v4
         with:
-          ref: fix/pi-payment-validation-recovery
+          ref: ${{ github.ref }}
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
