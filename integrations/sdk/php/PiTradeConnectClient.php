@@ -23,6 +23,11 @@ final class PiTradeConnectClient
         return $this->request('POST', '/api/v1/commerce/orders', $payload, $idempotencyKey);
     }
 
+    /**
+     * Register a Pi payment against a TRADE CONNECT PI order before server approval.
+     * In testnet_live/mainnet, $payerPiUid (authResult.user.uid) is required and
+     * Pi.createPayment must set metadata: { orderId } matching $orderId.
+     */
     public function registerPayment(string $orderId, string $piPaymentId, ?string $idempotencyKey = null, ?string $payerPiUid = null): array
     {
         return $this->request('POST', '/api/v1/payments/create', [
