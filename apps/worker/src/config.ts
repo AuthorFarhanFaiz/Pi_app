@@ -7,6 +7,7 @@ export type PiNetworkMode = 'testnet_sandbox' | 'testnet_live' | 'mainnet';
 export interface WorkerRuntimeConfig {
   environment: 'development' | 'production' | 'test';
   isProduction: boolean;
+  isPreview: boolean;
   appUrl: string;
   sessionSecret: string;
   cookieSecret: string;
@@ -222,6 +223,7 @@ export function loadWorkerConfig(env: Partial<WorkerEnv>, requestUrl?: string): 
   return {
     environment,
     isProduction,
+    isPreview: rawEnvMode === 'preview',
     appUrl,
     sessionSecret,
     cookieSecret,
