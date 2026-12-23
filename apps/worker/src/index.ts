@@ -37,7 +37,9 @@ export interface CreateWorkerAppOptions {
 export function createWorkerApp(options?: CreateWorkerAppOptions) {
   const app = new Hono<{ Bindings: WorkerEnv; Variables: WorkerVariables }>();
 
-  const resolvePiClient = (c: { env: WorkerEnv; get: (k: 'runtimeConfig') => WorkerRuntimeConfig }): WorkerPiNetworkClient => {
+  const resolvePiClient = (
+    c: { env: WorkerEnv; get: (k: 'runtimeConfig') => WorkerRuntimeConfig }
+  ): WorkerPiNetworkClient => {
     if (options?.piClient) return options.piClient;
     const cfg = c.get('runtimeConfig');
     return new WorkerPiNetworkClient({
@@ -105,6 +107,7 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
   // CORS: allow configured origins and only the explicitly approved preview Worker.
   app.use('*', async (c, next) => {
     const cfg = c.get('runtimeConfig');
+
     const corsMiddleware = cors({
       origin: (origin) => {
         if (!origin) return undefined;
@@ -137,18 +140,35 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
       ],
       allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     });
+
     return corsMiddleware(c, next);
   });
 
-  const apiLimiter = createRateLimiter({ windowMs: 60 * 1000, maxRequests: 180, keyPrefix: 'api' });
-  const paymentMutationLimiter = createRateLimiter({ windowMs: 60 * 1000, maxRequests: 60, keyPrefix: 'pay_mut' });
-  const aiChatLimiter = createRateLimiter({ windowMs: 60 * 1000, maxRequests: 30, keyPrefix: 'ai_chat' });
+  const apiLimiter = createRateLimiter({
+    windowMs: 60 * 1000,
+    maxRequests: 180,
+    keyPrefix: 'api',
+  });
+
+  const paymentMutationLimiter = createRateLimiter({
+    windowMs: 60 * 1000,
+    maxRequests: 60,
+    keyPrefix: 'pay_mut',
+  });
+
+  const aiChatLimiter = createRateLimiter({
+    windowMs: 60 * 1000,
+    maxRequests: 30,
+    keyPrefix: 'ai_chat',
+  });
 
   app.use('/api/*', async (c, next) => {
     await next();
     applyNoStoreHeaders(c.res.headers);
   });
+
   app.use('/api/*', attachAuthMiddleware);
+
   app.use('/api/*', async (c, next) => {
     if (c.req.path === '/api/v1/ai/chat') {
       return next();
@@ -162,6 +182,7 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
   app.use('/api/v1/payments/:piPaymentId/reconcile', paymentMutationLimiter);
   app.use('/api/v1/payments/disputes', paymentMutationLimiter);
   app.use('/api/v1/payments/refunds', paymentMutationLimiter);
+
   app.use('/api/v1/ai/chat', async (c, next) => {
     const res = await aiChatLimiter(c, next);
     c.res.headers.set('X-RateLimit-Scope', 'ai-chat');
@@ -171,6 +192,7 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
   app.get('/api/v1/config/public', async (c) => {
     const cfg = c.get('runtimeConfig');
     const piClient = resolvePiClient(c);
+
     const pub = await buildPublicClientConfig(
       cfg,
       c.env.DB,
@@ -178,13 +200,18 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
       piClient.isSandboxHarnessActive(),
       c.env
     );
+
     return c.json(pub);
   });
 
   app.get('/api/v1/health', async (c) => {
     const cfg = c.get('runtimeConfig');
     const piClient = resolvePiClient(c);
-    const dbCheck = await c.env.DB.prepare('SELECT 1 as ok').first<{ ok: number }>().catch(() => ({ ok: 0 }));
+
+    const dbCheck = await c.env.DB.prepare('SELECT 1 as ok')
+      .first<{ ok: number }>()
+      .catch(() => ({ ok: 0 }));
+
     const pub = await buildPublicClientConfig(
       cfg,
       c.env.DB,
@@ -192,6 +219,7 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
       piClient.isSandboxHarnessActive(),
       c.env
     );
+
     const diag = await buildConfigDiagnostics(
       cfg,
       c.env.DB,
@@ -248,7 +276,9 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
       'PI-TRADE-CONNECT-COMPLETE.zip',
       'PI-TRADE-CONNECT-WOOCOMMERCE-PLUGIN.zip',
     ]);
+
     const filename = c.req.param('filename');
+
     if (!allowedFiles.has(filename)) {
       return c.json({ error: 'FILE_NOT_FOUND' }, 404);
     }
@@ -264,6 +294,7 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
     }
 
     const obj = await c.env.STORAGE_BUCKET.get(filename);
+
     if (!obj) {
       return c.json(
         {
@@ -278,10 +309,11 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
     obj.writeHttpMetadata(headers);
     headers.set('Content-Type', 'application/zip');
     headers.set('Content-Disposition', `attachment; filename="${filename}"`);
+
     return new Response(obj.body, { status: 200, headers });
   });
 
-  // Explicit JSON 404 for unmatched /api/* routes (never fall through to SPA index.html)
+  // Explicit JSON 404 for unmatched /api/* routes.
   app.all('/api/*', (c) => {
     return c.json(
       {
@@ -293,23 +325,26 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
     );
   });
 
-  // Static Frontend SPA assets fallback via Workers [assets] binding
+  // Static Frontend SPA assets fallback via Workers [assets] binding.
   app.all('*', async (c) => {
     if (c.env.ASSETS) {
       return c.env.ASSETS.fetch(c.req.raw);
     }
+
     return c.json({ error: 'ASSETS_BINDING_MISSING' }, 404);
   });
 
   app.onError((err, c) => {
     const cfg = c.get('runtimeConfig');
     const requestId = c.get('requestId');
+
     logStructured('error', 'unhandled_worker_error', {
       requestId,
       path: c.req.path,
       method: c.req.method,
       message: err.message,
     });
+
     if (isMissingSchemaError(err)) {
       return c.json(
         {
@@ -321,6 +356,7 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
         503
       );
     }
+
     if (err.message.includes('CREDENTIAL_ENCRYPTION_KEY_REQUIRED')) {
       return c.json(
         {
@@ -331,6 +367,7 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
         503
       );
     }
+
     return c.json(
       {
         error: 'INTERNAL_SERVER_ERROR',
@@ -364,20 +401,34 @@ export async function runScheduledMaintenance(env: WorkerEnv): Promise<{
   const { effectiveMode } = await resolveEffectivePiMode(cfg, db);
   cfg.piNetworkMode = effectiveMode;
 
-  const [expPayRes, expSesRes, expChalRes, expResetRes, failedWebhooksRes] = await Promise.all([
+  const [
+    expPayRes,
+    expSesRes,
+    expChalRes,
+    expResetRes,
+    failedWebhooksRes,
+  ] = await Promise.all([
     db
       .prepare(
         "UPDATE payments SET status = 'EXPIRED', updated_at = datetime('now') WHERE status = 'PENDING' AND datetime(expires_at) < datetime('now')"
       )
       .run(),
-    db.prepare("DELETE FROM sessions WHERE datetime(expires_at) <= datetime('now')").run(),
-    db.prepare("DELETE FROM webauthn_challenges WHERE datetime(expires_at) <= datetime('now')").run(),
+
+    db
+      .prepare("DELETE FROM sessions WHERE datetime(expires_at) <= datetime('now')")
+      .run(),
+
+    db
+      .prepare("DELETE FROM webauthn_challenges WHERE datetime(expires_at) <= datetime('now')")
+      .run(),
+
     db
       .prepare(
         "DELETE FROM password_reset_tokens WHERE datetime(expires_at) <= datetime('now') OR used_at IS NOT NULL"
       )
       .run()
       .catch(() => ({ meta: { changes: 0 } })),
+
     db
       .prepare(
         `SELECT we.id, we.webhook_endpoint_id, we.event_type, we.payload_json, we.attempts,
@@ -401,15 +452,21 @@ export async function runScheduledMaintenance(env: WorkerEnv): Promise<{
   ]);
 
   let retriedWebhooks = 0;
+
   for (const row of failedWebhooksRes.results || []) {
     try {
       const endpointSecret =
         (row.signing_secret_enc
-          ? await decryptSecretAsync(row.signing_secret_enc, env as unknown as Record<string, unknown>)
+          ? await decryptSecretAsync(
+              row.signing_secret_enc,
+              env as unknown as Record<string, unknown>
+            )
           : null) || cfg.webhookSigningSecret;
+
       const ts = Math.floor(Date.now() / 1000);
       const rawBody = row.payload_json;
       const signature = await signHmacPayloadAsync(endpointSecret, ts, rawBody);
+
       const result = await deliverSingleWebhook(
         db,
         {
@@ -425,11 +482,13 @@ export async function runScheduledMaintenance(env: WorkerEnv): Promise<{
         cfg.isProduction,
         row.attempts
       );
+
       if (result.status === 'DELIVERED') {
         retriedWebhooks += 1;
       }
     } catch (err) {
       const errText = err instanceof Error ? err.message : 'Webhook retry error';
+
       await db
         .prepare('UPDATE webhook_events SET attempts = attempts + 1, last_error = ? WHERE id = ?')
         .bind(errText.slice(0, 500), row.id)
@@ -461,8 +520,10 @@ export default {
 
   async queue(batch: MessageBatch<WebhookQueueMessage>, env: WorkerEnv) {
     const cfg = loadWorkerConfig(env);
+
     for (const message of batch.messages) {
       const result = await deliverSingleWebhook(env.DB, message.body, cfg.isProduction, 0);
+
       if (result.status === 'DELIVERED') {
         message.ack();
       } else {
