@@ -26,7 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: mainnet-production
     timeout-minutes: 20
-    if: ${{ github.event.inputs.confirm_mainnet_deploy == 'DEPLOY_MAINNET_PI_APP_MAINNET' && github.event.inputs.confirm_worker_secrets_provisioned == true }}
+    if: ${{ github.event.inputs.confirm_mainnet_deploy == 'DEPLOY_MAINNET_PI_APP_MAINNET' && inputs.confirm_worker_secrets_provisioned == true }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
