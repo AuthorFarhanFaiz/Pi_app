@@ -108,7 +108,6 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
     const corsMiddleware = cors({
       origin: (origin) => {
         if (!origin) return undefined;
-        if (!origin) return undefined;
 
         const isApprovedPreviewWorkerOrigin =
           cfg.isPreview &&
@@ -119,13 +118,6 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
           cfg.allowedOrigins.includes(origin) ||
           isApprovedPreviewWorkerOrigin
         ) {
-          return origin;
-        }
-
-        return undefined;
-      },
-      credentials: true,
-      allowHeaders: [
           return origin;
         }
 
