@@ -1,0 +1,382 @@
+import { describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import Database from 'better-sqlite3';
+import { createWorkerApp } from '../../apps/worker/src/index.ts';
+import {
+  buildConfigDiagnostics,
+  buildPublicClientConfig,
+  loadWorkerConfig,
+} from '../../apps/worker/src/config.ts';
+import { WorkerPiNetworkClient } from '../../apps/worker/src/pi-client.ts';
+import type { WorkerEnv } from '../../apps/worker/src/types.ts';
+import {
+  MAINNET_D1_DATABASE_NAME,
+  MAINNET_WORKER_NAME,
+  PREVIEW_D1_DATABASE_ID,
+  TESTNET_D1_DATABASE_ID,
+  TESTNET_WORKER_NAME,
+  validateMainnetWranglerConfig,
+  validateTestnetWranglerConfig,
+} from '../../scripts/deploy-guard.ts';
+
+const ROOT = process.cwd();
+const TESTNET_VALIDATION_KEY =
+  '0760aad7fd2839b0a2980df0e712d96b631da8bd3d100db938f04437cef7b85e97825b86426a0af96c93786c80f2f59ee7c9bd422cc8b7589108512cf866e255';
+const MAINNET_VALIDATION_KEY =
+  'cc75dc072a84b54da9866462b17663563cc2d6428089987cb163094d4c1a535f8908d1117c73813d5742a39d54d57b9927c9d4159e0acef36e189e5a4c9285d6';
+
+function createMemoryD1(): { sqlite: Database.Database; d1: D1Database } {
+  const sqlite = new Database(':memory:');
+  sqlite.pragma('foreign_keys = ON');
+  const migrationsDir = path.resolve(ROOT, 'database/d1/migrations');
+  const files = fs
+    .readdirSync(migrationsDir)
+    .filter((f) => f.endsWith('.sql'))
+    .sort((a, b) => parseInt(a, 10) - parseInt(b, 10));
+  for (const f of files) {
+    sqlite.exec(fs.readFileSync(path.join(migrationsDir, f), 'utf8'));
+  }
+
+  function makePrepared(sql: string, boundArgs: unknown[] = []): D1PreparedStatement {
+    return {
+      bind(...values: unknown[]) {
+        return makePrepared(sql, values);
+      },
+      async first<T = Record<string, unknown>>(colName?: string): Promise<T | null> {
+        const row = sqlite.prepare(sql).get(...boundArgs) as Record<string, unknown> | undefined;
+        if (!row) return null;
+        if (colName) return (row[colName] ?? null) as T | null;
+        return row as T;
+      },
+      async all<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+        const rows = sqlite.prepare(sql).all(...boundArgs) as T[];
+        return {
+          success: true,
+          results: rows,
+          meta: {
+            duration: 0.1,
+            size_after: 0,
+            rows_read: rows.length,
+            rows_written: 0,
+            last_row_id: 0,
+            changed_db: false,
+            changes: 0,
+          },
+        };
+      },
+      async run<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+        const info = sqlite.prepare(sql).run(...boundArgs);
+        return {
+          success: true,
+          results: [] as T[],
+          meta: {
+            duration: 0.1,
+            size_after: 0,
+            rows_read: 0,
+            rows_written: info.changes,
+            last_row_id: Number(info.lastInsertRowid),
+            changed_db: info.changes > 0,
+            changes: info.changes,
+          },
+        };
+      },
+      async raw<T = unknown[]>(): Promise<T[]> {
+        return sqlite.prepare(sql).raw().all(...boundArgs) as T[];
+      },
+    } as unknown as D1PreparedStatement;
+  }
+
+  const d1: D1Database = {
+    prepare(query: string) {
+      return makePrepared(query);
+    },
+    async batch<T = unknown>(statements: D1PreparedStatement[]) {
+      const results: D1Result<T>[] = [];
+      for (const stmt of statements) {
+        results.push(await stmt.run<T>());
+      }
+      return results;
+    },
+    async exec(query: string) {
+      sqlite.exec(query);
+      return { count: 1, duration: 0.1 };
+    },
+    async dump() {
+      return new ArrayBuffer(0);
+    },
+  } as unknown as D1Database;
+
+  return { sqlite, d1 };
+}
+
+describe('Isolated Mainnet Production Configuration & Safeguards', () => {
+  it('enforces strict Testnet (wrangler.toml) vs Mainnet (wrangler.mainnet.toml) config, D1, domain, and CORS isolation', () => {
+    const testnetToml = fs.readFileSync(path.resolve(ROOT, 'wrangler.toml'), 'utf8');
+    const mainnetToml = fs.readFileSync(path.resolve(ROOT, 'wrangler.mainnet.toml'), 'utf8');
+
+    const testnetCheck = validateTestnetWranglerConfig(testnetToml);
+    expect(testnetCheck.valid).toBe(true);
+    expect(testnetCheck.errors).toEqual([]);
+    expect(testnetCheck.extracted.name).toBe(TESTNET_WORKER_NAME);
+    expect(testnetCheck.extracted.PI_NETWORK_MODE).toBe('testnet_live');
+    expect(testnetCheck.extracted.APP_URL).toBe('https://testnet.pi-trade-connect.site');
+    expect(testnetCheck.extracted.database_id).toBe(TESTNET_D1_DATABASE_ID);
+
+    const mainnetDryCheck = validateMainnetWranglerConfig(mainnetToml, { dryRun: true });
+    expect(mainnetDryCheck.valid).toBe(true);
+    expect(mainnetDryCheck.errors).toEqual([]);
+    expect(mainnetDryCheck.extracted.name).toBe(MAINNET_WORKER_NAME);
+    expect(mainnetDryCheck.extracted.PI_NETWORK_MODE).toBe('mainnet');
+    expect(mainnetDryCheck.extracted.APP_URL).toBe('https://pi-trade-connect.site');
+    expect(mainnetDryCheck.extracted.WEBAUTHN_RP_ID).toBe('pi-trade-connect.site');
+    expect(mainnetDryCheck.extracted.WEBAUTHN_ORIGIN).toBe('https://pi-trade-connect.site');
+    expect(mainnetDryCheck.extracted.database_name).toBe(MAINNET_D1_DATABASE_NAME);
+
+    // Zero shared D1 IDs or hostnames between environments
+    expect(mainnetDryCheck.extracted.database_id).not.toBe(TESTNET_D1_DATABASE_ID);
+    expect(mainnetDryCheck.extracted.database_id).not.toBe(PREVIEW_D1_DATABASE_ID);
+    expect(mainnetDryCheck.extracted.ALLOWED_ORIGINS).toContain('https://pi-trade-connect.site');
+    expect(mainnetDryCheck.extracted.ALLOWED_ORIGINS).toContain(
+      'https://pi-app-mainnet.farhanfaiz-author.workers.dev'
+    );
+    expect(mainnetDryCheck.extracted.ALLOWED_ORIGINS).not.toContain('testnet.pi-trade-connect.site');
+
+    // Custom domain routes remain disabled/commented in wrangler.mainnet.toml until DNS & ownership are confirmed
+    const activeMainnetLines = mainnetToml
+      .split(/\r?\n/)
+      .filter((line) => !line.trim().startsWith('#'))
+      .join('\n');
+    expect(activeMainnetLines).not.toMatch(/^\s*routes\s*=/m);
+    expect(activeMainnetLines).not.toContain('custom_domain = true');
+
+    // Safety flags locked to false in both environments
+    expect(testnetCheck.extracted.ENABLE_CUSTODIAL_A2U_PAYOUTS).toBe('false');
+    expect(testnetCheck.extracted.ENABLE_HIGH_VALUE_PAYMENTS).toBe('false');
+    expect(mainnetDryCheck.extracted.ENABLE_CUSTODIAL_A2U_PAYOUTS).toBe('false');
+    expect(mainnetDryCheck.extracted.ENABLE_HIGH_VALUE_PAYMENTS).toBe('false');
+
+    // Validation key static files are preserved separately and unmodified
+    expect(fs.readFileSync(path.resolve(ROOT, 'public/validation-key.txt'), 'utf8').trim()).toBe(
+      TESTNET_VALIDATION_KEY
+    );
+    expect(
+      fs.readFileSync(path.resolve(ROOT, 'infrastructure/cloudflare/mainnet-public/validation-key.txt'), 'utf8')
+    ).toBe(MAINNET_VALIDATION_KEY);
+  });
+
+  it('rejects cross-environment contamination, unapproved Mainnet deploys, placeholders, and unsafe flag overrides', () => {
+    const mainnetToml = fs.readFileSync(path.resolve(ROOT, 'wrangler.mainnet.toml'), 'utf8');
+    const testnetToml = fs.readFileSync(path.resolve(ROOT, 'wrangler.toml'), 'utf8');
+
+    // 1. Live Mainnet deploy MUST fail without MAINNET_DEPLOY_APPROVED="true" and real D1/PI_APP_ID
+    const unapprovedLive = validateMainnetWranglerConfig(mainnetToml, { dryRun: false, approvedEnv: '' });
+    expect(unapprovedLive.valid).toBe(false);
+    expect(unapprovedLive.errors.some((e) => e.includes('MAINNET_DEPLOY_APPROVED'))).toBe(true);
+    expect(unapprovedLive.errors.some((e) => e.includes('database_id'))).toBe(true);
+    expect(unapprovedLive.errors.some((e) => e.includes('PI_APP_ID'))).toBe(true);
+
+    // 2. Mainnet reusing Testnet or Preview D1 database_id MUST fail closed
+    const sharedTestnetDbToml = mainnetToml.replace(
+      '<PROVISION_SEPARATE_MAINNET_D1_DATABASE_ID>',
+      TESTNET_D1_DATABASE_ID
+    );
+    const sharedTestnetRes = validateMainnetWranglerConfig(sharedTestnetDbToml, { dryRun: true });
+    expect(sharedTestnetRes.valid).toBe(false);
+    expect(sharedTestnetRes.errors.some((e) => e.includes('ISOLATION BREACH'))).toBe(true);
+
+    const sharedPreviewDbToml = mainnetToml.replace(
+      '<PROVISION_SEPARATE_MAINNET_D1_DATABASE_ID>',
+      PREVIEW_D1_DATABASE_ID
+    );
+    expect(validateMainnetWranglerConfig(sharedPreviewDbToml, { dryRun: true }).valid).toBe(false);
+
+    // 3. Testnet switching to mainnet mode MUST fail closed
+    const corruptedTestnet = testnetToml.replace('PI_NETWORK_MODE = "testnet_live"', 'PI_NETWORK_MODE = "mainnet"');
+    expect(validateTestnetWranglerConfig(corruptedTestnet).valid).toBe(false);
+
+    // 4. Enabling custodial A2U payouts or high-value payments MUST fail closed
+    const unsafeA2uMainnet = mainnetToml.replace(
+      /^ENABLE_CUSTODIAL_A2U_PAYOUTS = "false"/m,
+      'ENABLE_CUSTODIAL_A2U_PAYOUTS = "true"'
+    );
+    expect(validateMainnetWranglerConfig(unsafeA2uMainnet, { dryRun: true }).valid).toBe(false);
+
+    const unsafeHighValMainnet = mainnetToml.replace(
+      /^ENABLE_HIGH_VALUE_PAYMENTS = "false"/m,
+      'ENABLE_HIGH_VALUE_PAYMENTS = "true"'
+    );
+    expect(validateMainnetWranglerConfig(unsafeHighValMainnet, { dryRun: true }).valid).toBe(false);
+
+    // 5. Provisioned valid Mainnet TOML with explicit approval succeeds
+    const validProvisionedMainnet = mainnetToml
+      .replace('<PROVISION_SEPARATE_MAINNET_D1_DATABASE_ID>', '11111111-2222-3333-4444-555555555555')
+      .replace('<MAINNET_PI_DEVELOPER_PORTAL_APP_ID>', 'trade-connect-pi-mainnet');
+    const approvedValid = validateMainnetWranglerConfig(validProvisionedMainnet, {
+      dryRun: false,
+      approvedEnv: 'true',
+    });
+    expect(approvedValid.valid).toBe(true);
+  });
+
+  it('isolates Worker Pi SDK mode, blocks sandbox payloads & cross-network refunds on Mainnet, and fails closed on missing Mainnet credentials', async () => {
+    const { sqlite, d1 } = createMemoryD1();
+    try {
+      const incompleteMainnetEnv: Partial<WorkerEnv> = {
+        DB: d1,
+        ENVIRONMENT: 'production',
+        APP_URL: 'https://pi-trade-connect.site',
+        ALLOWED_ORIGINS:
+          'https://pi-trade-connect.site,https://www.pi-trade-connect.site,https://pi-app-mainnet.farhanfaiz-author.workers.dev',
+        WEBAUTHN_RP_ID: 'pi-trade-connect.site',
+        WEBAUTHN_ORIGIN: 'https://pi-trade-connect.site',
+        PI_NETWORK_MODE: 'mainnet',
+        PI_API_BASE_URL: 'https://api.minepi.com/v2',
+        PI_APP_ID: '<MAINNET_PI_DEVELOPER_PORTAL_APP_ID>',
+        ENABLE_CUSTODIAL_A2U_PAYOUTS: 'false',
+        ENABLE_HIGH_VALUE_PAYMENTS: 'false',
+        SESSION_SECRET: 'mainnet-isolated-session-secret-0123456789abcdef',
+        COOKIE_SECRET: 'mainnet-isolated-cookie-secret-0123456789abcdef',
+        WEBHOOK_SIGNING_SECRET: 'mainnet-isolated-webhook-secret-0123456789abcdef',
+        CREDENTIAL_ENCRYPTION_KEY: 'mainnet-isolated-cred-key-0123456789abcdef',
+      };
+
+      const cfg = loadWorkerConfig(incompleteMainnetEnv);
+      expect(cfg.piNetworkMode).toBe('mainnet');
+      expect(cfg.piAppId).toBe('');
+      expect(cfg.enableCustodialA2uPayouts).toBe(false);
+      expect(cfg.enableHighValuePayments).toBe(false);
+
+      const pubCfg = await buildPublicClientConfig(cfg, d1, undefined, undefined, incompleteMainnetEnv);
+      expect(pubCfg.piNetworkMode).toBe('mainnet');
+      expect(pubCfg.piSdkSandboxMode).toBe(false);
+      expect(pubCfg.sandboxHarnessActive).toBe(false);
+      expect(pubCfg.custodialA2uPayoutsEnabled).toBe(false);
+      expect(pubCfg.highValuePaymentsEnabled).toBe(false);
+      expect(pubCfg.piCredentialsConfigured.appId).toBe(false);
+      expect(pubCfg.piCredentialsConfigured.serverApiKey).toBe(false);
+
+      const diag = await buildConfigDiagnostics(cfg, d1, incompleteMainnetEnv);
+      expect(diag.overallReady).toBe(false);
+      expect(diag.complianceGates.mainnetCommercialReady).toBe(false);
+      expect(diag.errors.some((e: string) => e.includes('PI_API_KEY'))).toBe(true);
+      expect(diag.errors.some((e: string) => e.includes('PI_APP_ID'))).toBe(true);
+
+      // WorkerPiNetworkClient in mainnet mode enforces strict non-sandbox & non-testnet guards
+      const mainnetClient = new WorkerPiNetworkClient({
+        mode: 'mainnet',
+        apiKey: 'live_mainnet_server_key_0123456789abcdef',
+      });
+      expect(mainnetClient.isSandboxHarnessActive()).toBe(false);
+      await expect(mainnetClient.verifyUserAccessToken('pi_sandbox_token_123456')).rejects.toThrow(/rejected/);
+      await expect(mainnetClient.getPayment('pi_sandbox_pay_123456')).rejects.toThrow(/strictly rejected/);
+      await expect(
+        mainnetClient.verifyRefundTransaction({
+          refundTxid: 'a'.repeat(64),
+          expectedAmountStroops: 10_000_000,
+          expectedNetwork: 'TESTNET',
+        })
+      ).rejects.toThrow(/Mainnet server cannot verify a Testnet refund transaction/);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('serves Mainnet /validation-key.txt on pi-trade-connect.site & workers.dev while preserving Testnet validation-key.txt on pi-app', async () => {
+    const { sqlite, d1 } = createMemoryD1();
+    try {
+      const app = createWorkerApp();
+      const assetsStub = {
+        fetch: async () =>
+          new Response(TESTNET_VALIDATION_KEY, {
+            status: 200,
+            headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+          }),
+      } as unknown as Fetcher;
+
+      const baseSecrets = {
+        SESSION_SECRET: 'isolated-session-secret-32-chars-0001',
+        COOKIE_SECRET: 'isolated-cookie-secret-32-chars-0002',
+        WEBHOOK_SIGNING_SECRET: 'isolated-webhook-secret-32-chars-0003',
+        CREDENTIAL_ENCRYPTION_KEY: 'isolated-cred-key-32-chars-00000004',
+        ENVIRONMENT: 'production',
+        ASSETS: assetsStub,
+        DB: d1,
+      };
+
+      const mainnetWorkerEnv: WorkerEnv = {
+        ...baseSecrets,
+        APP_URL: 'https://pi-trade-connect.site',
+        ALLOWED_ORIGINS:
+          'https://pi-trade-connect.site,https://www.pi-trade-connect.site,https://pi-app-mainnet.farhanfaiz-author.workers.dev',
+        PI_NETWORK_MODE: 'mainnet',
+        PI_APP_ID: 'trade-connect-pi-mainnet',
+        PI_API_KEY: 'live_mainnet_key_0123456789abcdef',
+        ENABLE_CUSTODIAL_A2U_PAYOUTS: 'false',
+        ENABLE_HIGH_VALUE_PAYMENTS: 'false',
+      } as WorkerEnv;
+
+      const testnetWorkerEnv: WorkerEnv = {
+        ...baseSecrets,
+        APP_URL: 'https://testnet.pi-trade-connect.site',
+        ALLOWED_ORIGINS: 'https://testnet.pi-trade-connect.site,https://pi-app.farhanfaiz-author.workers.dev',
+        PI_NETWORK_MODE: 'testnet_live',
+        PI_APP_ID: 'trade-connect-pi-bcay',
+        PI_API_KEY: 'live_testnet_key_0123456789abcdef',
+        ENABLE_CUSTODIAL_A2U_PAYOUTS: 'false',
+        ENABLE_HIGH_VALUE_PAYMENTS: 'false',
+      } as WorkerEnv;
+
+      // Mainnet custom domain & workers.dev both return exact 128-char Mainnet plain-text key
+      for (const url of [
+        'https://pi-trade-connect.site/validation-key.txt',
+        'https://pi-app-mainnet.farhanfaiz-author.workers.dev/validation-key.txt',
+      ]) {
+        const res = await app.request(url, {}, mainnetWorkerEnv);
+        expect(res.status).toBe(200);
+        expect(res.headers.get('content-type')).toContain('text/plain');
+        expect(await res.text()).toBe(MAINNET_VALIDATION_KEY);
+      }
+
+      // Mainnet public config reports piSdkSandboxMode: false and safety flags disabled
+      const mainnetPubRes = await app.request('https://pi-trade-connect.site/api/v1/config/public', {}, mainnetWorkerEnv);
+      expect(mainnetPubRes.status).toBe(200);
+      const mainnetPub = (await mainnetPubRes.json()) as {
+        piNetworkMode: string;
+        piSdkSandboxMode: boolean;
+        custodialA2uPayoutsEnabled: boolean;
+        highValuePaymentsEnabled: boolean;
+      };
+      expect(mainnetPub).toMatchObject({
+        piNetworkMode: 'mainnet',
+        piSdkSandboxMode: false,
+        custodialA2uPayoutsEnabled: false,
+        highValuePaymentsEnabled: false,
+      });
+
+      // Existing Testnet worker keeps Testnet key and piSdkSandboxMode: true
+      const testnetKeyRes = await app.request(
+        'https://testnet.pi-trade-connect.site/validation-key.txt',
+        {},
+        testnetWorkerEnv
+      );
+      expect(testnetKeyRes.status).toBe(200);
+      expect(await testnetKeyRes.text()).toBe(TESTNET_VALIDATION_KEY);
+
+      const testnetPubRes = await app.request(
+        'https://testnet.pi-trade-connect.site/api/v1/config/public',
+        {},
+        testnetWorkerEnv
+      );
+      expect(testnetPubRes.status).toBe(200);
+      const testnetPub = (await testnetPubRes.json()) as {
+        piNetworkMode: string;
+        piSdkSandboxMode: boolean;
+      };
+      expect(testnetPub.piNetworkMode).toBe('testnet_live');
+      expect(testnetPub.piSdkSandboxMode).toBe(true);
+    } finally {
+      sqlite.close();
+    }
+  });
+});

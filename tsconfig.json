@@ -36,6 +36,7 @@
     "tests/security/phase1-4-remediation.test.ts",
     "tests/security/testnet-readiness-e2e.test.ts",
     "tests/security/master-finalization-regression.test.ts",
-    "tests/integration/commerce-sync-lifecycle.test.ts"
+    "tests/integration/commerce-sync-lifecycle.test.ts",
+    "tests/security/mainnet-isolation.test.ts"
   ]
 }

@@ -33,7 +33,7 @@ migrations_dir = "database/d1/migrations"
 [vars]
 ENVIRONMENT = "production"
 APP_URL = "https://pi-trade-connect.site"
-ALLOWED_ORIGINS = "https://pi-trade-connect.site"
+ALLOWED_ORIGINS = "https://pi-trade-connect.site,https://www.pi-trade-connect.site,https://pi-app-mainnet.farhanfaiz-author.workers.dev"
 WEBAUTHN_RP_ID = "pi-trade-connect.site"
 WEBAUTHN_ORIGIN = "https://pi-trade-connect.site"
 PI_NETWORK_MODE = "mainnet"

@@ -626,7 +626,9 @@ export async function buildConfigDiagnostics(
   const piAppIdRaw = strVal(env.PI_APP_ID);
   const piAppRequired = publicCfg.piNetworkMode !== 'testnet_sandbox';
   const piAppConfigured = Boolean(config.piAppId);
-  if (piAppRequired && !piAppConfigured) {
+  if (publicCfg.piNetworkMode === 'mainnet' && !piAppConfigured) {
+    errors.push('PI_APP_ID must be configured with the approved Mainnet Pi Developer Portal App ID/Slug.');
+  } else if (piAppRequired && !piAppConfigured) {
     warnings.push('PI_APP_ID should be set to your registered Pi Developer Portal App ID/Slug.');
   }
   variables.push({

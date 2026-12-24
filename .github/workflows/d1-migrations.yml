@@ -23,6 +23,13 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Enforce Testnet D1 isolation guard (block Mainnet targets)
+        run: npx tsx scripts/deploy-guard.ts testnet --check-only
 
       - name: Apply pending D1 migrations
         env:

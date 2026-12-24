@@ -421,6 +421,7 @@ export function isPlaceholderSecretValue(value: string | undefined | null): bool
   const normalized = value.trim().toLowerCase();
   if (!normalized) return false;
   return (
+    (normalized.startsWith('<') && normalized.endsWith('>')) ||
     normalized.startsWith('replace-with-') ||
     normalized.startsWith('change-me') ||
     normalized.startsWith('your-') ||

@@ -66,18 +66,27 @@ npm run security:scan
 npm run env:check
 npm run build
 npm run worker:dry-run
-npx wrangler deploy
+npm run deploy:testnet
 ```
 
 ---
 
-## 3. Isolated Mainnet Provisioning Templates (Post-KYB Launch Only)
-Do **not** deploy Mainnet until Pi Business KYB, Pi Developer Portal Mainnet review for `https://pi-trade-connect.site`, and Mainnet secrets are ready:
-- Worker config template: `infrastructure/cloudflare/wrangler.mainnet.example.toml` (`name = "pi-app-mainnet"`, `PI_NETWORK_MODE = "mainnet"`, separate Mainnet D1 `database_id`, `APP_URL = "https://pi-trade-connect.site"`)
-- Secret provisioning checklist: `infrastructure/cloudflare/.env.mainnet.example`
+## 3. Isolated Mainnet Provisioning & Safe Deploy (`pi-app-mainnet`)
+Do **not** deploy Mainnet until Pi Business KYB, Pi Developer Portal Mainnet review for `https://pi-trade-connect.site`, dedicated D1 database `pi-trade-connect-mainnet-db`, and isolated Mainnet secrets are ready:
+- **Mainnet Worker configuration**: `wrangler.mainnet.toml` (`name = "pi-app-mainnet"`, `PI_NETWORK_MODE = "mainnet"`, `APP_URL = "https://pi-trade-connect.site"`, custom domain `routes` kept disabled until DNS & `/validation-key.txt` verification are confirmed)
+- **Example template & secret checklist**: `infrastructure/cloudflare/wrangler.mainnet.example.toml`, `infrastructure/cloudflare/.env.mainnet.example`
+- **Isolated GitHub Actions workflows**:
+  - Testnet: `.github/workflows/deploy-testnet.yml` (`environment: testnet`, uses `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID`)
+  - Mainnet: `.github/workflows/deploy-mainnet.yml` (`environment: mainnet-production` with manual approval, uses isolated `CLOUDFLARE_MAINNET_API_TOKEN` / `CLOUDFLARE_MAINNET_ACCOUNT_ID`)
+- **CLI dry-run & fail-closed Mainnet deploy**:
+  ```bash
+  npm run worker:dry-run:mainnet
+  # Only after provisioning pi-trade-connect-mainnet-db UUID, PI_APP_ID, and independent Mainnet secrets:
+  MAINNET_DEPLOY_APPROVED=true npm run deploy:mainnet
+  ```
 
 ---
 
 ## 4. Post-Deploy Verification & Rollback
-- Verify `/validation-key.txt` (`HTTP 200`), `/api/v1/health` (`status: "healthy"`), and `/api/v1/config/public`.
-- Roll back Worker deployments via `npx wrangler rollback` or D1 via Cloudflare D1 Time Travel / pre-migration SQL backup.
+- Verify `/validation-key.txt` (`HTTP 200`, exact 128-char plain text), `/api/v1/health` (`status: "healthy"`), and `/api/v1/config/public`.
+- Roll back Worker deployments via `npx wrangler rollback --config wrangler.toml` (Testnet) or `npx wrangler rollback --config wrangler.mainnet.toml` (Mainnet), or D1 via Cloudflare D1 Time Travel / pre-migration SQL backup.

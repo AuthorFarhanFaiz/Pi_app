@@ -1,0 +1,63 @@
+# ==============================================================================
+# PI TRADE CONNECT — ISOLATED MAINNET CLOUDFLARE WORKER CONFIGURATION
+# ==============================================================================
+# STRICT ISOLATION RULES:
+# 1. Worker name MUST remain "pi-app-mainnet" (never reuse Testnet "pi-app").
+# 2. NEVER reuse Testnet D1 ("pi-trade-connect-db" / 58608f7e-4d97-40e6-89cc-cc107160110f)
+#    or Preview D1 ("pi-app-preview-db" / 74baa04d-21a6-4db7-a585-1e2af1d3f341).
+# 3. Provision a dedicated Mainnet D1 database (`pi-trade-connect-mainnet-db`),
+#    independent Wrangler secrets (`wrangler secret put ... --config wrangler.mainnet.toml`),
+#    and verified Pi Developer Portal Mainnet `PI_APP_ID` + `PI_API_KEY` BEFORE deploy.
+# 4. Do NOT attach custom domain `pi-trade-connect.site` until DNS + domain
+#    ownership (`validation-key.txt`) are confirmed.
+# 5. Keep ENABLE_CUSTODIAL_A2U_PAYOUTS = "false" and ENABLE_HIGH_VALUE_PAYMENTS = "false"
+#    until Pi Business KYB and explicit founder financial authorization are granted.
+# ==============================================================================
+
+name = "pi-app-mainnet"
+main = "apps/worker/src/index.ts"
+compatibility_date = "2026-01-01"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*", "/downloads/*", "/validation-key.txt"]
+
+[triggers]
+crons = ["*/15 * * * *"]
+
+# Custom domain route intentionally disabled until DNS & /validation-key.txt are verified:
+# routes = [
+#   { pattern = "pi-trade-connect.site", custom_domain = true },
+#   { pattern = "www.pi-trade-connect.site", custom_domain = true }
+# ]
+
+# Dedicated isolated Mainnet D1 Database (must be provisioned separately; never share Testnet D1)
+[[d1_databases]]
+binding = "DB"
+database_name = "pi-trade-connect-mainnet-db"
+database_id = "<PROVISION_SEPARATE_MAINNET_D1_DATABASE_ID>"
+migrations_dir = "database/d1/migrations"
+
+# Public, non-secret Mainnet runtime configuration variables
+[vars]
+ENVIRONMENT = "production"
+APP_URL = "https://pi-trade-connect.site"
+ALLOWED_ORIGINS = "https://pi-trade-connect.site,https://www.pi-trade-connect.site,https://pi-app-mainnet.farhanfaiz-author.workers.dev"
+WEBAUTHN_RP_ID = "pi-trade-connect.site"
+WEBAUTHN_ORIGIN = "https://pi-trade-connect.site"
+PI_NETWORK_MODE = "mainnet"
+PI_API_BASE_URL = "https://api.minepi.com/v2"
+PI_APP_ID = "<MAINNET_PI_DEVELOPER_PORTAL_APP_ID>"
+ENABLE_CUSTODIAL_A2U_PAYOUTS = "false"
+ENABLE_HIGH_VALUE_PAYMENTS = "false"
+HIGH_VALUE_THRESHOLD_STROOPS = "10000000000"
+SINGLE_TX_MAX_STROOPS = "50000000000"
+REQUIRE_MANUAL_REVIEW_ABOVE_STROOPS = "5000000000"
+VITE_API_BASE_URL = ""
+# TRADE CONNECT AI Gateway (secret key pushed via: npx wrangler secret put GEMINI_API_KEY --config wrangler.mainnet.toml)
+AI_PROVIDER = "gemini"
+AI_MODEL = "gemini-4-hydrogen"
