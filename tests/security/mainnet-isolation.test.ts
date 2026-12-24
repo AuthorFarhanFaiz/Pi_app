@@ -11,11 +11,17 @@ import {
 import { WorkerPiNetworkClient } from '../../apps/worker/src/pi-client.ts';
 import type { WorkerEnv } from '../../apps/worker/src/types.ts';
 import {
+  EXPECTED_D1_MIGRATIONS_DIR,
+  inspectVersionedD1Migrations,
+  MAINNET_D1_DATABASE_ID,
   MAINNET_D1_DATABASE_NAME,
   MAINNET_WORKER_NAME,
   PREVIEW_D1_DATABASE_ID,
+  PREVIEW_D1_DATABASE_NAME,
   TESTNET_D1_DATABASE_ID,
+  TESTNET_D1_DATABASE_NAME,
   TESTNET_WORKER_NAME,
+  validateMainnetMigrationGuard,
   validateMainnetWranglerConfig,
   validateTestnetWranglerConfig,
 } from '../../scripts/deploy-guard.ts';
@@ -132,6 +138,8 @@ describe('Isolated Mainnet Production Configuration & Safeguards', () => {
     expect(mainnetDryCheck.extracted.WEBAUTHN_RP_ID).toBe('pi-trade-connect.site');
     expect(mainnetDryCheck.extracted.WEBAUTHN_ORIGIN).toBe('https://pi-trade-connect.site');
     expect(mainnetDryCheck.extracted.database_name).toBe(MAINNET_D1_DATABASE_NAME);
+    expect(mainnetDryCheck.extracted.database_id).toBe('2749bf2c-6be3-4ea4-af22-2e03832bc0cc');
+    expect(mainnetDryCheck.extracted.migrations_dir).toBe(EXPECTED_D1_MIGRATIONS_DIR);
 
     // Zero shared D1 IDs or hostnames between environments
     expect(mainnetDryCheck.extracted.database_id).not.toBe(TESTNET_D1_DATABASE_ID);
@@ -169,16 +177,15 @@ describe('Isolated Mainnet Production Configuration & Safeguards', () => {
     const mainnetToml = fs.readFileSync(path.resolve(ROOT, 'wrangler.mainnet.toml'), 'utf8');
     const testnetToml = fs.readFileSync(path.resolve(ROOT, 'wrangler.toml'), 'utf8');
 
-    // 1. Live Mainnet deploy MUST fail without MAINNET_DEPLOY_APPROVED="true" and real D1/PI_APP_ID
+    // 1. Live Mainnet deploy MUST fail without MAINNET_DEPLOY_APPROVED="true" and real PI_APP_ID
     const unapprovedLive = validateMainnetWranglerConfig(mainnetToml, { dryRun: false, approvedEnv: '' });
     expect(unapprovedLive.valid).toBe(false);
     expect(unapprovedLive.errors.some((e) => e.includes('MAINNET_DEPLOY_APPROVED'))).toBe(true);
-    expect(unapprovedLive.errors.some((e) => e.includes('database_id'))).toBe(true);
     expect(unapprovedLive.errors.some((e) => e.includes('PI_APP_ID'))).toBe(true);
 
     // 2. Mainnet reusing Testnet or Preview D1 database_id MUST fail closed
     const sharedTestnetDbToml = mainnetToml.replace(
-      '<PROVISION_SEPARATE_MAINNET_D1_DATABASE_ID>',
+      MAINNET_D1_DATABASE_ID,
       TESTNET_D1_DATABASE_ID
     );
     const sharedTestnetRes = validateMainnetWranglerConfig(sharedTestnetDbToml, { dryRun: true });
@@ -186,7 +193,7 @@ describe('Isolated Mainnet Production Configuration & Safeguards', () => {
     expect(sharedTestnetRes.errors.some((e) => e.includes('ISOLATION BREACH'))).toBe(true);
 
     const sharedPreviewDbToml = mainnetToml.replace(
-      '<PROVISION_SEPARATE_MAINNET_D1_DATABASE_ID>',
+      MAINNET_D1_DATABASE_ID,
       PREVIEW_D1_DATABASE_ID
     );
     expect(validateMainnetWranglerConfig(sharedPreviewDbToml, { dryRun: true }).valid).toBe(false);
@@ -209,14 +216,97 @@ describe('Isolated Mainnet Production Configuration & Safeguards', () => {
     expect(validateMainnetWranglerConfig(unsafeHighValMainnet, { dryRun: true }).valid).toBe(false);
 
     // 5. Provisioned valid Mainnet TOML with explicit approval succeeds
-    const validProvisionedMainnet = mainnetToml
-      .replace('<PROVISION_SEPARATE_MAINNET_D1_DATABASE_ID>', '11111111-2222-3333-4444-555555555555')
-      .replace('<MAINNET_PI_DEVELOPER_PORTAL_APP_ID>', 'trade-connect-pi-mainnet');
+    const validProvisionedMainnet = mainnetToml.replace(
+      '<MAINNET_PI_DEVELOPER_PORTAL_APP_ID>',
+      'trade-connect-pi-mainnet'
+    );
     const approvedValid = validateMainnetWranglerConfig(validProvisionedMainnet, {
       dryRun: false,
       approvedEnv: 'true',
     });
     expect(approvedValid.valid).toBe(true);
+  });
+
+  it('verifies versioned Mainnet D1 migrations and blocks any Testnet/preview or unapproved remote migration attempt', () => {
+    const mainnetToml = fs.readFileSync(path.resolve(ROOT, 'wrangler.mainnet.toml'), 'utf8');
+
+    const inventory = inspectVersionedD1Migrations(ROOT);
+    expect(inventory.valid).toBe(true);
+    expect(inventory.errors).toEqual([]);
+    expect(inventory.files.length).toBeGreaterThanOrEqual(13);
+    expect(inventory.files[0]).toBe('0001_initial_schema.sql');
+    expect(inventory.files[inventory.files.length - 1]).toBe('0013_commerce_cart_sync_lifecycle.sql');
+
+    // Valid isolated Mainnet check-only guard
+    const validLocalCheck = validateMainnetMigrationGuard({
+      tomlText: mainnetToml,
+      configFile: 'wrangler.mainnet.toml',
+      databaseName: MAINNET_D1_DATABASE_NAME,
+      isRemote: false,
+      rootDir: ROOT,
+    });
+    expect(validLocalCheck.valid).toBe(true);
+    expect(validLocalCheck.extracted.database_id).toBe('2749bf2c-6be3-4ea4-af22-2e03832bc0cc');
+
+    // Blocks wrangler.toml config, Testnet DB name, Preview DB name, and --preview flag
+    expect(
+      validateMainnetMigrationGuard({
+        tomlText: mainnetToml,
+        configFile: 'wrangler.toml',
+        databaseName: MAINNET_D1_DATABASE_NAME,
+        rootDir: ROOT,
+      }).valid
+    ).toBe(false);
+
+    expect(
+      validateMainnetMigrationGuard({
+        tomlText: mainnetToml,
+        configFile: 'wrangler.mainnet.toml',
+        databaseName: TESTNET_D1_DATABASE_NAME,
+        rootDir: ROOT,
+      }).valid
+    ).toBe(false);
+
+    expect(
+      validateMainnetMigrationGuard({
+        tomlText: mainnetToml,
+        configFile: 'wrangler.mainnet.toml',
+        databaseName: PREVIEW_D1_DATABASE_NAME,
+        rootDir: ROOT,
+      }).valid
+    ).toBe(false);
+
+    expect(
+      validateMainnetMigrationGuard({
+        tomlText: mainnetToml,
+        configFile: 'wrangler.mainnet.toml',
+        databaseName: MAINNET_D1_DATABASE_NAME,
+        isPreview: true,
+        rootDir: ROOT,
+      }).valid
+    ).toBe(false);
+
+    // Blocks unapproved remote migration and requires explicit MAINNET_MIGRATE_APPROVED="true"
+    const unapprovedRemote = validateMainnetMigrationGuard({
+      tomlText: mainnetToml,
+      configFile: 'wrangler.mainnet.toml',
+      databaseName: MAINNET_D1_DATABASE_NAME,
+      isRemote: true,
+      approvedEnv: '',
+      rootDir: ROOT,
+    });
+    expect(unapprovedRemote.valid).toBe(false);
+    expect(unapprovedRemote.errors.some((e) => e.includes('MAINNET_MIGRATE_APPROVED'))).toBe(true);
+
+    const approvedRemote = validateMainnetMigrationGuard({
+      tomlText: mainnetToml,
+      configFile: 'wrangler.mainnet.toml',
+      databaseName: MAINNET_D1_DATABASE_NAME,
+      isRemote: true,
+      approvedEnv: 'true',
+      rootDir: ROOT,
+    });
+    expect(approvedRemote.valid).toBe(true);
   });
 
   it('isolates Worker Pi SDK mode, blocks sandbox payloads & cross-network refunds on Mainnet, and fails closed on missing Mainnet credentials', async () => {

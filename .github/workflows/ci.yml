@@ -21,6 +21,7 @@ jobs:
       - run: npm run security:scan
       - run: npm run build
       - run: npx tsx scripts/deploy-guard.ts testnet --check-only
+      - run: npm run d1:migrate:mainnet:check
       - run: npm run worker:dry-run
       - run: npm run worker:dry-run:mainnet
 

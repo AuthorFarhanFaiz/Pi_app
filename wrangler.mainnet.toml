@@ -35,11 +35,11 @@ crons = ["*/15 * * * *"]
 #   { pattern = "www.pi-trade-connect.site", custom_domain = true }
 # ]
 
-# Dedicated isolated Mainnet D1 Database (must be provisioned separately; never share Testnet D1)
+# Dedicated isolated Mainnet D1 Database (provisioned separately; never share Testnet D1)
 [[d1_databases]]
 binding = "DB"
 database_name = "pi-trade-connect-mainnet-db"
-database_id = "<PROVISION_SEPARATE_MAINNET_D1_DATABASE_ID>"
+database_id = "2749bf2c-6be3-4ea4-af22-2e03832bc0cc"
 migrations_dir = "database/d1/migrations"
 
 # Public, non-secret Mainnet runtime configuration variables

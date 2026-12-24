@@ -72,16 +72,21 @@ npm run deploy:testnet
 ---
 
 ## 3. Isolated Mainnet Provisioning & Safe Deploy (`pi-app-mainnet`)
-Do **not** deploy Mainnet until Pi Business KYB, Pi Developer Portal Mainnet review for `https://pi-trade-connect.site`, dedicated D1 database `pi-trade-connect-mainnet-db`, and isolated Mainnet secrets are ready:
+Do **not** deploy Mainnet until Pi Business KYB, Pi Developer Portal Mainnet review for `https://pi-trade-connect.site`, and isolated Mainnet secrets are ready:
 - **Mainnet Worker configuration**: `wrangler.mainnet.toml` (`name = "pi-app-mainnet"`, `PI_NETWORK_MODE = "mainnet"`, `APP_URL = "https://pi-trade-connect.site"`, custom domain `routes` kept disabled until DNS & `/validation-key.txt` verification are confirmed)
+- **Provisioned Mainnet D1 Database**: `pi-trade-connect-mainnet-db` (`database_id = "2749bf2c-6be3-4ea4-af22-2e03832bc0cc"`, `migrations_dir = "database/d1/migrations"`)
 - **Example template & secret checklist**: `infrastructure/cloudflare/wrangler.mainnet.example.toml`, `infrastructure/cloudflare/.env.mainnet.example`
 - **Isolated GitHub Actions workflows**:
-  - Testnet: `.github/workflows/deploy-testnet.yml` (`environment: testnet`, uses `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID`)
-  - Mainnet: `.github/workflows/deploy-mainnet.yml` (`environment: mainnet-production` with manual approval, uses isolated `CLOUDFLARE_MAINNET_API_TOKEN` / `CLOUDFLARE_MAINNET_ACCOUNT_ID`)
-- **CLI dry-run & fail-closed Mainnet deploy**:
+  - Testnet deploy: `.github/workflows/deploy-testnet.yml` (`environment: testnet`, uses `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID`)
+  - Testnet D1 migrations: `.github/workflows/d1-migrations.yml` (`pi-trade-connect-db`, `--config wrangler.toml`)
+  - Mainnet D1 migrations: `.github/workflows/d1-migrations-mainnet.yml` (`pi-trade-connect-mainnet-db`, `--config wrangler.mainnet.toml`, `environment: mainnet-production`)
+  - Mainnet deploy: `.github/workflows/deploy-mainnet.yml` (`environment: mainnet-production` with manual approval, uses isolated `CLOUDFLARE_MAINNET_API_TOKEN` / `CLOUDFLARE_MAINNET_ACCOUNT_ID`)
+- **CLI isolated Mainnet migration guard, dry-run & fail-closed Mainnet deploy**:
   ```bash
+  npm run d1:migrate:mainnet:check
   npm run worker:dry-run:mainnet
-  # Only after provisioning pi-trade-connect-mainnet-db UUID, PI_APP_ID, and independent Mainnet secrets:
+  # Only when explicitly approved for Mainnet database & Worker launch:
+  MAINNET_MIGRATE_APPROVED=true npm run d1:migrate:mainnet:remote
   MAINNET_DEPLOY_APPROVED=true npm run deploy:mainnet
   ```
 
