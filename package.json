@@ -54,6 +54,7 @@
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "recharts": "^3.11.0",
+    "smol-toml": "^1.9.1",
     "vite": "^8.3.0",
     "vitest": "^5.1.1",
     "wrangler": "^4.166.0",

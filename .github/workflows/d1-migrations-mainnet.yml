@@ -7,6 +7,11 @@ on:
         description: "Type MIGRATE_MAINNET_PI_TRADE_CONNECT_DB to confirm isolated Mainnet D1 migration"
         required: true
         type: string
+      confirm_mainnet_readiness:
+        description: "Confirm Mainnet DB backup & readiness verification completed"
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -16,12 +21,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  migrate_mainnet_d1:
-    name: Apply isolated Mainnet D1 migrations
+  verify_mainnet_readiness:
+    name: Verify Mainnet Migration Readiness
     runs-on: ubuntu-latest
-    environment: mainnet-production
     timeout-minutes: 15
-    if: ${{ github.event.inputs.confirm_mainnet_migration == 'MIGRATE_MAINNET_PI_TRADE_CONNECT_DB' }}
+    if: ${{ github.event.inputs.confirm_mainnet_migration == 'MIGRATE_MAINNET_PI_TRADE_CONNECT_DB' && github.event.inputs.confirm_mainnet_readiness == true }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -35,14 +39,40 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Enforce isolated Mainnet D1 migration guard
-        run: npm run d1:migrate:mainnet:check
+      - name: Verify lint, security tests, build, and Mainnet D1 guard
+        run: |
+          npm run lint
+          npm test
+          npm run security:scan
+          npm run build
+          npm run d1:migrate:mainnet:check
+          npm run worker:dry-run:mainnet
+
+  migrate_mainnet_d1:
+    name: Apply isolated Mainnet D1 migrations
+    needs: verify_mainnet_readiness
+    runs-on: ubuntu-latest
+    environment: mainnet-production
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
 
       - name: Apply pending Mainnet D1 migrations
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_MAINNET_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_MAINNET_ACCOUNT_ID }}
           MAINNET_MIGRATE_APPROVED: "true"
+          MAINNET_READINESS_VERIFIED: "true"
         run: |
           test -n "${CLOUDFLARE_API_TOKEN:-}" || (echo "Missing CLOUDFLARE_MAINNET_API_TOKEN" && exit 1)
           test -n "${CLOUDFLARE_ACCOUNT_ID:-}" || (echo "Missing CLOUDFLARE_MAINNET_ACCOUNT_ID" && exit 1)

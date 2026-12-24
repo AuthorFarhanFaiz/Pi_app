@@ -86,8 +86,8 @@ Do **not** deploy Mainnet until Pi Business KYB, Pi Developer Portal Mainnet rev
   npm run d1:migrate:mainnet:check
   npm run worker:dry-run:mainnet
   # Only when explicitly approved for Mainnet database & Worker launch:
-  MAINNET_MIGRATE_APPROVED=true npm run d1:migrate:mainnet:remote
-  MAINNET_DEPLOY_APPROVED=true npm run deploy:mainnet
+  MAINNET_MIGRATE_APPROVED=true MAINNET_READINESS_VERIFIED=true npm run d1:migrate:mainnet:remote
+  MAINNET_DEPLOY_APPROVED=true MAINNET_WORKER_SECRETS_PROVISIONED=true npm run deploy:mainnet
   ```
 
 ---
