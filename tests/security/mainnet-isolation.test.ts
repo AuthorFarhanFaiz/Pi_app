@@ -196,10 +196,14 @@ describe('Isolated Mainnet Production Configuration & Safeguards', () => {
     expect(unapprovedLive.errors.some((e) => e.includes('MAINNET_WORKER_SECRETS_PROVISIONED'))).toBe(true);
     expect(unapprovedLive.errors.some((e) => e.includes('CLOUDFLARE_API_TOKEN'))).toBe(true);
     expect(unapprovedLive.errors.some((e) => e.includes('CLOUDFLARE_ACCOUNT_ID'))).toBe(true);
-    expect(unapprovedLive.errors.some((e) => e.includes('PI_APP_ID'))).toBe(true);
+    expect(unapprovedLive.extracted.PI_APP_ID).toBe('trade-connect-pi-zq2q');
 
     // Rejects live deploy if PI_APP_ID is still placeholder or Testnet App ID, even when approvals & tokens exist
-    const liveWithPlaceholderAppId = validateMainnetWranglerConfig(mainnetToml, {
+    const placeholderMainnetToml = mainnetToml.replace(
+      'trade-connect-pi-zq2q',
+      '<MAINNET_PI_DEVELOPER_PORTAL_APP_ID>'
+    );
+    const liveWithPlaceholderAppId = validateMainnetWranglerConfig(placeholderMainnetToml, {
       dryRun: false,
       env: {
         ...VALID_CLOUDFLARE_ENV,
@@ -210,13 +214,10 @@ describe('Isolated Mainnet Production Configuration & Safeguards', () => {
     expect(liveWithPlaceholderAppId.valid).toBe(false);
     expect(liveWithPlaceholderAppId.errors.some((e) => e.includes('PI_APP_ID'))).toBe(true);
 
-    const validLiveMainnetToml = mainnetToml.replace(
-      '<MAINNET_PI_DEVELOPER_PORTAL_APP_ID>',
-      'trade-connect-pi-mainnet'
-    );
+    const validLiveMainnetToml = mainnetToml;
 
     const liveWithTestnetAppId = validateMainnetWranglerConfig(
-      mainnetToml.replace('<MAINNET_PI_DEVELOPER_PORTAL_APP_ID>', TESTNET_PI_APP_ID),
+      mainnetToml.replace('trade-connect-pi-zq2q', TESTNET_PI_APP_ID),
       {
         dryRun: false,
         env: {
