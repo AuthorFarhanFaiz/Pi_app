@@ -272,6 +272,8 @@ export function AdminDashboardPage({
   const merchants = asArray<Record<string, unknown>>(data?.merchants);
   const riskAlerts = asArray<Record<string, unknown>>(data?.riskAlerts);
   const disputes = asArray<Record<string, unknown>>(data?.disputes);
+  const syncJobs = asArray<Record<string, unknown>>(data?.syncJobs);
+  const returnRequests = asArray<Record<string, unknown>>(data?.returnRequests);
   const auditLogs =
     auditLogsState.length > 0 ? auditLogsState : asArray<AuditLogEntry>(data?.auditLogs);
   const settings = asArray<Record<string, unknown>>(data?.systemSettings);
@@ -929,6 +931,94 @@ export function AdminDashboardPage({
                             Mark Resolved
                           </Button>
                         )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </Card>
+
+              <Card className="space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h2 className="font-display text-lg font-semibold text-ink">
+                      Merchant Inventory Sync Jobs
+                    </h2>
+                    <p className="text-xs text-ink-2">
+                      Recent external catalog imports, delta syncs, and bounded retry statuses.
+                    </p>
+                  </div>
+                  <StatusText tone="neutral">{formatInteger(syncJobs.length)} recent</StatusText>
+                </div>
+                {syncJobs.length === 0 ? (
+                  <p className="text-xs text-ink-muted">No connector sync jobs recorded yet.</p>
+                ) : (
+                  <div className="divide-y divide-subtle text-xs max-h-72 overflow-y-auto">
+                    {syncJobs.slice(0, 20).map((job) => (
+                      <div key={String(job.id)} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                        <div className="min-w-0">
+                          <div className="font-medium text-ink truncate">
+                            {String(job.store_name || job.business_name || job.store_id)} · {humanizeStatus(job.sync_type)}
+                          </div>
+                          <div className="font-mono text-[11px] text-ink-muted">
+                            Created {String(job.items_created ?? 0)} · Updated {String(job.items_updated ?? 0)} · Skipped{' '}
+                            {String(job.items_skipped ?? 0)} · Failed {String(job.items_failed ?? 0)}
+                          </div>
+                        </div>
+                        <StatusText
+                          tone={
+                            job.status === 'SUCCEEDED'
+                              ? 'good'
+                              : job.status === 'FAILED'
+                                ? 'bad'
+                                : 'warn'
+                          }
+                        >
+                          {humanizeStatus(job.status)}
+                        </StatusText>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </Card>
+
+              <Card className="space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h2 className="font-display text-lg font-semibold text-ink">
+                      Buyer Return Requests (RMA)
+                    </h2>
+                    <p className="text-xs text-ink-2">
+                      Platform-wide buyer returns and Pi refund linkage state.
+                    </p>
+                  </div>
+                  <StatusText tone="neutral">{formatInteger(returnRequests.length)} recent</StatusText>
+                </div>
+                {returnRequests.length === 0 ? (
+                  <p className="text-xs text-ink-muted">No buyer return requests recorded yet.</p>
+                ) : (
+                  <div className="divide-y divide-subtle text-xs max-h-72 overflow-y-auto">
+                    {returnRequests.slice(0, 20).map((ret) => (
+                      <div key={String(ret.id)} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                        <div className="min-w-0">
+                          <div className="font-mono text-ink">
+                            <PrivacyMask>{String(ret.order_reference || ret.order_id)}</PrivacyMask> ·{' '}
+                            {humanizeStatus(ret.reason_category)}
+                          </div>
+                          <div className="text-[11px] text-ink-muted truncate">
+                            {String(ret.business_name || '')} · {String(ret.description || '')}
+                          </div>
+                        </div>
+                        <StatusText
+                          tone={
+                            ret.status === 'REJECTED'
+                              ? 'bad'
+                              : ret.status === 'APPROVED' || ret.status === 'RETURNED' || ret.status === 'REFUND_LINKED'
+                                ? 'good'
+                                : 'warn'
+                          }
+                        >
+                          {humanizeStatus(ret.status)}
+                        </StatusText>
                       </div>
                     ))}
                   </div>

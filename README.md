@@ -1,32 +1,40 @@
 # TRADE CONNECT PI
 
-**Global Buyer–Seller Commerce & Pi Payment Integration Network (Cloudflare Workers + D1)**
+**Merchant-First Global Commerce & Pi Payment Integration Platform (Cloudflare Workers + D1)**
 
-- Repository: `https://github.com/AuthorFarhanFaiz/Pi_app`
-- Testnet URL: `https://testnet.pi-trade-connect.site/`
-- Pi App Slug: `trade-connect-pi-bcay`
+- **GitHub Repository**: `https://github.com/AuthorFarhanFaiz/Pi_app`
+- **Production Domain Target**: `https://pi-trade-connect.site` (Mainnet deployment pending Pi Developer Portal approval & Business KYB)
+- **Active Testnet Deployment**: `https://testnet.pi-trade-connect.site` (`PI_NETWORK_MODE = "testnet_live"`, `PI_APP_ID = "trade-connect-pi-bcay"`)
+- **Cloudflare Worker**: `pi-app`
 
 ---
 
 ## Overview
 
-**TRADE CONNECT PI** connects shoppers, independent businesses, WooCommerce stores, and service providers using authorized Pi Network checkout flows on unified Cloudflare edge infrastructure.
+**TRADE CONNECT PI** connects merchants, existing WooCommerce/Shopify/API stores, independent sellers, and Pi Network buyers into a unified in-app commerce workflow without forcing customers out to external store checkouts:
 
-### Core Modules
-- **Frontend SPA (`src/`)**: Modular React + TypeScript + Tailwind CSS storefront with a dual **Light Paper (default) + Dark Obsidian** theme toggle (`ptc_theme`), shopper wallet/orders portal, 9-section Merchant Studio, tabbed Admin Control Panel, mobile bottom navigation (`MobileBottomNav`), Privacy Mode masking, WebAuthn biometric passkey login/step-up with Pi Browser fallback guidance, and QR scanning.
-- **Edge Backend API (`apps/worker/`)**: TypeScript + Hono REST API (`/api/v1/*`) on Cloudflare Workers with Cloudflare D1 (`DB`, isolated `pi-app-preview-db` preview binding), optional KV rate-limiting/caching (`KV_STORE`), optional R2 deliverable storage (`STORAGE_BUCKET`), Cron maintenance triggers (`scheduled()`), and Queue webhook retries (`queue()`).
-- **Express Local Parity API (`apps/api/`)**: Node + Express + better-sqlite3 mirror implementing matching auth, password reset, AES-256-GCM 2FA/recovery, WebAuthn, Pi OAuth, commerce, and settlement invariants.
-- **Database Schema (`database/d1/migrations/` & `database/migrations/`)**: Versioned SQL migrations (`0001..0012_*.sql`) using exact integer stroops + `decimal.js`, nullable Pi OAuth buyer identity, `password_reset_tokens`, encrypted TOTP secrets (`mfa_pending_secret`, `mfa_last_used_step`, `mfa_recovery_codes_json`), `pi_linked_at`, foreign keys, single-Super-Admin uniqueness enforcement, duplicate ledger guards, crash-safe payment settlement tracking, `seller_payouts` non-custodial ledger, AI conversation history, and immutable `audit_logs` hash-chain triggers.
-- **TRADE CONNECT AI (`packages/ai-core/`, `/api/v1/ai/*`)**: Strictly read-only, role-aware, provider-independent AI commerce intelligence assistant with 10 verified platform knowledge domains, bounded input length guards, outbound secret redaction, user-owned D1 conversation history, and server-side Gemini / OpenAI-compatible gateway.
-- **WooCommerce Gateway Plugin (`integrations/woocommerce/`)**: Independently installable WordPress/WooCommerce payment plugin (`v1.0.1`) with HPOS & Checkout Blocks compatibility and live Pi SDK promise/metadata/cancel/reconcile support.
-- **Pi Payment Core (`packages/payment-core/`)**: Official Pi Platform API v2 (`https://api.minepi.com/v2`) 3-phase lifecycle (`PENDING -> APPROVED -> COMPLETED`), live DTO validation, linked `users.pi_uid` enforcement, atomic inventory & payment settlement guards, commission engine, and strict state machine.
-- **Security & Risk Engine (`apps/worker/src/crypto.ts`, `packages/security/`)**: Web Crypto `PBKDF2-SHA256` (with legacy Node `scrypt` verification), AES-256-GCM credential & MFA encryption (`v1.`), HMAC guest checkout tokens (`X-Guest-Checkout-Token`), WebAuthn biometric passkeys, TOTP 2FA with step-replay guard & 10 single-use CSPRNG hashed recovery codes, Super Admin step-up governance (`author.farhanfaiz@gmail.com`), CSRF protection, RBAC, URL scheme validation, and transaction risk gating.
+```text
+Existing Merchant Store (WooCommerce / Shopify / Custom API / CSV / Manual)
+  -> MerchantConnector & Synchronization Engine (Import, Delta Webhooks, Retries)
+  -> Unified In-App Catalog (SKU, Variants, Attributes, Stock Status)
+  -> Persistent In-App Shopping Cart & Multi-Merchant Checkout (Atomic Stock Holds)
+  -> Server-Verified Pi SDK v2 3-Phase Payment (Approve -> Complete -> Reconcile)
+  -> Seller Settlement Ledger & Order Lifecycle (Shipments, Tracking, Returns, Refund Tracking)
+```
+
+### Core Platform Modules
+- **Frontend SPA (`src/`)**: Mobile-first React + TypeScript + Tailwind CSS storefront with Light Paper (default) + Dark Obsidian theme (`ptc_theme`), unified catalog search/category/availability filters, variant selector, slide-over `CartDrawer` (`CartProvider`), sequential multi-merchant checkout queue, buyer order tracking timeline & return request modal, 9-section Merchant Studio (including CSV dry-run/bulk importer, storefront connector sync/retry console, order lifecycle/shipment editor, and return/RMA decisions), and tabbed Admin Control Panel.
+- **Cloudflare Workers Edge API (`apps/worker/src/`)**: TypeScript + Hono REST API (`/api/v1/*`) backed by Cloudflare D1 (`DB`, isolated `pi-app-preview-db` preview binding), optional KV (`KV_STORE`), optional R2 (`STORAGE_BUCKET`), Cron maintenance triggers (`scheduled()`, including stale payment expiry and expired inventory reservation release), and Queue consumer (`queue()`).
+- **Express Local Parity API (`apps/api/src/`)**: Node + Express + `better-sqlite3` mirror preserving full API and transactional parity on port `3000` (`server.ts`).
+- **Database Schema (`database/d1/migrations/` & `database/migrations/`)**: Versioned SQL migrations `0001..0013_*.sql` with integer stroops financial precision (`1 Pi = 10,000,000 stroops`), `shopping_carts`, `cart_items`, `inventory_reservations`, `merchant_store_connectors`, `synchronization_jobs`, `order_shipments`, `order_timeline_events`, `return_requests`, `seller_payouts`, and immutable `audit_logs` triggers.
+- **Shared Commerce & Lifecycle Core (`packages/shared/src/`, `packages/payment-core/`)**: Standardized `MerchantConnector` adapters (`WooCommerceConnector`, `ShopifyConnector`, `CustomApiOrFeedConnector`), SSRF target guard, CSV parser, validated 19-stage `OrderLifecycleStage` state machine, decimal-safe stroops math (`decimal.js`), commission engine, and 3-phase Pi payment state machine.
+- **Security & Risk Engine (`apps/worker/src/crypto.ts`, `packages/security/`)**: Web Crypto `PBKDF2-SHA256` (+ legacy `scrypt` verification), AES-256-GCM credential/secret encryption (`v1.`), HMAC-signed webhooks (`X-PTC-Timestamp`, `X-PTC-Signature`), WebAuthn passkeys, TOTP 2FA with replay protection & recovery codes, CSRF, RBAC, and risk scoring.
 
 ---
 
 ## Quick Start
 
-### Local Development Preview
+### Local Development
 ```bash
 npm install
 cp .env.example .env
@@ -35,10 +43,8 @@ npm run dev
 ```
 Open `http://localhost:3000`.
 
-### Full Quality & Cloudflare Verification
+### Quality & Verification Commands
 ```bash
-npm ci --dry-run
-npm run d1:migrate:local
 npm run lint
 npm test
 npm run security:scan
@@ -49,25 +55,22 @@ npm run worker:dry-run
 
 ---
 
-## Documentation
-- [Pi Ecosystem Submission Package](docs/PI_ECOSYSTEM_SUBMISSION_PACKAGE.md)
-- [Testnet Submission Readiness](docs/TESTNET_SUBMISSION_READINESS.md)
-- [Acquisition Package Index (20-Item Data Room)](docs/acquisition/ACQUISITION_PACKAGE_INDEX.md)
-- [Acquire.com Listing Draft & Valuation Report](docs/acquisition/ACQUIRE_COM_LISTING_AND_VALUATION.md)
-- [Buyer Handover & Ownership Transfer Manual](docs/acquisition/OWNERSHIP_AND_BUYER_HANDOVER_MANUAL.md)
-- [TRADE CONNECT AI Architecture](docs/TRADE_CONNECT_AI_ARCHITECTURE.md)
-- [User Overview Guide](docs/USER_GUIDE.md)
-- [Buyer (Shopper) Guide](docs/BUYER_GUIDE.md)
-- [Merchant (Seller) Guide](docs/MERCHANT_GUIDE.md)
-- [Administrator Guide](docs/ADMIN_GUIDE.md)
-- [Design System](docs/DESIGN_SYSTEM.md)
-- [Feature Inventory](docs/FEATURE_INVENTORY.md)
-- [Known Limitations](docs/KNOWN_LIMITATIONS.md)
-- [Deployment Guide](docs/DEPLOYMENT.md)
-- [Backup and Recovery](docs/BACKUP_AND_RECOVERY.md)
-- [Environment Variables](docs/ENVIRONMENT_VARIABLES.md)
-- [API Reference](docs/API_REFERENCE.md)
+## Documentation Suite
+1. [Project Overview (README.md)](README.md)
+2. [System Architecture](docs/ARCHITECTURE.md)
+3. [Pi Network Integration](docs/PI_INTEGRATION.md) (and [Pi Testnet Onboarding Details](docs/PI_NETWORK_INTEGRATION.md))
+4. [Merchant Integration Architecture](docs/MERCHANT_INTEGRATION.md)
+5. [Inventory Synchronization](docs/INVENTORY_SYNC.md)
+6. [Order Lifecycle & Returns](docs/ORDER_LIFECYCLE.md)
+7. [Security Policy & Controls](SECURITY.md)
+8. [Deployment & Environments](docs/DEPLOYMENT.md)
+9. [Testing & Verification](docs/TESTING.md)
+10. [Pi Next Hackathon Compliance](docs/HACKATHON_COMPLIANCE.md)
+11. [External Blockers & Dependencies](docs/BLOCKERS.md)
+12. [Release Notes](docs/RELEASE_NOTES.md)
+
+Additional reference docs: [Known Limitations](docs/KNOWN_LIMITATIONS.md), [Testnet Submission Readiness](docs/TESTNET_SUBMISSION_READINESS.md), [API Reference](docs/API_REFERENCE.md), [Database Schema](docs/DATABASE_SCHEMA.md).
 
 ## License
-- **Core Platform, Frontend, & SDKs**: Apache License 2.0 (`LICENSE`)
+- **Core Platform, Frontend & SDKs**: Apache License 2.0 (`LICENSE`)
 - **WooCommerce Plugin (`integrations/woocommerce/`)**: GPL-3.0-or-later (`integrations/woocommerce/LICENSE.txt`)

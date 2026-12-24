@@ -1,11 +1,12 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { AiContextDrawer } from './components/AiContextDrawer';
+import { CartDrawer } from './components/CartDrawer';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { Footer } from './components/Footer';
 import { IdleSessionManager, type IdlePolicy } from './components/IdleSessionManager';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import { Navbar } from './components/Navbar';
-import { LoadingGrid } from './components/ui';
+import { Button, LoadingGrid } from './components/ui';
 import {
   apiRequest,
   onAuthInvalidation,
@@ -15,6 +16,7 @@ import {
   type PageRoute,
 } from './lib/api';
 import { AiAssistantProvider } from './lib/ai-assistant';
+import { CartProvider, type CartCheckoutOrderResult } from './lib/cart';
 import { PrivacyProvider } from './lib/privacy';
 import { ThemeProvider } from './lib/theme';
 import { getRouteTitle, parsePathToRoute, routeToPath } from './lib/router';
@@ -100,6 +102,7 @@ export default function App() {
     }
   });
   const [receipt, setReceipt] = useState<ReceiptState | null>(null);
+  const [checkoutQueue, setCheckoutQueue] = useState<ActiveOrderState[]>([]);
   const [idlePolicy, setIdlePolicy] = useState<IdlePolicy>({
     timeoutSeconds: 900,
     warningSeconds: 60,
@@ -255,27 +258,70 @@ export default function App() {
     });
   }, [navigate]);
 
+  const handleOrdersCreated = useCallback(
+    (orders: CartCheckoutOrderResult[]) => {
+      if (!orders.length) return;
+      const [first, ...rest] = orders;
+      setActiveOrder(first as ActiveOrderState);
+      setCheckoutQueue(rest as ActiveOrderState[]);
+      navigate('checkout');
+    },
+    [navigate, setActiveOrder]
+  );
+
+  const handleAdvanceQueuedOrder = useCallback(() => {
+    if (checkoutQueue.length === 0) return;
+    const [next, ...rest] = checkoutQueue;
+    setActiveOrder(next);
+    setCheckoutQueue(rest);
+    navigate('checkout');
+  }, [checkoutQueue, navigate, setActiveOrder]);
+
   return (
     <ThemeProvider>
       <PrivacyProvider>
-        <AiAssistantProvider user={user} currentPage={currentPage}>
-          <div className="flex min-h-screen flex-col bg-canvas text-ink">
-            <Navbar currentPage={currentPage} onNavigate={navigate} user={user} />
+        <CartProvider userId={user?.id}>
+          <AiAssistantProvider user={user} currentPage={currentPage}>
+            <div className="flex min-h-screen flex-col bg-canvas text-ink">
+              <Navbar currentPage={currentPage} onNavigate={navigate} user={user} />
 
-            <IdleSessionManager
-              user={user}
-              serverPolicy={idlePolicy}
-              onIdleLogout={handleIdleLogout}
-              onManualLogout={handleManualLogout}
-            />
+              <IdleSessionManager
+                user={user}
+                serverPolicy={idlePolicy}
+                onIdleLogout={handleIdleLogout}
+                onManualLogout={handleManualLogout}
+              />
 
-            <main className="flex-1">
-              <ErrorBoundary
-                key={`${currentPage}:${routeSubTab || ''}`}
-                fallbackTitle="This page encountered a display error"
-                onResetHome={() => navigate('home')}
-              >
-                <Suspense fallback={<RouteLoadingFallback />}>
+              <main className="flex-1">
+                {checkoutQueue.length > 0 && currentPage !== 'checkout' && (
+                  <div className="border-b border-accent/35 bg-accent-soft px-4 py-3">
+                    <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 text-xs">
+                      <span className="font-medium text-ink">
+                        You have <strong>{checkoutQueue.length}</strong> remaining merchant order
+                        {checkoutQueue.length === 1 ? '' : 's'} queued from your multi-merchant cart checkout.
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <Button type="button" size="sm" onClick={handleAdvanceQueuedOrder}>
+                          Continue Next Merchant Payment
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => setCheckoutQueue([])}
+                        >
+                          Dismiss
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+                <ErrorBoundary
+                  key={`${currentPage}:${routeSubTab || ''}`}
+                  fallbackTitle="This page encountered a display error"
+                  onResetHome={() => navigate('home')}
+                >
+                  <Suspense fallback={<RouteLoadingFallback />}>
                   {currentPage === 'home' && <HomePage onNavigate={navigate} />}
                   {currentPage === 'explore' && <ExplorePage user={user} onNavigate={navigate} />}
                   {currentPage === 'how-it-works' && <HowItWorksPage onNavigate={navigate} />}
@@ -318,7 +364,15 @@ export default function App() {
                       order={activeOrder}
                       onNavigate={navigate}
                       onReceiptReady={handleReceiptReady}
-                      onOrderCancelled={() => setActiveOrder(null)}
+                      onOrderCancelled={() => {
+                        if (checkoutQueue.length > 0) {
+                          const [next, ...rest] = checkoutQueue;
+                          setActiveOrder(next);
+                          setCheckoutQueue(rest);
+                        } else {
+                          setActiveOrder(null);
+                        }
+                      }}
                     />
                   )}
                   {currentPage === 'confirmation' && (
@@ -367,10 +421,16 @@ export default function App() {
             </main>
 
             <Footer onNavigate={navigate} />
+            <CartDrawer
+              user={user}
+              onNavigate={navigate}
+              onOrdersCreated={handleOrdersCreated}
+            />
             <AiContextDrawer currentPage={currentPage} user={user} onNavigate={navigate} />
             <MobileBottomNav currentPage={currentPage} user={user} onNavigate={navigate} />
           </div>
-        </AiAssistantProvider>
+          </AiAssistantProvider>
+        </CartProvider>
       </PrivacyProvider>
     </ThemeProvider>
   );

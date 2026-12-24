@@ -1,6 +1,7 @@
 
-import { Menu, UserCircle2, X } from 'lucide-react';
+import { Menu, ShoppingBag, UserCircle2, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { useCart } from '../lib/cart';
 import { PrivacyModeToggle } from '../lib/privacy';
 import { ThemeToggle } from '../lib/theme';
 import type { AuthUser, PageRoute } from '../lib/api';
@@ -13,6 +14,7 @@ interface NavbarProps {
 
 export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const { cart, setDrawerOpen: setCartDrawerOpen } = useCart();
 
   const isAdmin = user?.role === 'ADMIN' || user?.role === 'SUPER_ADMIN';
   const isMerchant = user?.role === 'MERCHANT';
@@ -100,6 +102,21 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
         </nav>
 
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setCartDrawerOpen(true)}
+            aria-label={`Open shopping cart (${cart.itemCount} items)`}
+            className="relative inline-flex min-h-[38px] min-w-[38px] items-center justify-center gap-1.5 rounded-md border border-strong bg-surface px-2.5 py-1.5 text-xs font-medium text-ink-2 hover:border-accent hover:text-ink transition-colors cursor-pointer shrink-0"
+          >
+            <ShoppingBag className="h-4 w-4 text-accent" aria-hidden="true" />
+            <span className="hidden sm:inline">Cart</span>
+            {cart.itemCount > 0 && (
+              <span className="inline-flex min-w-[1.25rem] items-center justify-center rounded-sm bg-accent-fill px-1 py-0.5 font-mono text-[10px] font-bold leading-none text-[#0B0D12]">
+                {cart.itemCount}
+              </span>
+            )}
+          </button>
+
           <ThemeToggle compact />
 
           {user ? (

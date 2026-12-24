@@ -13,18 +13,23 @@ import {
   Package,
   QrCode,
   RefreshCw,
+  RotateCcw,
   Search,
   Send,
   ShieldCheck,
   Star,
   Store,
   Trash2,
+  Truck,
+  Upload,
   Webhook,
 } from 'lucide-react';
 import {
   startAuthentication,
   startRegistration,
 } from '@simplewebauthn/browser';
+import { getAllowedMerchantNextStages, STAGE_LABELS } from '../../packages/shared/src/order-lifecycle';
+import { OrderLifecycleStage } from '../../packages/shared/src/types';
 import {
   buildPiBlockExplorerTxUrl,
   getPiNetworkDisplayLabel,
@@ -87,6 +92,9 @@ interface MerchantListingSummary {
   delivery_days?: number;
   image_url?: string | null;
   is_active?: number;
+  sku?: string | null;
+  source_type?: string | null;
+  availability_status?: string | null;
 }
 
 function downloadMerchantRecoveryCodes(codes: string[], merchantName: string) {
@@ -277,13 +285,54 @@ export function MerchantDashboardPage({
   const [selectedOrderDetail, setSelectedOrderDetail] = useState<Record<string, unknown> | null>(null);
   const [payoutBusyId, setPayoutBusyId] = useState('');
 
+  // Inventory Sync, CSV Import, Lifecycle & Returns
+  const [syncJobs, setSyncJobs] = useState<Array<Record<string, unknown>>>([]);
+  const [merchantReturns, setMerchantReturns] = useState<Array<Record<string, unknown>>>([]);
+  const [csvStoreId, setCsvStoreId] = useState('');
+  const [csvContent, setCsvContent] = useState(
+    'sku,title,description,price_pi,stock,category_slug\nPI-WATCH-01,Pi Chronos Watch,Precision anodized Pi timepiece with 1-year warranty,45.00,15,electronics'
+  );
+  const [csvConflictMode, setCsvConflictMode] = useState<'UPDATE' | 'SKIP'>('UPDATE');
+  const [csvPreview, setCsvPreview] = useState<{
+    totalValid: number;
+    preview: Array<Record<string, unknown>>;
+    warnings: string[];
+  } | null>(null);
+  const [csvBusy, setCsvBusy] = useState(false);
+
+  const [selectedConnectorStoreId, setSelectedConnectorStoreId] = useState('');
+  const [connectorType, setConnectorType] = useState<'WOOCOMMERCE' | 'SHOPIFY' | 'CUSTOM_API' | 'CSV_FEED'>('WOOCOMMERCE');
+  const [connectorSyncMode, setConnectorSyncMode] = useState<'MANUAL' | 'WEBHOOK' | 'SCHEDULED'>('MANUAL');
+  const [connectorApiBaseUrl, setConnectorApiBaseUrl] = useState('');
+  const [connectorApiKey, setConnectorApiKey] = useState('');
+  const [connectorApiSecret, setConnectorApiSecret] = useState('');
+  const [connectorAccessToken, setConnectorAccessToken] = useState('');
+  const [connectorInfo, setConnectorInfo] = useState<Record<string, unknown> | null>(null);
+  const [newConnectorWebhookSecret, setNewConnectorWebhookSecret] = useState('');
+  const [connectorBusy, setConnectorBusy] = useState(false);
+  const [syncType, setSyncType] = useState<'FULL_IMPORT' | 'INVENTORY_SYNC' | 'PRICE_SYNC'>('INVENTORY_SYNC');
+  const [syncConflictMode, setSyncConflictMode] = useState<'UPDATE' | 'SKIP'>('UPDATE');
+  const [retryingJobId, setRetryingJobId] = useState('');
+
+  const [lifecycleModalOrder, setLifecycleModalOrder] = useState<Record<string, unknown> | null>(null);
+  const [lifecycleStageInput, setLifecycleStageInput] = useState<OrderLifecycleStage>(OrderLifecycleStage.CONFIRMED);
+  const [shipmentCarrier, setShipmentCarrier] = useState('');
+  const [shipmentTrackingNumber, setShipmentTrackingNumber] = useState('');
+  const [shipmentTrackingUrl, setShipmentTrackingUrl] = useState('');
+  const [shipmentEta, setShipmentEta] = useState('');
+  const [shipmentNotes, setShipmentNotes] = useState('');
+  const [lifecycleBusy, setLifecycleBusy] = useState(false);
+
+  const [returnNotes, setReturnNotes] = useState<Record<string, string>>({});
+  const [returnBusyId, setReturnBusyId] = useState('');
+
   useEffect(() => {
     void detectWebAuthnCapabilities().then(setWebauthnCaps);
   }, []);
 
   const loadDashboard = async () => {
     try {
-      const [res, sessRes, waRes, catRes, listRes] = await Promise.all([
+      const [res, sessRes, waRes, catRes, listRes, jobsRes, retRes] = await Promise.all([
         apiRequest<Record<string, unknown>>('/api/v1/merchants/dashboard'),
         apiRequest<{ sessions?: ActiveSessionItem[] }>('/api/v1/auth/sessions').catch(() => ({ sessions: [] })),
         apiRequest<{ credentials?: WebAuthnCredentialItem[]; stepUpActive?: boolean }>('/api/v1/auth/webauthn/credentials').catch(() => ({
@@ -295,6 +344,8 @@ export function MerchantDashboardPage({
           products: [],
           services: [],
         })),
+        apiRequest<{ jobs?: Array<Record<string, unknown>> }>('/api/v1/merchants/sync-jobs').catch(() => ({ jobs: [] })),
+        apiRequest<{ returns?: Array<Record<string, unknown>> }>('/api/v1/merchants/returns').catch(() => ({ returns: [] })),
       ]);
       setData(res);
       setSessions(asArray<ActiveSessionItem>(sessRes.sessions));
@@ -314,6 +365,16 @@ export function MerchantDashboardPage({
         ...asArray<MerchantListingSummary>(listRes.products),
         ...asArray<MerchantListingSummary>(listRes.services),
       ]);
+      setSyncJobs(asArray<Record<string, unknown>>(jobsRes.jobs));
+      setMerchantReturns(asArray<Record<string, unknown>>(retRes.returns));
+
+      const loadedStores = asArray<Record<string, unknown>>(res.stores);
+      if (loadedStores.length > 0) {
+        const firstId = String(loadedStores[0].id);
+        setCsvStoreId((prev) => prev || firstId);
+        setSelectedConnectorStoreId((prev) => prev || firstId);
+      }
+
       setProfSupportEmail((prev) => prev || String(m.support_email || ''));
       setProfWebsiteUrl((prev) => prev || String(m.website_url || ''));
       setProfWalletPublic((prev) => prev || String(m.pi_app_wallet_public || ''));
@@ -326,6 +387,30 @@ export function MerchantDashboardPage({
       setError(formatUserError(e, 'Unable to load your merchant workspace.'));
     }
   };
+
+  useEffect(() => {
+    if (!selectedConnectorStoreId) return;
+    apiRequest<{ connector: Record<string, unknown> | null }>(
+      `/api/v1/merchants/stores/${encodeURIComponent(selectedConnectorStoreId)}/connector`
+    )
+      .then((res) => {
+        setConnectorInfo(res.connector);
+        if (res.connector) {
+          const ct = String(res.connector.connectorType || 'WOOCOMMERCE');
+          if (ct === 'WOOCOMMERCE' || ct === 'SHOPIFY' || ct === 'CUSTOM_API' || ct === 'CSV_FEED') {
+            setConnectorType(ct);
+          }
+          const sm = String(res.connector.syncMode || 'MANUAL');
+          if (sm === 'MANUAL' || sm === 'WEBHOOK' || sm === 'SCHEDULED') {
+            setConnectorSyncMode(sm);
+          }
+          setConnectorApiBaseUrl(String(res.connector.apiBaseUrl || ''));
+        }
+      })
+      .catch(() => {
+        setConnectorInfo(null);
+      });
+  }, [selectedConnectorStoreId]);
 
   useEffect(() => {
     if (user && (user.role === 'MERCHANT' || user.role === 'ADMIN' || user.role === 'SUPER_ADMIN')) {
@@ -1216,6 +1301,245 @@ export function MerchantDashboardPage({
     }
   };
 
+  const handleCsvImport = async (dryRun: boolean) => {
+    if (!csvStoreId) {
+      setError('Connect a storefront under the Storefronts tab before importing CSV catalog items.');
+      return;
+    }
+    setCsvBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await apiRequest<{
+        dryRun?: boolean;
+        totalValid?: number;
+        preview?: Array<Record<string, unknown>>;
+        warnings?: string[];
+        itemsCreated?: number;
+        itemsUpdated?: number;
+        itemsSkipped?: number;
+        itemsFailed?: number;
+      }>(`/api/v1/merchants/stores/${encodeURIComponent(csvStoreId)}/import-csv`, {
+        method: 'POST',
+        body: JSON.stringify({
+          csvContent,
+          conflictMode: csvConflictMode,
+          dryRun,
+        }),
+      });
+      if (dryRun) {
+        setCsvPreview({
+          totalValid: Number(res.totalValid || 0),
+          preview: asArray<Record<string, unknown>>(res.preview),
+          warnings: asArray<string>(res.warnings),
+        });
+        setNotice(`Dry-run validated ${res.totalValid ?? 0} product row(s).`);
+      } else {
+        setCsvPreview(null);
+        setNotice(
+          `CSV import complete: ${res.itemsCreated ?? 0} created, ${res.itemsUpdated ?? 0} updated, ${res.itemsSkipped ?? 0} skipped.`
+        );
+        await loadDashboard();
+      }
+    } catch (e) {
+      setError(formatUserError(e));
+    } finally {
+      setCsvBusy(false);
+    }
+  };
+
+  const handleSaveConnector = async (rotateWebhookSecret = false) => {
+    if (!selectedConnectorStoreId) return;
+    setConnectorBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await apiRequest<{
+        connectorId: string;
+        webhookSecret?: string | null;
+      }>(`/api/v1/merchants/stores/${encodeURIComponent(selectedConnectorStoreId)}/connector`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          connectorType,
+          syncMode: connectorSyncMode,
+          apiBaseUrl: connectorApiBaseUrl.trim() || undefined,
+          apiKey: connectorApiKey.trim() || undefined,
+          apiSecret: connectorApiSecret.trim() || undefined,
+          accessToken: connectorAccessToken.trim() || undefined,
+          rotateWebhookSecret,
+        }),
+      });
+      if (res.webhookSecret) {
+        setNewConnectorWebhookSecret(res.webhookSecret);
+      }
+      setConnectorApiKey('');
+      setConnectorApiSecret('');
+      setConnectorAccessToken('');
+      setNotice(
+        rotateWebhookSecret
+          ? 'Connector webhook HMAC secret rotated. Save the new secret shown below.'
+          : 'Storefront connector configuration saved securely.'
+      );
+      const refreshed = await apiRequest<{ connector: Record<string, unknown> | null }>(
+        `/api/v1/merchants/stores/${encodeURIComponent(selectedConnectorStoreId)}/connector`
+      );
+      setConnectorInfo(refreshed.connector);
+    } catch (e) {
+      setError(formatUserError(e));
+    } finally {
+      setConnectorBusy(false);
+    }
+  };
+
+  const handleAuthenticateConnector = async () => {
+    if (!selectedConnectorStoreId) return;
+    setConnectorBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await apiRequest<{ authenticated: boolean; message: string }>(
+        `/api/v1/merchants/stores/${encodeURIComponent(selectedConnectorStoreId)}/authenticate`,
+        { method: 'POST', body: JSON.stringify({}) }
+      );
+      if (res.authenticated) {
+        setNotice(res.message || 'Connector credentials verified.');
+      } else {
+        setError(res.message || 'Connector authentication failed.');
+      }
+    } catch (e) {
+      setError(formatUserError(e));
+    } finally {
+      setConnectorBusy(false);
+    }
+  };
+
+  const handleTriggerStoreSync = async () => {
+    if (!selectedConnectorStoreId) return;
+    setConnectorBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await apiRequest<{
+        status: string;
+        itemsCreated: number;
+        itemsUpdated: number;
+        itemsSkipped: number;
+        itemsFailed: number;
+      }>(`/api/v1/merchants/stores/${encodeURIComponent(selectedConnectorStoreId)}/sync`, {
+        method: 'POST',
+        body: JSON.stringify({
+          syncType,
+          conflictMode: syncConflictMode,
+        }),
+      });
+      setNotice(
+        `Sync ${res.status}: ${res.itemsCreated} created, ${res.itemsUpdated} updated, ${res.itemsSkipped} skipped, ${res.itemsFailed} failed.`
+      );
+      await loadDashboard();
+    } catch (e) {
+      setError(formatUserError(e));
+    } finally {
+      setConnectorBusy(false);
+    }
+  };
+
+  const handleRetrySyncJob = async (jobId: string) => {
+    setRetryingJobId(jobId);
+    setError('');
+    setNotice('');
+    try {
+      const res = await apiRequest<{ retryCount: number; status: string }>(
+        `/api/v1/merchants/sync-jobs/${encodeURIComponent(jobId)}/retry`,
+        { method: 'POST', body: JSON.stringify({}) }
+      );
+      setNotice(`Retry #${res.retryCount} finished with status ${res.status}.`);
+      await loadDashboard();
+    } catch (e) {
+      setError(formatUserError(e));
+    } finally {
+      setRetryingJobId('');
+    }
+  };
+
+  const openLifecycleModal = (order: Record<string, unknown>) => {
+    const current = String(order.lifecycle_stage || order.status || 'PAID') as OrderLifecycleStage;
+    const allowed = getAllowedMerchantNextStages(current);
+    setLifecycleModalOrder(order);
+    setLifecycleStageInput(allowed[0] || OrderLifecycleStage.CONFIRMED);
+    setShipmentCarrier(String(order.shipment_carrier || ''));
+    setShipmentTrackingNumber(String(order.tracking_number || ''));
+    setShipmentTrackingUrl(String(order.tracking_url || ''));
+    setShipmentEta('');
+    setShipmentNotes('');
+  };
+
+  const handleUpdateOrderLifecycle = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!lifecycleModalOrder) return;
+    setLifecycleBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const oid = String(lifecycleModalOrder.id);
+      const res = await apiRequest<{ lifecycleLabel: string }>(
+        `/api/v1/merchants/orders/${encodeURIComponent(oid)}/lifecycle`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({
+            lifecycleStage: lifecycleStageInput,
+            carrier: shipmentCarrier.trim() || undefined,
+            trackingNumber: shipmentTrackingNumber.trim() || undefined,
+            trackingUrl: shipmentTrackingUrl.trim() || undefined,
+            estimatedDeliveryAt: shipmentEta.trim() || undefined,
+            notes: shipmentNotes.trim() || undefined,
+          }),
+        }
+      );
+      setNotice(
+        `Order ${String(lifecycleModalOrder.order_reference)} updated to ${res.lifecycleLabel}.`
+      );
+      setLifecycleModalOrder(null);
+      await loadDashboard();
+    } catch (e) {
+      setError(formatUserError(e));
+    } finally {
+      setLifecycleBusy(false);
+    }
+  };
+
+  const handleReturnDecision = async (
+    returnId: string,
+    decision: 'APPROVE' | 'REJECT' | 'MARK_RETURNED' | 'LINK_REFUND',
+    createRefundRequest = false
+  ) => {
+    setReturnBusyId(returnId);
+    setError('');
+    setNotice('');
+    try {
+      const res = await apiRequest<{ status: string; refundId?: string | null }>(
+        `/api/v1/merchants/returns/${encodeURIComponent(returnId)}/decision`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            decision,
+            notes: (returnNotes[returnId] || '').trim() || undefined,
+            createRefundRequest,
+          }),
+        }
+      );
+      setNotice(
+        res.refundId
+          ? `Return updated to ${humanizeStatus(res.status)} and linked to Refund Request ${res.refundId.slice(0, 12)} (REFUND_PENDING until TXID settles).`
+          : `Return request updated to ${humanizeStatus(res.status)}.`
+      );
+      await loadDashboard();
+    } catch (e) {
+      setError(formatUserError(e));
+    } finally {
+      setReturnBusyId('');
+    }
+  };
+
   const handleCreateRecurringPlan = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
@@ -2095,8 +2419,12 @@ export function MerchantDashboardPage({
                                 <StatusText tone={isActive ? 'good' : 'warn'}>
                                   {isActive ? 'ACTIVE' : 'PAUSED'}
                                 </StatusText>
+                                {l.source_type && l.source_type !== 'MANUAL' && (
+                                  <span className="font-mono text-[10px] text-accent">[{l.source_type}]</span>
+                                )}
                               </div>
                               <div className="text-ink-2">
+                                {l.sku ? `SKU: ${l.sku} · ` : ''}
                                 {l.listingType === 'SERVICE' ? 'Service' : 'Product'} · {l.category_name || 'General'} ·{' '}
                                 {l.listingType === 'PRODUCT'
                                   ? `${formatInteger(l.quantity_available ?? 0)} in stock`
@@ -2248,6 +2576,129 @@ export function MerchantDashboardPage({
                   </div>
                 )}
               </div>
+
+              {/* CSV / Feed Bulk Importer */}
+              <div className="rounded-lg border border-subtle bg-surface p-6 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-subtle pb-3">
+                  <div className="flex items-center gap-2">
+                    <Upload className="h-4 w-4 text-accent" />
+                    <div>
+                      <h3 className="font-display text-base font-semibold text-ink">
+                        Bulk Catalog Import (CSV / Structured Feed)
+                      </h3>
+                      <p className="text-xs text-ink-2">
+                        Preview dry-run validation and import products with SKU conflict control (`UPDATE` or `SKIP`).
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                {stores.length === 0 ? (
+                  <AlertBanner
+                    variant="info"
+                    message="Connect a storefront under the Storefronts tab first so imported listings are scoped to a store."
+                  />
+                ) : (
+                  <div className="space-y-3">
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <label className="block space-y-1 text-xs text-ink-2">
+                        <span>Target Storefront</span>
+                        <select
+                          value={csvStoreId}
+                          onChange={(e) => setCsvStoreId(e.target.value)}
+                          className={inputClass}
+                        >
+                          {stores.map((s) => (
+                            <option key={String(s.id)} value={String(s.id)}>
+                              {String(s.store_name)} ({String(s.platform)})
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="block space-y-1 text-xs text-ink-2">
+                        <span>Duplicate SKU Conflict Mode</span>
+                        <select
+                          value={csvConflictMode}
+                          onChange={(e) => setCsvConflictMode(e.target.value as 'UPDATE' | 'SKIP')}
+                          className={inputClass}
+                        >
+                          <option value="UPDATE">UPDATE existing SKU prices &amp; stock</option>
+                          <option value="SKIP">SKIP duplicate SKUs</option>
+                        </select>
+                      </label>
+                    </div>
+
+                    <label className="block space-y-1 text-xs text-ink-2">
+                      <span>CSV Content (headers: sku, title, description, price_pi, stock, category_slug, image_url)</span>
+                      <textarea
+                        rows={5}
+                        value={csvContent}
+                        onChange={(e) => setCsvContent(e.target.value)}
+                        className="w-full rounded-md border border-strong bg-surface-alt px-3 py-2 font-mono text-xs text-ink focus:border-accent focus:outline-none"
+                      />
+                    </label>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        disabled={csvBusy}
+                        onClick={() => void handleCsvImport(true)}
+                      >
+                        {csvBusy ? 'Validating...' : 'Preview Dry-Run'}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={csvBusy}
+                        onClick={() => void handleCsvImport(false)}
+                      >
+                        {csvBusy ? 'Importing...' : 'Import to Storefront Catalog'}
+                      </Button>
+                    </div>
+
+                    {csvPreview && (
+                      <div className="rounded-md border border-accent/35 bg-surface-alt p-3.5 space-y-2 text-xs">
+                        <div className="font-semibold text-ink">
+                          Dry-Run Validated: {csvPreview.totalValid} item(s)
+                        </div>
+                        {csvPreview.warnings.length > 0 && (
+                          <ul className="list-disc pl-4 text-warn space-y-0.5">
+                            {csvPreview.warnings.map((w, idx) => (
+                              <li key={idx}>{w}</li>
+                            ))}
+                          </ul>
+                        )}
+                        {csvPreview.preview.length > 0 && (
+                          <div className="overflow-x-auto">
+                            <table className="w-full text-left font-mono text-[11px]">
+                              <thead className="border-b border-subtle text-ink-muted">
+                                <tr>
+                                  <th className="py-1 pr-3">SKU</th>
+                                  <th className="py-1 pr-3">Title</th>
+                                  <th className="py-1 pr-3">Pi Price</th>
+                                  <th className="py-1">Stock</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-subtle">
+                                {csvPreview.preview.slice(0, 10).map((row, idx) => (
+                                  <tr key={idx}>
+                                    <td className="py-1 pr-3">{String(row.sku || '-')}</td>
+                                    <td className="py-1 pr-3 font-sans">{String(row.title || '')}</td>
+                                    <td className="py-1 pr-3 text-accent">{String(row.pricePi || '0')} π</td>
+                                    <td className="py-1">{String(row.stock ?? 0)}</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
@@ -2357,6 +2808,17 @@ export function MerchantDashboardPage({
                                 <Eye className="h-3.5 w-3.5" />
                                 <span>Blockchain Details</span>
                               </Button>
+                              {(isPaid || isFulfilled || Boolean(o.lifecycle_stage)) && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="secondary"
+                                  onClick={() => openLifecycleModal(o)}
+                                >
+                                  <Truck className="h-3.5 w-3.5" />
+                                  <span>Track / Lifecycle</span>
+                                </Button>
+                              )}
                             </div>
                             {canReconcile && (
                               <div className="border-t border-subtle pt-2">
@@ -2435,6 +2897,12 @@ export function MerchantDashboardPage({
                                   <StatusText tone={isPaid || isFulfilled ? 'good' : 'gold'}>
                                     {humanizeStatus(o.status)}
                                   </StatusText>
+                                  {Boolean(o.lifecycle_stage) && (
+                                    <div className="font-sans text-[10px] text-ink-muted mt-0.5">
+                                      {STAGE_LABELS[String(o.lifecycle_stage) as OrderLifecycleStage] ||
+                                        humanizeStatus(o.lifecycle_stage)}
+                                    </div>
+                                  )}
                                 </td>
                                 <td className="py-2.5 pr-3 text-ink-muted">
                                   <div>{humanizeStatus(payStatus)}</div>
@@ -2473,6 +2941,17 @@ export function MerchantDashboardPage({
                                       <Eye className="h-3.5 w-3.5" />
                                       <span>Details</span>
                                     </Button>
+                                    {(isPaid || isFulfilled || Boolean(o.lifecycle_stage)) && (
+                                      <Button
+                                        type="button"
+                                        size="sm"
+                                        variant="secondary"
+                                        onClick={() => openLifecycleModal(o)}
+                                      >
+                                        <Truck className="h-3.5 w-3.5" />
+                                        <span>Fulfill / Track</span>
+                                      </Button>
+                                    )}
                                     {needsRecovery && canReconcile ? (
                                       <Button
                                         type="button"
@@ -2837,6 +3316,125 @@ export function MerchantDashboardPage({
                   </div>
                 )}
               </div>
+
+              <div className="rounded-lg border border-subtle bg-surface p-6 space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <RotateCcw className="h-4 w-4 text-accent" />
+                    <div>
+                      <h3 className="font-display text-base font-semibold text-ink">Buyer Return Requests (RMA)</h3>
+                      <p className="text-xs text-ink-2">
+                        Approve or reject return requests and link approved RMAs to Pi Refund Requests (REFUND_PENDING until verified TXID settles).
+                      </p>
+                    </div>
+                  </div>
+                  <span className="font-mono text-xs text-accent tabular-nums">{merchantReturns.length} total</span>
+                </div>
+                {merchantReturns.length === 0 ? (
+                  <p className="text-xs text-ink-muted">No buyer return requests received for your store.</p>
+                ) : (
+                  <div className="divide-y divide-subtle">
+                    {merchantReturns.map((ret) => {
+                      const retId = String(ret.id);
+                      const retStatus = String(ret.status || 'REQUESTED');
+                      const busy = returnBusyId === retId;
+                      return (
+                        <div key={retId} className="py-4 space-y-3 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="space-y-0.5">
+                              <div className="font-mono font-semibold text-ink">
+                                <PrivacyMask>{String(ret.order_reference || ret.order_id)}</PrivacyMask> ·{' '}
+                                {humanizeStatus(ret.reason_category)}
+                              </div>
+                              <div className="text-ink-2">
+                                Buyer: {String(ret.buyer_email || 'Customer')} · Order Stage:{' '}
+                                {humanizeStatus(ret.lifecycle_stage || 'DELIVERED')}
+                              </div>
+                            </div>
+                            <StatusText
+                              tone={
+                                retStatus === 'REJECTED'
+                                  ? 'bad'
+                                  : retStatus === 'APPROVED' || retStatus === 'RETURNED' || retStatus === 'REFUND_LINKED'
+                                    ? 'good'
+                                    : 'warn'
+                              }
+                            >
+                              {humanizeStatus(retStatus)}
+                            </StatusText>
+                          </div>
+                          <div className="rounded-md border border-subtle bg-surface-alt p-3 text-ink-2">
+                            {String(ret.description)}
+                          </div>
+                          {retStatus !== 'REJECTED' && retStatus !== 'REFUND_LINKED' && (
+                            <div className="space-y-2 rounded-md border border-subtle bg-surface-alt p-3">
+                              <input
+                                placeholder="Merchant review note or return instructions..."
+                                value={returnNotes[retId] || ''}
+                                onChange={(e) => setReturnNotes((prev) => ({ ...prev, [retId]: e.target.value }))}
+                                className="w-full min-h-[38px] rounded-md border border-strong bg-surface px-3 py-1.5 text-xs text-ink"
+                              />
+                              <div className="flex flex-wrap gap-2">
+                                {retStatus === 'REQUESTED' && (
+                                  <>
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      disabled={busy}
+                                      onClick={() => void handleReturnDecision(retId, 'APPROVE', true)}
+                                    >
+                                      Approve &amp; Open Pi Refund (REFUND_PENDING)
+                                    </Button>
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant="secondary"
+                                      disabled={busy}
+                                      onClick={() => void handleReturnDecision(retId, 'APPROVE', false)}
+                                    >
+                                      Approve RMA Only
+                                    </Button>
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant="danger"
+                                      disabled={busy}
+                                      onClick={() => void handleReturnDecision(retId, 'REJECT', false)}
+                                    >
+                                      Reject
+                                    </Button>
+                                  </>
+                                )}
+                                {retStatus === 'APPROVED' && (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="secondary"
+                                    disabled={busy}
+                                    onClick={() => void handleReturnDecision(retId, 'MARK_RETURNED', true)}
+                                  >
+                                    Mark Item Returned
+                                  </Button>
+                                )}
+                                {(retStatus === 'APPROVED' || retStatus === 'RETURNED') && !ret.refund_id && (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    disabled={busy}
+                                    onClick={() => void handleReturnDecision(retId, 'LINK_REFUND', true)}
+                                  >
+                                    Link to Pi Refund Settlement
+                                  </Button>
+                                )}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
@@ -2978,6 +3576,267 @@ export function MerchantDashboardPage({
                       </div>
                     );
                   })
+                )}
+              </div>
+
+              {/* Modular Storefront Connector & Inventory Sync Panel */}
+              <div className="rounded-lg border border-subtle bg-surface p-6 space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-subtle pb-3">
+                  <div>
+                    <h3 className="font-display text-base font-semibold text-ink">
+                      Storefront Connector &amp; Inventory Sync
+                    </h3>
+                    <p className="text-xs text-ink-2">
+                      Configure official REST API or signed webhook sync for WooCommerce, Shopify, Custom API, or CSV feeds.
+                    </p>
+                  </div>
+                </div>
+
+                {stores.length === 0 ? (
+                  <AlertBanner
+                    variant="info"
+                    message="Connect a storefront above to configure API credentials, webhook HMAC secrets, and inventory sync jobs."
+                  />
+                ) : (
+                  <div className="space-y-4">
+                    <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                      <label className="block space-y-1 text-xs text-ink-2">
+                        <span>Storefront</span>
+                        <select
+                          value={selectedConnectorStoreId}
+                          onChange={(e) => setSelectedConnectorStoreId(e.target.value)}
+                          className={inputClass}
+                        >
+                          {stores.map((s) => (
+                            <option key={String(s.id)} value={String(s.id)}>
+                              {String(s.store_name)} ({String(s.platform)})
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="block space-y-1 text-xs text-ink-2">
+                        <span>Connector Adapter</span>
+                        <select
+                          value={connectorType}
+                          onChange={(e) =>
+                            setConnectorType(
+                              e.target.value as 'WOOCOMMERCE' | 'SHOPIFY' | 'CUSTOM_API' | 'CSV_FEED'
+                            )
+                          }
+                          className={inputClass}
+                        >
+                          <option value="WOOCOMMERCE">WooCommerce REST v3</option>
+                          <option value="SHOPIFY">Shopify Admin API</option>
+                          <option value="CUSTOM_API">Custom JSON Store API</option>
+                          <option value="CSV_FEED">CSV / Feed URL</option>
+                        </select>
+                      </label>
+                      <label className="block space-y-1 text-xs text-ink-2">
+                        <span>Sync Trigger Mode</span>
+                        <select
+                          value={connectorSyncMode}
+                          onChange={(e) =>
+                            setConnectorSyncMode(e.target.value as 'MANUAL' | 'WEBHOOK' | 'SCHEDULED')
+                          }
+                          className={inputClass}
+                        >
+                          <option value="MANUAL">Manual On-Demand</option>
+                          <option value="WEBHOOK">Inbound HMAC Webhook Delta</option>
+                          <option value="SCHEDULED">Scheduled Sync</option>
+                        </select>
+                      </label>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                      <input
+                        placeholder="Store API / Feed Base URL (https://...)"
+                        value={connectorApiBaseUrl}
+                        onChange={(e) => setConnectorApiBaseUrl(e.target.value)}
+                        className={inputClass}
+                      />
+                      <input
+                        placeholder="API Key / Consumer Key (optional to update)"
+                        value={connectorApiKey}
+                        onChange={(e) => setConnectorApiKey(e.target.value)}
+                        className={`${inputClass} font-mono`}
+                      />
+                      <PasswordInput
+                        label="API Secret (optional to update)"
+                        placeholder={connectorInfo?.hasApiSecret ? 'Configured (enter to replace)' : 'ck_secret / consumer secret'}
+                        value={connectorApiSecret}
+                        onChange={(e) => setConnectorApiSecret(e.target.value)}
+                      />
+                      <PasswordInput
+                        label="Access Token (optional to update)"
+                        placeholder={connectorInfo?.hasAccessToken ? 'Configured (enter to replace)' : 'Shopify / Bearer token'}
+                        value={connectorAccessToken}
+                        onChange={(e) => setConnectorAccessToken(e.target.value)}
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={connectorBusy}
+                        onClick={() => void handleSaveConnector(false)}
+                      >
+                        {connectorBusy ? 'Saving...' : 'Save Connector Settings'}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        disabled={connectorBusy}
+                        onClick={() => void handleAuthenticateConnector()}
+                      >
+                        Test Connection
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={connectorBusy}
+                        onClick={() => void handleSaveConnector(true)}
+                      >
+                        Rotate Webhook Secret
+                      </Button>
+                    </div>
+
+                    {newConnectorWebhookSecret && (
+                      <AlertBanner
+                        variant="warning"
+                        title="One-Time Connector Webhook HMAC Secret"
+                        message={`Save this HMAC-SHA256 signing secret now: ${newConnectorWebhookSecret}`}
+                        onDismiss={() => setNewConnectorWebhookSecret('')}
+                      />
+                    )}
+
+                    {connectorInfo && (
+                      <div className="rounded-md border border-subtle bg-surface-alt p-3 text-xs space-y-1">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-ink-2">
+                            Inbound Webhook Endpoint:{' '}
+                            <code className="font-mono text-accent">
+                              /api/v1/merchants/stores/{selectedConnectorStoreId}/connector-webhook
+                            </code>
+                          </span>
+                          <StatusText tone={connectorInfo.syncStatus === 'ERROR' ? 'bad' : 'good'}>
+                            {humanizeStatus(connectorInfo.syncStatus || 'CONFIGURED')}
+                          </StatusText>
+                        </div>
+                        {Boolean(connectorInfo.lastSyncedAt) && (
+                          <div className="text-[11px] text-ink-muted">
+                            Last Synced: {formatDateTime(connectorInfo.lastSyncedAt)}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="border-t border-subtle pt-4 space-y-3">
+                      <div className="flex flex-wrap items-end gap-3">
+                        <label className="block space-y-1 text-xs text-ink-2">
+                          <span>Sync Operation</span>
+                          <select
+                            value={syncType}
+                            onChange={(e) =>
+                              setSyncType(e.target.value as 'FULL_IMPORT' | 'INVENTORY_SYNC' | 'PRICE_SYNC')
+                            }
+                            className={inputClass}
+                          >
+                            <option value="INVENTORY_SYNC">Delta Inventory Sync</option>
+                            <option value="PRICE_SYNC">Price &amp; Discount Sync</option>
+                            <option value="FULL_IMPORT">Full Storefront Import</option>
+                          </select>
+                        </label>
+                        <label className="block space-y-1 text-xs text-ink-2">
+                          <span>SKU Conflict Rule</span>
+                          <select
+                            value={syncConflictMode}
+                            onChange={(e) => setSyncConflictMode(e.target.value as 'UPDATE' | 'SKIP')}
+                            className={inputClass}
+                          >
+                            <option value="UPDATE">UPDATE existing SKU</option>
+                            <option value="SKIP">SKIP existing SKU</option>
+                          </select>
+                        </label>
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={connectorBusy}
+                          onClick={() => void handleTriggerStoreSync()}
+                        >
+                          <RefreshCw className={`h-3.5 w-3.5 ${connectorBusy ? 'animate-spin' : ''}`} />
+                          <span>Run Sync Now</span>
+                        </Button>
+                      </div>
+
+                      {syncJobs.length > 0 && (
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left text-xs">
+                            <thead className="border-b border-subtle text-ink-muted">
+                              <tr>
+                                <th className="py-2 pr-3">Sync Job</th>
+                                <th className="py-2 pr-3">Status</th>
+                                <th className="py-2 pr-3">Items (C/U/S/F)</th>
+                                <th className="py-2 pr-3">Retries</th>
+                                <th className="py-2 text-right">Action</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-subtle">
+                              {syncJobs.slice(0, 10).map((job) => {
+                                const jid = String(job.id);
+                                const retryCount = Number(job.retry_count || 0);
+                                const canRetry =
+                                  (job.status === 'FAILED' || job.status === 'PARTIAL') && retryCount < 3;
+                                return (
+                                  <tr key={jid}>
+                                    <td className="py-2 pr-3 font-mono">
+                                      <div>{humanizeStatus(job.sync_type)}</div>
+                                      <div className="text-[10px] text-ink-muted">{formatDateTime(job.created_at)}</div>
+                                    </td>
+                                    <td className="py-2 pr-3">
+                                      <StatusText
+                                        tone={
+                                          job.status === 'SUCCEEDED'
+                                            ? 'good'
+                                            : job.status === 'FAILED'
+                                              ? 'bad'
+                                              : 'warn'
+                                        }
+                                      >
+                                        {humanizeStatus(job.status)}
+                                      </StatusText>
+                                    </td>
+                                    <td className="py-2 pr-3 font-mono">
+                                      {String(job.items_created ?? 0)} / {String(job.items_updated ?? 0)} /{' '}
+                                      {String(job.items_skipped ?? 0)} / {String(job.items_failed ?? 0)}
+                                    </td>
+                                    <td className="py-2 pr-3 font-mono">{retryCount} / 3</td>
+                                    <td className="py-2 text-right">
+                                      {canRetry ? (
+                                        <Button
+                                          type="button"
+                                          size="sm"
+                                          variant="secondary"
+                                          disabled={retryingJobId === jid}
+                                          onClick={() => void handleRetrySyncJob(jid)}
+                                        >
+                                          {retryingJobId === jid ? 'Retrying...' : 'Retry'}
+                                        </Button>
+                                      ) : (
+                                        <span className="text-ink-muted">—</span>
+                                      )}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                  </div>
                 )}
               </div>
             </div>
@@ -4182,6 +5041,114 @@ export function MerchantDashboardPage({
                 </Button>
               </div>
             </div>
+          );
+        })()}
+      </Modal>
+
+      {/* Order Lifecycle & Shipment Modal */}
+      <Modal
+        open={Boolean(lifecycleModalOrder)}
+        title={
+          lifecycleModalOrder
+            ? `Fulfillment & Tracking · ${String(lifecycleModalOrder.order_reference)}`
+            : 'Update Order Lifecycle'
+        }
+        eyebrow="Validated Order State Machine"
+        onClose={() => setLifecycleModalOrder(null)}
+        maxWidth="max-w-lg"
+      >
+        {lifecycleModalOrder && (() => {
+          const currentStage = String(
+            lifecycleModalOrder.lifecycle_stage || lifecycleModalOrder.status || 'PAID'
+          ) as OrderLifecycleStage;
+          const allowedStages = getAllowedMerchantNextStages(currentStage);
+          return (
+            <form onSubmit={handleUpdateOrderLifecycle} className="space-y-4 text-xs">
+              <div className="rounded-md border border-subtle bg-surface-alt p-3">
+                Current Stage:{' '}
+                <strong className="text-accent">
+                  {STAGE_LABELS[currentStage] || humanizeStatus(currentStage)}
+                </strong>
+              </div>
+
+              {allowedStages.length === 0 ? (
+                <AlertBanner
+                  variant="info"
+                  message="No further forward merchant fulfillment transitions are permitted for this order stage."
+                />
+              ) : (
+                <>
+                  <label className="block space-y-1">
+                    <span className="font-medium text-ink-2">Next Valid Lifecycle Stage</span>
+                    <select
+                      value={lifecycleStageInput}
+                      onChange={(e) => setLifecycleStageInput(e.target.value as OrderLifecycleStage)}
+                      className={inputClass}
+                    >
+                      {allowedStages.map((st) => (
+                        <option key={st} value={st}>
+                          {STAGE_LABELS[st] || humanizeStatus(st)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <InputField
+                      label="Carrier (Optional)"
+                      placeholder="DHL, FedEx, USPS, Digital..."
+                      value={shipmentCarrier}
+                      onChange={(e) => setShipmentCarrier(e.target.value)}
+                    />
+                    <InputField
+                      label="Tracking Number (Optional)"
+                      placeholder="1Z999AA10123456784"
+                      value={shipmentTrackingNumber}
+                      onChange={(e) => setShipmentTrackingNumber(e.target.value)}
+                    />
+                    <div className="sm:col-span-2">
+                      <InputField
+                        label="Carrier Tracking URL (Optional HTTPS)"
+                        type="url"
+                        placeholder="https://carrier.example/track/..."
+                        value={shipmentTrackingUrl}
+                        onChange={(e) => setShipmentTrackingUrl(e.target.value)}
+                      />
+                    </div>
+                    <div className="sm:col-span-2">
+                      <InputField
+                        label="Estimated Delivery Date (Optional)"
+                        type="date"
+                        value={shipmentEta}
+                        onChange={(e) => setShipmentEta(e.target.value)}
+                      />
+                    </div>
+                  </div>
+
+                  <label className="block space-y-1">
+                    <span className="font-medium text-ink-2">Timeline Note for Buyer (Optional)</span>
+                    <textarea
+                      rows={2}
+                      value={shipmentNotes}
+                      onChange={(e) => setShipmentNotes(e.target.value)}
+                      placeholder="Dispatched via express courier or digital license key delivered."
+                      className="w-full rounded-md border border-strong bg-surface-alt px-3 py-2 text-xs text-ink"
+                    />
+                  </label>
+                </>
+              )}
+
+              <div className="flex justify-end gap-2 border-t border-subtle pt-3">
+                <Button type="button" variant="secondary" size="sm" onClick={() => setLifecycleModalOrder(null)}>
+                  Cancel
+                </Button>
+                {allowedStages.length > 0 && (
+                  <Button type="submit" size="sm" disabled={lifecycleBusy}>
+                    {lifecycleBusy ? 'Updating...' : 'Save Lifecycle Update'}
+                  </Button>
+                )}
+              </div>
+            </form>
           );
         })()}
       </Modal>

@@ -137,6 +137,7 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
         'X-Client-Context',
         'X-Request-Id',
         'X-Guest-Checkout-Token',
+        'X-Cart-Session',
       ],
       allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     });
@@ -391,6 +392,7 @@ const workerApp = createWorkerApp();
  */
 export async function runScheduledMaintenance(env: WorkerEnv): Promise<{
   expiredPayments: number;
+  releasedReservations: number;
   purgedSessions: number;
   purgedChallenges: number;
   purgedResetTokens: number;
@@ -496,8 +498,63 @@ export async function runScheduledMaintenance(env: WorkerEnv): Promise<{
     }
   }
 
+  let releasedReservations = 0;
+  try {
+    const expiredHolds = await db
+      .prepare(
+        `SELECT ir.id, ir.product_id, ir.quantity, ir.order_id
+         FROM inventory_reservations ir
+         LEFT JOIN payments p ON p.order_id = ir.order_id
+         WHERE ir.status = 'RESERVED'
+           AND (datetime(ir.expires_at) <= datetime('now') OR p.status = 'EXPIRED')
+         LIMIT 50`
+      )
+      .all<{ id: string; product_id: string; quantity: number; order_id: string }>();
+
+    for (const hold of expiredHolds.results || []) {
+      const releaseRes = await db
+        .prepare(
+          `UPDATE inventory_reservations
+           SET status = 'EXPIRED', updated_at = datetime('now')
+           WHERE id = ? AND status = 'RESERVED'`
+        )
+        .bind(hold.id)
+        .run();
+      if ((releaseRes.meta.changes || 0) > 0) {
+        await db.batch([
+          db
+            .prepare(
+              `UPDATE inventory
+               SET quantity_available = quantity_available + ?,
+                   reserved_quantity = MAX(0, reserved_quantity - ?),
+                   updated_at = datetime('now')
+               WHERE product_id = ?`
+            )
+            .bind(hold.quantity, hold.quantity, hold.product_id),
+          db
+            .prepare(
+              `UPDATE orders
+               SET status = CASE WHEN status IN ('AWAITING_PAYMENT', 'PENDING') THEN 'CANCELLED' ELSE status END,
+                   lifecycle_stage = CASE WHEN lifecycle_stage IN ('CREATED', 'AWAITING_PAYMENT') THEN 'CANCELLED' ELSE lifecycle_stage END,
+                   cancelled_reason = CASE WHEN status IN ('AWAITING_PAYMENT', 'PENDING') THEN 'Inventory reservation expired before payment completion' ELSE cancelled_reason END,
+                   updated_at = datetime('now')
+               WHERE id = ?`
+            )
+            .bind(hold.order_id),
+        ]);
+        releasedReservations += 1;
+      }
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err ?? '');
+    if (!/no such table|no such column/i.test(msg)) {
+      throw err;
+    }
+  }
+
   return {
     expiredPayments: expPayRes.meta.changes || 0,
+    releasedReservations,
     purgedSessions: expSesRes.meta.changes || 0,
     purgedChallenges: expChalRes.meta.changes || 0,
     purgedResetTokens: expResetRes.meta.changes || 0,

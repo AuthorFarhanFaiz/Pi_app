@@ -2,13 +2,37 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { matchPurchaseRequestToListings } from '../../../../packages/matching-engine/src/matcher.ts';
 import { calculateCommission } from '../../../../packages/payment-core/src/commission-engine.ts';
-import { multiplyBpsStroops, piToStroops, stroopsToPi, subStroops } from '../../../../packages/payment-core/src/decimal-money.ts';
-import { PlanTier, UserRole } from '../../../../packages/shared/src/types.ts';
+import {
+  addStroops,
+  multiplyBpsStroops,
+  piToStroops,
+  stroopsToPi,
+  subStroops,
+} from '../../../../packages/payment-core/src/decimal-money.ts';
+import {
+  deriveAvailabilityStatus,
+  sanitizeHttpsImageUrl,
+} from '../../../../packages/shared/src/merchant-connector.ts';
+import {
+  isOrderEligibleForReturn,
+  mapLifecycleStageToLegacyOrderStatus,
+  normalizeLifecycleStage,
+  STAGE_LABELS,
+  validateLifecycleTransition,
+} from '../../../../packages/shared/src/order-lifecycle.ts';
+import {
+  AvailabilityStatus,
+  OrderLifecycleStage,
+  PlanTier,
+  UserRole,
+  type CartItemSummary,
+} from '../../../../packages/shared/src/types.ts';
 import {
   createGuestCheckoutTokenAsync,
   generateId,
   generateOpaqueToken,
   inspectAndVerifyGuestCheckoutTokenAsync,
+  isSafeEvidenceRefOrUrl,
   verifyGuestCheckoutTokenAsync,
 } from '../crypto.ts';
 import { buildAuditInsertStatement, getClientIp, requireAuth, requireRole } from '../security.ts';
@@ -17,6 +41,298 @@ import type { WorkerEnv, WorkerVariables } from '../types.ts';
 function isMissingSchemaError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err ?? '');
   return /no such table|no such column|has no column named/i.test(msg);
+}
+
+function safeJsonParse<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== 'string' || !raw.trim()) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+const ShippingAddressSchema = z.object({
+  recipientName: z.string().trim().min(2).max(120),
+  line1: z.string().trim().min(3).max(200),
+  line2: z.string().trim().max(200).optional(),
+  city: z.string().trim().min(2).max(100),
+  stateOrProvince: z.string().trim().max(100).optional(),
+  postalCode: z.string().trim().min(2).max(32),
+  countryCode: z.string().trim().min(2).max(40),
+  phone: z.string().trim().max(40).optional(),
+});
+
+async function buildWorkerCartSummary(db: D1Database, cartId: string | null) {
+  if (!cartId) {
+    return {
+      id: null,
+      items: [] as CartItemSummary[],
+      itemCount: 0,
+      merchantCount: 0,
+      subtotalPi: '0',
+      discountPi: '0',
+      totalPi: '0',
+      merchantGroups: [] as Array<{
+        merchantId: string;
+        merchantName: string;
+        itemCount: number;
+        subtotalPi: string;
+        discountPi: string;
+        totalPi: string;
+        items: CartItemSummary[];
+      }>,
+    };
+  }
+
+  const rawItems = await db
+    .prepare(
+      `SELECT ci.*, m.business_name
+       FROM cart_items ci
+       JOIN merchants m ON m.id = ci.merchant_id
+       WHERE ci.cart_id = ?
+       ORDER BY ci.added_at ASC`
+    )
+    .bind(cartId)
+    .all<Record<string, unknown>>();
+
+  const items: CartItemSummary[] = [];
+  const merchantGroupsMap = new Map<
+    string,
+    {
+      merchantId: string;
+      merchantName: string;
+      itemCount: number;
+      subtotalStroops: number;
+      discountStroops: number;
+      totalStroops: number;
+      items: CartItemSummary[];
+    }
+  >();
+
+  let grandSubtotalStroops = 0;
+  let grandDiscountStroops = 0;
+  let grandTotalStroops = 0;
+  let itemCount = 0;
+
+  for (const row of rawItems.results || []) {
+    const listingType = String(row.listing_type) as 'PRODUCT' | 'SERVICE';
+    const listingId = String(row.listing_id);
+    const quantity = Math.max(1, Number(row.quantity || 1));
+    const merchantId = String(row.merchant_id);
+    const merchantName = String(row.business_name || 'Merchant');
+
+    let unitStroops = 0;
+    let discountBps = 0;
+    let title = 'Unavailable Listing';
+    let sku = String(row.variant_sku || listingId);
+    let availableStock: number | null = null;
+    let availabilityStatus = AvailabilityStatus.DISCONTINUED;
+    let imageUrl: string | null = null;
+
+    if (listingType === 'PRODUCT') {
+      const prod = await db
+        .prepare(
+          `SELECT p.*, i.quantity_available
+           FROM products p
+           JOIN inventory i ON i.product_id = p.id
+           WHERE p.id = ?`
+        )
+        .bind(listingId)
+        .first<Record<string, unknown>>();
+
+      if (prod) {
+        title = String(prod.title);
+        sku = String(prod.sku || listingId);
+        unitStroops = Number(prod.price_stroops);
+        discountBps = Number(prod.discount_bps || 0);
+        availableStock = Number(prod.quantity_available || 0);
+        const isActive = Number(prod.is_active) === 1;
+        availabilityStatus = deriveAvailabilityStatus(availableStock, isActive);
+        imageUrl = typeof prod.image_url === 'string' ? prod.image_url : null;
+
+        if (row.variant_sku) {
+          const variants = safeJsonParse<Array<{ sku?: string; pricePi?: string; stock?: number }>>(
+            prod.variants_json,
+            []
+          );
+          const matchedVariant = variants.find((v) => v.sku === String(row.variant_sku));
+          if (matchedVariant?.pricePi) {
+            try {
+              unitStroops = piToStroops(matchedVariant.pricePi);
+            } catch {
+              // Keep base price if variant price invalid
+            }
+          }
+        }
+      }
+    } else {
+      const srv = await db
+        .prepare('SELECT * FROM services WHERE id = ?')
+        .bind(listingId)
+        .first<Record<string, unknown>>();
+      if (srv) {
+        title = String(srv.title);
+        sku = String(srv.service_code || listingId);
+        unitStroops = Number(srv.rate_stroops);
+        availableStock = null;
+        availabilityStatus =
+          Number(srv.is_active) === 1 ? AvailabilityStatus.IN_STOCK : AvailabilityStatus.DISCONTINUED;
+        imageUrl = typeof srv.image_url === 'string' ? srv.image_url : null;
+      }
+    }
+
+    const lineGrossStroops = unitStroops * quantity;
+    const lineDiscountStroops = discountBps > 0 ? multiplyBpsStroops(lineGrossStroops, discountBps) : 0;
+    const lineTotalStroops = Math.max(0, subStroops(lineGrossStroops, lineDiscountStroops));
+    const effectiveUnitStroops = quantity > 0 ? Math.max(0, Math.round(lineTotalStroops / quantity)) : unitStroops;
+
+    const summaryItem: CartItemSummary = {
+      id: String(row.id),
+      listingType,
+      listingId,
+      merchantId,
+      merchantName,
+      title,
+      sku,
+      variantSku: row.variant_sku ? String(row.variant_sku) : null,
+      variantLabel: row.variant_label ? String(row.variant_label) : null,
+      quantity,
+      unitPricePi: stroopsToPi(unitStroops),
+      effectiveUnitPricePi: stroopsToPi(effectiveUnitStroops),
+      lineTotalPi: stroopsToPi(lineTotalStroops),
+      availableStock,
+      availabilityStatus,
+      imageUrl,
+    };
+
+    items.push(summaryItem);
+    itemCount += quantity;
+    grandSubtotalStroops = addStroops(grandSubtotalStroops, lineGrossStroops);
+    grandDiscountStroops = addStroops(grandDiscountStroops, lineDiscountStroops);
+    grandTotalStroops = addStroops(grandTotalStroops, lineTotalStroops);
+
+    const existingGroup = merchantGroupsMap.get(merchantId) ?? {
+      merchantId,
+      merchantName,
+      itemCount: 0,
+      subtotalStroops: 0,
+      discountStroops: 0,
+      totalStroops: 0,
+      items: [],
+    };
+    existingGroup.itemCount += quantity;
+    existingGroup.subtotalStroops = addStroops(existingGroup.subtotalStroops, lineGrossStroops);
+    existingGroup.discountStroops = addStroops(existingGroup.discountStroops, lineDiscountStroops);
+    existingGroup.totalStroops = addStroops(existingGroup.totalStroops, lineTotalStroops);
+    existingGroup.items.push(summaryItem);
+    merchantGroupsMap.set(merchantId, existingGroup);
+  }
+
+  return {
+    id: cartId,
+    items,
+    itemCount,
+    merchantCount: merchantGroupsMap.size,
+    subtotalPi: stroopsToPi(grandSubtotalStroops),
+    discountPi: stroopsToPi(grandDiscountStroops),
+    totalPi: stroopsToPi(grandTotalStroops),
+    merchantGroups: Array.from(merchantGroupsMap.values()).map((g) => ({
+      merchantId: g.merchantId,
+      merchantName: g.merchantName,
+      itemCount: g.itemCount,
+      subtotalPi: stroopsToPi(g.subtotalStroops),
+      discountPi: stroopsToPi(g.discountStroops),
+      totalPi: stroopsToPi(g.totalStroops),
+      items: g.items,
+    })),
+  };
+}
+
+async function resolveActiveCart(
+  db: D1Database,
+  userId: string | undefined,
+  guestSessionId: string | undefined,
+  createIfMissing: boolean
+): Promise<string | null> {
+  if (userId) {
+    const existing = await db
+      .prepare("SELECT id FROM shopping_carts WHERE user_id = ? AND status = 'ACTIVE' ORDER BY updated_at DESC LIMIT 1")
+      .bind(userId)
+      .first<{ id: string }>();
+
+    if (guestSessionId && guestSessionId.length >= 12 && guestSessionId.length <= 128) {
+      const guestCart = await db
+        .prepare("SELECT id FROM shopping_carts WHERE guest_session_id = ? AND user_id IS NULL AND status = 'ACTIVE' ORDER BY updated_at DESC LIMIT 1")
+        .bind(guestSessionId)
+        .first<{ id: string }>();
+      if (guestCart) {
+        if (!existing) {
+          await db
+            .prepare("UPDATE shopping_carts SET user_id = ?, updated_at = datetime('now') WHERE id = ? AND user_id IS NULL")
+            .bind(userId, guestCart.id)
+            .run();
+          return guestCart.id;
+        }
+        const guestItems = await db
+          .prepare('SELECT id, listing_type, listing_id, variant_sku, quantity FROM cart_items WHERE cart_id = ?')
+          .bind(guestCart.id)
+          .all<{ id: string; listing_type: string; listing_id: string; variant_sku: string | null; quantity: number }>();
+        for (const gi of guestItems.results || []) {
+          const existingLine = await db
+            .prepare(
+              `SELECT id FROM cart_items
+               WHERE cart_id = ? AND listing_type = ? AND listing_id = ?
+                 AND COALESCE(variant_sku, '') = COALESCE(?, '')`
+            )
+            .bind(existing.id, gi.listing_type, gi.listing_id, gi.variant_sku || '')
+            .first<{ id: string }>();
+          if (existingLine) {
+            await db
+              .prepare("UPDATE cart_items SET quantity = quantity + ?, updated_at = datetime('now') WHERE id = ?")
+              .bind(gi.quantity, existingLine.id)
+              .run();
+          } else {
+            await db
+              .prepare("UPDATE cart_items SET cart_id = ?, updated_at = datetime('now') WHERE id = ?")
+              .bind(existing.id, gi.id)
+              .run();
+          }
+        }
+        await db
+          .prepare("UPDATE shopping_carts SET status = 'ABANDONED', updated_at = datetime('now') WHERE id = ?")
+          .bind(guestCart.id)
+          .run();
+        return existing.id;
+      }
+    }
+
+    if (existing) return existing.id;
+    if (!createIfMissing) return null;
+    const cartId = generateId('crt');
+    await db
+      .prepare("INSERT INTO shopping_carts (id, user_id, guest_session_id, status) VALUES (?, ?, ?, 'ACTIVE')")
+      .bind(cartId, userId, guestSessionId || null)
+      .run();
+    return cartId;
+  }
+
+  if (guestSessionId && guestSessionId.length >= 12 && guestSessionId.length <= 128) {
+    const existing = await db
+      .prepare("SELECT id FROM shopping_carts WHERE guest_session_id = ? AND status = 'ACTIVE' ORDER BY updated_at DESC LIMIT 1")
+      .bind(guestSessionId)
+      .first<{ id: string }>();
+    if (existing) return existing.id;
+    if (!createIfMissing) return null;
+    const cartId = generateId('crt');
+    await db
+      .prepare("INSERT INTO shopping_carts (id, user_id, guest_session_id, status) VALUES (?, NULL, ?, 'ACTIVE')")
+      .bind(cartId, guestSessionId)
+      .run();
+    return cartId;
+  }
+
+  return null;
 }
 
 export function createCommerceRoutes() {
@@ -76,12 +392,14 @@ export function createCommerceRoutes() {
     const categoryId = (c.req.query('categoryId') || '').trim() || null;
     const categorySlug = (c.req.query('category') || '').trim().toLowerCase() || null;
     const search = (c.req.query('q') || '').trim().toLowerCase();
+    const availabilityFilter = (c.req.query('availability') || '').trim().toUpperCase() || null;
+    const merchantIdFilter = (c.req.query('merchantId') || '').trim() || null;
     const db = c.env.DB;
 
     const [productsRes, servicesRes] = await Promise.all([
       db
         .prepare(
-          `SELECT p.*, i.quantity_available, m.business_name, m.verification_status, m.reputation_avg_x100, m.country, m.plan_tier, c.name as category_name, c.slug as category_slug
+          `SELECT p.*, i.quantity_available, i.reserved_quantity, m.business_name, m.verification_status, m.reputation_avg_x100, m.country, m.plan_tier, c.name as category_name, c.slug as category_slug
            FROM products p
            JOIN inventory i ON i.product_id = p.id
            JOIN merchants m ON m.id = p.merchant_id
@@ -103,6 +421,7 @@ export function createCommerceRoutes() {
     ]);
 
     const matchesCategory = (row: Record<string, unknown>) => {
+      if (merchantIdFilter && String(row.merchant_id) !== merchantIdFilter) return false;
       if (categoryId && String(row.category_id) !== categoryId) return false;
       if (
         categorySlug &&
@@ -115,33 +434,346 @@ export function createCommerceRoutes() {
     };
 
     const filteredProducts = (productsRes.results || [])
-      .filter(
-        (p) =>
-          matchesCategory(p) &&
-          (!search || String(p.title).toLowerCase().includes(search) || String(p.description).toLowerCase().includes(search))
-      )
-      .map((p) => ({
-        ...p,
-        listingType: 'PRODUCT',
-        pricePi: stroopsToPi(Number(p.price_stroops)),
-      }));
+      .map((p): Record<string, unknown> => {
+        const qty = Number(p.quantity_available || 0);
+        const availabilityStatus =
+          (p.availability_status ? String(p.availability_status) : '') ||
+          deriveAvailabilityStatus(qty, Number(p.is_active) === 1);
+        return {
+          ...p,
+          listingType: 'PRODUCT',
+          pricePi: stroopsToPi(Number(p.price_stroops)),
+          availability_status: availabilityStatus,
+          availabilityStatus,
+          variants: safeJsonParse(p.variants_json, []),
+          attributes: safeJsonParse(p.attributes_json, {}),
+          sourceType: String(p.source_type || 'MANUAL'),
+        };
+      })
+      .filter((p) => {
+        if (!matchesCategory(p)) return false;
+        if (availabilityFilter && p.availabilityStatus !== availabilityFilter) return false;
+        if (
+          search &&
+          !String(p.title || '').toLowerCase().includes(search) &&
+          !String(p.description || '').toLowerCase().includes(search) &&
+          !String(p.sku || '').toLowerCase().includes(search)
+        ) {
+          return false;
+        }
+        return true;
+      });
 
     const filteredServices = (servicesRes.results || [])
       .filter(
         (s) =>
           matchesCategory(s) &&
-          (!search || String(s.title).toLowerCase().includes(search) || String(s.description).toLowerCase().includes(search))
+          (!search ||
+            String(s.title).toLowerCase().includes(search) ||
+            String(s.description).toLowerCase().includes(search))
       )
       .map((s) => ({
         ...s,
         listingType: 'SERVICE',
         pricePi: stroopsToPi(Number(s.rate_stroops)),
+        availabilityStatus: AvailabilityStatus.IN_STOCK,
+        variants: [],
+        attributes: {},
       }));
 
     return c.json({
       products: filteredProducts,
       services: filteredServices,
     });
+  });
+
+  app.get('/listings/:id', async (c) => {
+    const id = c.req.param('id');
+    const db = c.env.DB;
+
+    const prod = await db
+      .prepare(
+        `SELECT p.*, i.quantity_available, i.reserved_quantity, m.business_name, m.verification_status, m.reputation_avg_x100, m.country, m.plan_tier, m.support_email, c.name as category_name, c.slug as category_slug
+         FROM products p
+         JOIN inventory i ON i.product_id = p.id
+         JOIN merchants m ON m.id = p.merchant_id
+         JOIN categories c ON c.id = p.category_id
+         WHERE p.id = ? AND p.is_active = 1 AND m.verification_status NOT IN ('SUSPENDED', 'REJECTED')`
+      )
+      .bind(id)
+      .first<Record<string, unknown>>();
+
+    if (prod) {
+      const reviews = await db
+        .prepare(
+          `SELECT r.rating, r.comment, r.created_at, u.full_name as buyer_name
+           FROM reviews r
+           JOIN users u ON u.id = r.buyer_user_id
+           WHERE r.merchant_id = ?
+           ORDER BY r.created_at DESC
+           LIMIT 5`
+        )
+        .bind(String(prod.merchant_id))
+        .all();
+
+      const qty = Number(prod.quantity_available || 0);
+      const availabilityStatus =
+        (prod.availability_status ? String(prod.availability_status) : '') ||
+        deriveAvailabilityStatus(qty, Number(prod.is_active) === 1);
+
+      return c.json({
+        listing: {
+          ...prod,
+          listingType: 'PRODUCT',
+          pricePi: stroopsToPi(Number(prod.price_stroops)),
+          availabilityStatus,
+          variants: safeJsonParse(prod.variants_json, []),
+          attributes: safeJsonParse(prod.attributes_json, {}),
+          sourceType: String(prod.source_type || 'MANUAL'),
+        },
+        reviews: reviews.results || [],
+      });
+    }
+
+    const srv = await db
+      .prepare(
+        `SELECT s.*, m.business_name, m.verification_status, m.reputation_avg_x100, m.country, m.plan_tier, m.support_email, c.name as category_name, c.slug as category_slug
+         FROM services s
+         JOIN merchants m ON m.id = s.merchant_id
+         JOIN categories c ON c.id = s.category_id
+         WHERE s.id = ? AND s.is_active = 1 AND m.verification_status NOT IN ('SUSPENDED', 'REJECTED')`
+      )
+      .bind(id)
+      .first<Record<string, unknown>>();
+
+    if (srv) {
+      return c.json({
+        listing: {
+          ...srv,
+          listingType: 'SERVICE',
+          pricePi: stroopsToPi(Number(srv.rate_stroops)),
+          availabilityStatus: AvailabilityStatus.IN_STOCK,
+          variants: [],
+          attributes: {},
+        },
+        reviews: [],
+      });
+    }
+
+    return c.json({ error: 'LISTING_NOT_FOUND' }, 404);
+  });
+
+  // =========================================================================
+  // Persistent Shopping Cart API
+  // =========================================================================
+  app.get('/cart', async (c) => {
+    const db = c.env.DB;
+    const auth = c.get('auth');
+    const guestSessionId = (c.req.header('x-cart-session') || '').trim() || undefined;
+    try {
+      const cartId = await resolveActiveCart(
+        db,
+        auth?.authType === 'SESSION' ? auth.userId : undefined,
+        guestSessionId,
+        false
+      );
+      const summary = await buildWorkerCartSummary(db, cartId);
+      return c.json({ cart: summary });
+    } catch (err) {
+      if (isMissingSchemaError(err)) {
+        return c.json({ cart: await buildWorkerCartSummary(db, null) });
+      }
+      throw err;
+    }
+  });
+
+  app.post('/cart/items', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = z
+      .object({
+        listingType: z.enum(['PRODUCT', 'SERVICE']),
+        listingId: z.string().min(4),
+        variantSku: z.string().max(64).optional().nullable(),
+        variantLabel: z.string().max(120).optional().nullable(),
+        quantity: z.number().int().min(1).max(1000).default(1),
+      })
+      .safeParse(body);
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+
+    const auth = c.get('auth');
+    const userId = auth?.authType === 'SESSION' ? auth.userId : undefined;
+    const guestSessionId = (c.req.header('x-cart-session') || '').trim() || undefined;
+
+    if (!userId && (!guestSessionId || guestSessionId.length < 12)) {
+      return c.json(
+        {
+          error: 'CART_SESSION_REQUIRED',
+          message: 'Sign in or provide an X-Cart-Session identifier to persist cart items.',
+        },
+        400
+      );
+    }
+
+    const db = c.env.DB;
+    const d = parsed.data;
+    let merchantId = '';
+
+    if (d.listingType === 'PRODUCT') {
+      const prod = await db
+        .prepare(
+          `SELECT p.id, p.merchant_id, i.quantity_available, m.verification_status
+           FROM products p
+           JOIN inventory i ON i.product_id = p.id
+           JOIN merchants m ON m.id = p.merchant_id
+           WHERE p.id = ? AND p.is_active = 1`
+        )
+        .bind(d.listingId)
+        .first<{ id: string; merchant_id: string; quantity_available: number; verification_status: string }>();
+
+      if (!prod) return c.json({ error: 'PRODUCT_NOT_FOUND' }, 404);
+      if (prod.verification_status === 'SUSPENDED' || prod.verification_status === 'REJECTED') {
+        return c.json({ error: 'MERCHANT_UNAVAILABLE' }, 403);
+      }
+      if (Number(prod.quantity_available) < d.quantity) {
+        return c.json(
+          { error: 'INSUFFICIENT_INVENTORY', message: 'Requested quantity exceeds available stock.' },
+          409
+        );
+      }
+      merchantId = prod.merchant_id;
+    } else {
+      const srv = await db
+        .prepare(
+          `SELECT s.id, s.merchant_id, m.verification_status
+           FROM services s
+           JOIN merchants m ON m.id = s.merchant_id
+           WHERE s.id = ? AND s.is_active = 1`
+        )
+        .bind(d.listingId)
+        .first<{ id: string; merchant_id: string; verification_status: string }>();
+      if (!srv) return c.json({ error: 'SERVICE_NOT_FOUND' }, 404);
+      if (srv.verification_status === 'SUSPENDED' || srv.verification_status === 'REJECTED') {
+        return c.json({ error: 'MERCHANT_UNAVAILABLE' }, 403);
+      }
+      merchantId = srv.merchant_id;
+    }
+
+    const cartId = (await resolveActiveCart(db, userId, guestSessionId, true))!;
+    const variantSku = d.variantSku ? d.variantSku.trim() : '';
+
+    const existingItem = await db
+      .prepare(
+        `SELECT id, quantity FROM cart_items
+         WHERE cart_id = ? AND listing_type = ? AND listing_id = ? AND COALESCE(variant_sku, '') = ?`
+      )
+      .bind(cartId, d.listingType, d.listingId, variantSku)
+      .first<{ id: string; quantity: number }>();
+
+    if (existingItem) {
+      const nextQty = existingItem.quantity + d.quantity;
+      if (d.listingType === 'PRODUCT') {
+        const inv = await db
+          .prepare('SELECT quantity_available FROM inventory WHERE product_id = ?')
+          .bind(d.listingId)
+          .first<{ quantity_available: number }>();
+        if (Number(inv?.quantity_available || 0) < nextQty) {
+          return c.json(
+            { error: 'INSUFFICIENT_INVENTORY', message: 'Combined cart quantity exceeds available stock.' },
+            409
+          );
+        }
+      }
+      await db
+        .prepare("UPDATE cart_items SET quantity = ?, variant_label = COALESCE(?, variant_label), updated_at = datetime('now') WHERE id = ?")
+        .bind(nextQty, d.variantLabel ?? null, existingItem.id)
+        .run();
+    } else {
+      await db
+        .prepare(
+          `INSERT INTO cart_items (id, cart_id, listing_type, listing_id, merchant_id, variant_sku, variant_label, quantity)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          generateId('cit'),
+          cartId,
+          d.listingType,
+          d.listingId,
+          merchantId,
+          variantSku || null,
+          d.variantLabel ?? null,
+          d.quantity
+        )
+        .run();
+    }
+
+    await db.prepare("UPDATE shopping_carts SET updated_at = datetime('now') WHERE id = ?").bind(cartId).run();
+    return c.json({ cart: await buildWorkerCartSummary(db, cartId) }, 201);
+  });
+
+  app.patch('/cart/items/:itemId', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = z.object({ quantity: z.number().int().min(0).max(1000) }).safeParse(body);
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
+
+    const auth = c.get('auth');
+    const userId = auth?.authType === 'SESSION' ? auth.userId : undefined;
+    const guestSessionId = (c.req.header('x-cart-session') || '').trim() || undefined;
+    const db = c.env.DB;
+    const cartId = await resolveActiveCart(db, userId, guestSessionId, false);
+    if (!cartId) return c.json({ error: 'CART_NOT_FOUND' }, 404);
+
+    const item = await db
+      .prepare('SELECT * FROM cart_items WHERE id = ? AND cart_id = ?')
+      .bind(c.req.param('itemId'), cartId)
+      .first<{ id: string; listing_type: string; listing_id: string }>();
+    if (!item) return c.json({ error: 'CART_ITEM_NOT_FOUND' }, 404);
+
+    if (parsed.data.quantity === 0) {
+      await db.prepare('DELETE FROM cart_items WHERE id = ?').bind(item.id).run();
+    } else {
+      if (item.listing_type === 'PRODUCT') {
+        const inv = await db
+          .prepare('SELECT quantity_available FROM inventory WHERE product_id = ?')
+          .bind(item.listing_id)
+          .first<{ quantity_available: number }>();
+        if (Number(inv?.quantity_available || 0) < parsed.data.quantity) {
+          return c.json(
+            { error: 'INSUFFICIENT_INVENTORY', message: 'Requested quantity exceeds available stock.' },
+            409
+          );
+        }
+      }
+      await db
+        .prepare("UPDATE cart_items SET quantity = ?, updated_at = datetime('now') WHERE id = ?")
+        .bind(parsed.data.quantity, item.id)
+        .run();
+    }
+
+    return c.json({ cart: await buildWorkerCartSummary(db, cartId) });
+  });
+
+  app.delete('/cart/items/:itemId', async (c) => {
+    const auth = c.get('auth');
+    const userId = auth?.authType === 'SESSION' ? auth.userId : undefined;
+    const guestSessionId = (c.req.header('x-cart-session') || '').trim() || undefined;
+    const db = c.env.DB;
+    const cartId = await resolveActiveCart(db, userId, guestSessionId, false);
+    if (!cartId) return c.json({ error: 'CART_NOT_FOUND' }, 404);
+
+    await db.prepare('DELETE FROM cart_items WHERE id = ? AND cart_id = ?').bind(c.req.param('itemId'), cartId).run();
+    return c.json({ cart: await buildWorkerCartSummary(db, cartId) });
+  });
+
+  app.delete('/cart', async (c) => {
+    const auth = c.get('auth');
+    const userId = auth?.authType === 'SESSION' ? auth.userId : undefined;
+    const guestSessionId = (c.req.header('x-cart-session') || '').trim() || undefined;
+    const db = c.env.DB;
+    const cartId = await resolveActiveCart(db, userId, guestSessionId, false);
+    if (cartId) {
+      await db.prepare('DELETE FROM cart_items WHERE cart_id = ?').bind(cartId).run();
+    }
+    return c.json({ cart: await buildWorkerCartSummary(db, cartId) });
   });
 
   app.get('/purchase-requests', async (c) => {
@@ -424,6 +1056,370 @@ export function createCommerceRoutes() {
     return c.json({ offerId, offeredPriceStroops }, 201);
   });
 
+  // =========================================================================
+  // Multi-Item Cart Checkout (Atomic Reservation + Per-Merchant Order Creation)
+  // =========================================================================
+  app.post('/orders/checkout-cart', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = z
+      .object({
+        buyerEmail: z.string().trim().email().optional().or(z.literal('')),
+        shippingAddress: ShippingAddressSchema.optional(),
+        merchantId: z.string().optional(),
+        sourcePlatform: z.string().max(40).default('DIRECT_WEB'),
+      })
+      .safeParse(body || {});
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+
+    const db = c.env.DB;
+    const auth = c.get('auth');
+    const userId = auth?.authType === 'SESSION' ? auth.userId : undefined;
+    const guestSessionId = (c.req.header('x-cart-session') || '').trim() || undefined;
+    const resolvedBuyerEmail =
+      (parsed.data.buyerEmail ? parsed.data.buyerEmail.trim().toLowerCase() : '') ||
+      (auth?.authType === 'SESSION' && auth.email ? auth.email.trim().toLowerCase() : '');
+
+    if (!resolvedBuyerEmail && !userId) {
+      return c.json(
+        { error: 'VALIDATION_ERROR', message: 'Buyer email is required for guest cart checkout.' },
+        400
+      );
+    }
+
+    const cartId = await resolveActiveCart(db, userId, guestSessionId, false);
+    if (!cartId) return c.json({ error: 'CART_EMPTY', message: 'No active shopping cart found.' }, 400);
+
+    const cartRows = await db
+      .prepare('SELECT * FROM cart_items WHERE cart_id = ? ORDER BY added_at ASC')
+      .bind(cartId)
+      .all<Record<string, unknown>>();
+    const allItems = (cartRows.results || []).filter(
+      (r) => !parsed.data.merchantId || String(r.merchant_id) === parsed.data.merchantId
+    );
+    if (allItems.length === 0) {
+      return c.json({ error: 'CART_EMPTY', message: 'Your shopping cart is empty.' }, 400);
+    }
+
+    const rawIdemKey = (c.req.header('idempotency-key') || '').trim();
+    let scopedIdempotencyKey: string | null = null;
+    if (rawIdemKey) {
+      if (rawIdemKey.length < 8 || rawIdemKey.length > 128) {
+        return c.json({ error: 'VALIDATION_ERROR', message: 'Idempotency-Key must be 8-128 chars.' }, 400);
+      }
+      scopedIdempotencyKey = `cart_checkout:${userId || guestSessionId || resolvedBuyerEmail}:${rawIdemKey}`;
+      const existingIdem = await db
+        .prepare('SELECT response_status, response_body_json FROM idempotency_keys WHERE idempotency_key = ?')
+        .bind(scopedIdempotencyKey)
+        .first<{ response_status: number; response_body_json: string }>();
+      if (existingIdem) {
+        c.header('X-Idempotent-Replay', 'true');
+        return c.json(
+          JSON.parse(existingIdem.response_body_json) as Record<string, unknown>,
+          existingIdem.response_status as 201
+        );
+      }
+    }
+
+    const reservedHolds: Array<{ productId: string; quantity: number; orderId: string }> = [];
+    const rollbackHolds = async () => {
+      for (const hold of reservedHolds) {
+        await db
+          .prepare(
+            "UPDATE inventory SET quantity_available = quantity_available + ?, reserved_quantity = MAX(0, reserved_quantity - ?), updated_at = datetime('now') WHERE product_id = ?"
+          )
+          .bind(hold.quantity, hold.quantity, hold.productId)
+          .run()
+          .catch(() => {});
+      }
+    };
+
+    try {
+      const grouped = new Map<string, Array<Record<string, unknown>>>();
+      for (const item of allItems) {
+        const mid = String(item.merchant_id);
+        const list = grouped.get(mid) || [];
+        list.push(item);
+        grouped.set(mid, list);
+      }
+
+      const createdOrders: Array<Record<string, unknown>> = [];
+      const shippingJson = parsed.data.shippingAddress
+        ? JSON.stringify(parsed.data.shippingAddress)
+        : null;
+
+      for (const [merchantId, mItems] of grouped.entries()) {
+        const merchant = await db
+          .prepare('SELECT id, business_name, verification_status, country, support_email, plan_tier, custom_fee_bps FROM merchants WHERE id = ?')
+          .bind(merchantId)
+          .first<Record<string, unknown>>();
+        if (!merchant || merchant.verification_status === 'SUSPENDED' || merchant.verification_status === 'REJECTED') {
+          await rollbackHolds();
+          return c.json({ error: 'MERCHANT_UNAVAILABLE' }, 403);
+        }
+
+        const orderId = generateId('ord');
+        const orderReference = `PTC-${Date.now().toString(36).toUpperCase()}-${generateOpaqueToken(2).toUpperCase()}`;
+        let subtotalStroops = 0;
+        let discountStroops = 0;
+        let totalQty = 0;
+        const resolvedLines: Array<{
+          listingType: 'PRODUCT' | 'SERVICE';
+          listingId: string;
+          title: string;
+          quantity: number;
+          unitPriceStroops: number;
+          lineGrossStroops: number;
+        }> = [];
+
+        for (const ci of mItems) {
+          const listingType = String(ci.listing_type) as 'PRODUCT' | 'SERVICE';
+          const listingId = String(ci.listing_id);
+          const qty = Math.max(1, Number(ci.quantity || 1));
+
+          if (listingType === 'PRODUCT') {
+            const prod = await db
+              .prepare('SELECT * FROM products WHERE id = ? AND is_active = 1')
+              .bind(listingId)
+              .first<Record<string, unknown>>();
+            if (!prod) {
+              await rollbackHolds();
+              return c.json({ error: 'PRODUCT_NOT_FOUND', message: `Product ${listingId} is no longer available.` }, 409);
+            }
+
+            // Atomic conditional stock reservation
+            const resUpdate = await db
+              .prepare(
+                `UPDATE inventory
+                 SET quantity_available = quantity_available - ?,
+                     reserved_quantity = reserved_quantity + ?,
+                     updated_at = datetime('now')
+                 WHERE product_id = ? AND quantity_available >= ?`
+              )
+              .bind(qty, qty, listingId, qty)
+              .run();
+
+            if (!resUpdate.meta.changes || resUpdate.meta.changes < 1) {
+              await rollbackHolds();
+              return c.json(
+                {
+                  error: 'INSUFFICIENT_INVENTORY',
+                  message: `Insufficient stock available for "${String(prod.title)}".`,
+                },
+                409
+              );
+            }
+            reservedHolds.push({ productId: listingId, quantity: qty, orderId });
+
+            let unitPriceStroops = Number(prod.price_stroops);
+            if (ci.variant_sku) {
+              const variants = safeJsonParse<Array<{ sku?: string; pricePi?: string }>>(prod.variants_json, []);
+              const v = variants.find((x) => x.sku === String(ci.variant_sku));
+              if (v?.pricePi) {
+                try {
+                  unitPriceStroops = piToStroops(v.pricePi);
+                } catch {
+                  // Ignore malformed variant override
+                }
+              }
+            }
+            const lineGross = unitPriceStroops * qty;
+            const dBps = Number(prod.discount_bps || 0);
+            const lineDiscount = dBps > 0 ? multiplyBpsStroops(lineGross, dBps) : 0;
+
+            subtotalStroops = addStroops(subtotalStroops, lineGross);
+            discountStroops = addStroops(discountStroops, lineDiscount);
+            totalQty += qty;
+            resolvedLines.push({
+              listingType: 'PRODUCT',
+              listingId,
+              title: ci.variant_label ? `${String(prod.title)} (${String(ci.variant_label)})` : String(prod.title),
+              quantity: qty,
+              unitPriceStroops,
+              lineGrossStroops: lineGross,
+            });
+          } else {
+            const srv = await db
+              .prepare('SELECT * FROM services WHERE id = ? AND is_active = 1')
+              .bind(listingId)
+              .first<Record<string, unknown>>();
+            if (!srv) {
+              await rollbackHolds();
+              return c.json({ error: 'SERVICE_NOT_FOUND', message: `Service ${listingId} is no longer available.` }, 409);
+            }
+            const unitPriceStroops = Number(srv.rate_stroops);
+            const lineGross = unitPriceStroops * qty;
+            subtotalStroops = addStroops(subtotalStroops, lineGross);
+            totalQty += qty;
+            resolvedLines.push({
+              listingType: 'SERVICE',
+              listingId,
+              title: String(srv.title),
+              quantity: qty,
+              unitPriceStroops,
+              lineGrossStroops: lineGross,
+            });
+          }
+        }
+
+        const netBeforeFeeStroops = Math.max(1, subStroops(subtotalStroops, discountStroops));
+        const commission = calculateCommission({
+          grossStroops: netBeforeFeeStroops,
+          planTier: (merchant.plan_tier as PlanTier) || PlanTier.FREE,
+          merchantOverride: merchant.custom_fee_bps ? { feePercentageBps: Number(merchant.custom_fee_bps) } : undefined,
+        });
+
+        const guestCheckoutToken = await createGuestCheckoutTokenAsync(
+          orderId,
+          merchantId,
+          c.get('runtimeConfig').sessionSecret
+        );
+
+        const auditStmt = await buildAuditInsertStatement(db, {
+          actorUserId: userId,
+          actorRole: auth?.role,
+          action: 'CART_ORDER_CREATED',
+          entityType: 'order',
+          entityId: orderId,
+          metadata: { itemCount: resolvedLines.length, totalStroops: netBeforeFeeStroops },
+          ipAddress: getClientIp(c.req.raw.headers),
+        });
+
+        const stmts: D1PreparedStatement[] = [
+          db
+            .prepare(
+              `INSERT INTO orders (id, order_reference, merchant_id, buyer_user_id, buyer_email, subtotal_stroops, discount_stroops, service_fee_stroops, total_stroops, status, lifecycle_stage, shipping_address_json, source_platform)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'AWAITING_PAYMENT', 'AWAITING_PAYMENT', ?, ?)`
+            )
+            .bind(
+              orderId,
+              orderReference,
+              merchantId,
+              userId ?? null,
+              resolvedBuyerEmail || '',
+              subtotalStroops,
+              discountStroops,
+              commission.feeStroops,
+              netBeforeFeeStroops,
+              shippingJson,
+              parsed.data.sourcePlatform
+            ),
+          db
+            .prepare(
+              `INSERT INTO order_timeline_events (id, order_id, stage, actor_type, actor_user_id, title, description)
+               VALUES (?, ?, 'AWAITING_PAYMENT', ?, ?, 'Order Created', ?)`
+            )
+            .bind(
+              generateId('ote'),
+              orderId,
+              userId ? 'BUYER' : 'SYSTEM',
+              userId ?? null,
+              `Cart checkout initialized with ${resolvedLines.length} line item(s) awaiting Pi payment verification.`
+            ),
+          auditStmt.statement,
+        ];
+
+        for (const line of resolvedLines) {
+          stmts.push(
+            db
+              .prepare(
+                `INSERT INTO order_items (id, order_id, item_type, item_id, title, quantity, unit_price_stroops, line_total_stroops)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+              )
+              .bind(
+                generateId('oit'),
+                orderId,
+                line.listingType,
+                line.listingId,
+                line.title,
+                line.quantity,
+                line.unitPriceStroops,
+                line.lineGrossStroops
+              )
+          );
+          if (line.listingType === 'PRODUCT') {
+            stmts.push(
+              db
+                .prepare(
+                  `INSERT INTO inventory_reservations (id, order_id, product_id, quantity, status, expires_at)
+                   VALUES (?, ?, ?, ?, 'RESERVED', datetime('now', '+30 minutes'))`
+                )
+                .bind(generateId('irv'), orderId, line.listingId, line.quantity)
+            );
+          }
+        }
+
+        await db.batch(stmts);
+
+        const summaryTitle =
+          resolvedLines.length === 1
+            ? resolvedLines[0].title
+            : `${resolvedLines[0].title} + ${resolvedLines.length - 1} more item${resolvedLines.length - 1 === 1 ? '' : 's'}`;
+
+        createdOrders.push({
+          id: orderId,
+          orderReference,
+          externalOrderId: null,
+          itemTitle: summaryTitle,
+          quantity: totalQty,
+          subtotalPi: stroopsToPi(subtotalStroops),
+          discountPi: stroopsToPi(discountStroops),
+          totalPi: stroopsToPi(netBeforeFeeStroops),
+          totalStroops: netBeforeFeeStroops,
+          serviceFeePi: commission.feePi,
+          netSellerPi: commission.netSellerPi,
+          effectiveRateBps: commission.effectiveRateBps,
+          status: 'AWAITING_PAYMENT',
+          lifecycleStage: OrderLifecycleStage.AWAITING_PAYMENT,
+          guestCheckoutToken,
+          items: resolvedLines,
+          merchant: {
+            id: String(merchant.id),
+            business_name: String(merchant.business_name),
+            verification_status: String(merchant.verification_status),
+            country: String(merchant.country),
+            support_email: String(merchant.support_email),
+          },
+        });
+      }
+
+      // Remove checked-out items from active cart
+      for (const ci of allItems) {
+        await db.prepare('DELETE FROM cart_items WHERE id = ?').bind(String(ci.id)).run();
+      }
+      const remaining = await db
+        .prepare('SELECT COUNT(*) as cnt FROM cart_items WHERE cart_id = ?')
+        .bind(cartId)
+        .first<{ cnt: number }>();
+      if ((remaining?.cnt || 0) === 0) {
+        await db
+          .prepare("UPDATE shopping_carts SET status = 'CHECKED_OUT', updated_at = datetime('now') WHERE id = ?")
+          .bind(cartId)
+          .run();
+      }
+
+      const responseBody = {
+        order: createdOrders[0],
+        orders: createdOrders,
+        multiMerchant: createdOrders.length > 1,
+      };
+
+      if (scopedIdempotencyKey) {
+        await db
+          .prepare(
+            `INSERT INTO idempotency_keys (idempotency_key, scope, response_status, response_body_json)
+             VALUES (?, 'commerce.cart.checkout', 201, ?)`
+          )
+          .bind(scopedIdempotencyKey, JSON.stringify(responseBody))
+          .run();
+      }
+
+      return c.json(responseBody, 201);
+    } catch (err) {
+      await rollbackHolds();
+      throw err;
+    }
+  });
+
   app.post('/orders', async (c) => {
     const body = await c.req.json().catch(() => null);
     const parsed = z
@@ -432,6 +1428,7 @@ export function createCommerceRoutes() {
         listingId: z.string().optional(),
         quantity: z.number().int().min(1).max(10000).default(1),
         buyerEmail: z.string().trim().email().optional().or(z.literal('')),
+        shippingAddress: ShippingAddressSchema.optional(),
         externalOrderId: z.string().max(120).optional(),
         externalAmountPi: z.union([z.string(), z.number()]).optional(),
         externalTitle: z.string().max(200).optional(),
@@ -548,6 +1545,7 @@ export function createCommerceRoutes() {
           403
         );
       }
+
       if (Number(prod.quantity_available) < d.quantity) {
         return c.json(
           { error: 'INSUFFICIENT_INVENTORY', message: 'Requested quantity exceeds available inventory' },
@@ -627,6 +1625,7 @@ export function createCommerceRoutes() {
         netSellerPi: commission.netSellerPi,
         effectiveRateBps: commission.effectiveRateBps,
         status: 'AWAITING_PAYMENT',
+        lifecycleStage: OrderLifecycleStage.AWAITING_PAYMENT,
         guestCheckoutToken,
         merchant: merchantInfo,
       },
@@ -708,6 +1707,35 @@ export function createCommerceRoutes() {
         }
       }
       throw err;
+    }
+
+    // Best-effort 0013 extensions (safe even on partial migration regression tests)
+    try {
+      const extStmts: D1PreparedStatement[] = [];
+      if (d.shippingAddress) {
+        extStmts.push(
+          db
+            .prepare("UPDATE orders SET lifecycle_stage = 'AWAITING_PAYMENT', shipping_address_json = ? WHERE id = ?")
+            .bind(JSON.stringify(d.shippingAddress), orderId)
+        );
+      }
+      extStmts.push(
+        db
+          .prepare(
+            `INSERT INTO order_timeline_events (id, order_id, stage, actor_type, actor_user_id, title, description)
+             VALUES (?, ?, 'AWAITING_PAYMENT', ?, ?, 'Order Created', ?)`
+          )
+          .bind(
+            generateId('ote'),
+            orderId,
+            auth?.userId ? 'BUYER' : 'SYSTEM',
+            auth?.userId ?? null,
+            `Order ${orderReference} initialized for ${itemTitle}.`
+          )
+      );
+      if (extStmts.length > 0) await db.batch(extStmts);
+    } catch (extErr) {
+      if (!isMissingSchemaError(extErr)) throw extErr;
     }
 
     return c.json(responseBody, 201);
@@ -823,7 +1851,7 @@ export function createCommerceRoutes() {
       return c.json({ error: 'FORBIDDEN', message: 'You do not have permission to view this order.' }, 403);
     }
 
-    const [itemsRes, payment, sellerPayout] = await Promise.all([
+    const [itemsRes, payment, sellerPayout, shipment, timelineRes, returnsRes] = await Promise.all([
       db.prepare('SELECT * FROM order_items WHERE order_id = ?').bind(String(order.id)).all(),
       db
         .prepare('SELECT * FROM payments WHERE order_id = ? ORDER BY created_at DESC LIMIT 1')
@@ -837,11 +1865,43 @@ export function createCommerceRoutes() {
           if (isMissingSchemaError(err)) return null;
           throw err;
         }),
+      db
+        .prepare('SELECT * FROM order_shipments WHERE order_id = ? LIMIT 1')
+        .bind(String(order.id))
+        .first<Record<string, unknown>>()
+        .catch((err) => {
+          if (isMissingSchemaError(err)) return null;
+          throw err;
+        }),
+      db
+        .prepare('SELECT * FROM order_timeline_events WHERE order_id = ? ORDER BY created_at ASC')
+        .bind(String(order.id))
+        .all<Record<string, unknown>>()
+        .catch((err) => {
+          if (isMissingSchemaError(err)) return { results: [] };
+          throw err;
+        }),
+      db
+        .prepare('SELECT * FROM return_requests WHERE order_id = ? ORDER BY created_at DESC')
+        .bind(String(order.id))
+        .all<Record<string, unknown>>()
+        .catch((err) => {
+          if (isMissingSchemaError(err)) return { results: [] };
+          throw err;
+        }),
     ]);
+
+    const lifecycleStage = normalizeLifecycleStage(
+      order.lifecycle_stage ? String(order.lifecycle_stage) : undefined,
+      String(order.status)
+    );
 
     return c.json({
       order: {
         ...order,
+        lifecycleStage,
+        lifecycleLabel: STAGE_LABELS[lifecycleStage],
+        shippingAddress: safeJsonParse(order.shipping_address_json, null),
         subtotalPi: stroopsToPi(Number(order.subtotal_stroops)),
         discountPi: stroopsToPi(Number(order.discount_stroops)),
         serviceFeePi: stroopsToPi(Number(order.service_fee_stroops)),
@@ -862,7 +1922,142 @@ export function createCommerceRoutes() {
             netPayoutPi: stroopsToPi(Number(sellerPayout.net_payout_stroops || 0)),
           }
         : null,
+      shipment: shipment || null,
+      timeline: timelineRes.results || [],
+      returns: returnsRes.results || [],
     });
+  });
+
+  app.post('/orders/:id/returns', requireAuth, async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = z
+      .object({
+        reasonCategory: z.enum(['DAMAGED', 'NOT_AS_DESCRIBED', 'MISSING_ITEMS', 'WRONG_ITEM', 'CHANGED_MIND', 'OTHER']),
+        description: z.string().trim().min(10).max(2000),
+        evidenceRef: z.string().trim().max(500).optional(),
+      })
+      .safeParse(body);
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+
+    if (parsed.data.evidenceRef) {
+      const safeRef = isSafeEvidenceRefOrUrl(parsed.data.evidenceRef);
+      if (!safeRef.valid) {
+        return c.json({ error: 'UNSAFE_EVIDENCE_REFERENCE', message: safeRef.reason }, 400);
+      }
+    }
+
+    const db = c.env.DB;
+    const auth = c.get('auth')!;
+    const idOrRef = c.req.param('id');
+
+    const order = await db
+      .prepare('SELECT o.*, m.user_id as merchant_owner_user_id FROM orders o JOIN merchants m ON m.id = o.merchant_id WHERE o.id = ? OR o.order_reference = ?')
+      .bind(idOrRef, idOrRef)
+      .first<Record<string, unknown>>();
+    if (!order) return c.json({ error: 'ORDER_NOT_FOUND' }, 404);
+
+    const isOwner =
+      (order.buyer_user_id && String(order.buyer_user_id) === auth.userId) ||
+      (order.buyer_email && auth.email && String(order.buyer_email).toLowerCase() === auth.email.toLowerCase());
+    if (!isOwner) {
+      return c.json({ error: 'FORBIDDEN', message: 'Only the buyer may request a return for this order.' }, 403);
+    }
+
+    const payment = await db
+      .prepare('SELECT id, status, completed_at FROM payments WHERE order_id = ? ORDER BY created_at DESC LIMIT 1')
+      .bind(String(order.id))
+      .first<{ id: string; status: string; completed_at: string | null }>();
+
+    const currentStage = normalizeLifecycleStage(
+      order.lifecycle_stage ? String(order.lifecycle_stage) : undefined,
+      String(order.status)
+    );
+    const eligibility = isOrderEligibleForReturn({
+      lifecycleStage: currentStage,
+      paymentStatus: payment?.status,
+      deliveredAt: order.delivered_at ? String(order.delivered_at) : null,
+      completedAt: payment?.completed_at || null,
+    });
+    if (!eligibility.eligible) {
+      return c.json({ error: 'RETURN_NOT_ELIGIBLE', message: eligibility.reason }, 400);
+    }
+
+    const transition = validateLifecycleTransition(
+      currentStage,
+      OrderLifecycleStage.RETURN_REQUESTED,
+      UserRole.BUYER
+    );
+    if (!transition.valid) {
+      return c.json({ error: 'INVALID_LIFECYCLE_TRANSITION', message: transition.reason }, 400);
+    }
+
+    const existingActive = await db
+      .prepare("SELECT id FROM return_requests WHERE order_id = ? AND status IN ('REQUESTED', 'APPROVED', 'RETURNED')")
+      .bind(String(order.id))
+      .first();
+    if (existingActive) {
+      return c.json({ error: 'RETURN_ALREADY_ACTIVE', message: 'An active return request already exists for this order.' }, 409);
+    }
+
+    const returnId = generateId('ret');
+    const evidence = parsed.data.evidenceRef ? [sanitizeHttpsImageUrl(parsed.data.evidenceRef) || parsed.data.evidenceRef] : [];
+    const legacyStatus = mapLifecycleStageToLegacyOrderStatus(OrderLifecycleStage.RETURN_REQUESTED);
+    const auditStmt = await buildAuditInsertStatement(db, {
+      actorUserId: auth.userId,
+      actorRole: auth.role,
+      action: 'RETURN_REQUESTED',
+      entityType: 'return_request',
+      entityId: returnId,
+      metadata: { orderId: String(order.id), reasonCategory: parsed.data.reasonCategory },
+      ipAddress: getClientIp(c.req.raw.headers),
+    });
+
+    await db.batch([
+      db
+        .prepare(
+          `INSERT INTO return_requests (id, order_id, payment_id, merchant_id, buyer_user_id, reason_category, description, evidence_json, eligibility_status, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'REQUESTED')`
+        )
+        .bind(
+          returnId,
+          String(order.id),
+          payment?.id ?? null,
+          String(order.merchant_id),
+          auth.userId,
+          parsed.data.reasonCategory,
+          parsed.data.description,
+          JSON.stringify(evidence),
+          eligibility.eligibilityStatus
+        ),
+      db
+        .prepare("UPDATE orders SET lifecycle_stage = 'RETURN_REQUESTED', status = ?, updated_at = datetime('now') WHERE id = ?")
+        .bind(legacyStatus, String(order.id)),
+      db
+        .prepare(
+          `INSERT INTO order_timeline_events (id, order_id, stage, actor_type, actor_user_id, title, description)
+           VALUES (?, ?, 'RETURN_REQUESTED', 'BUYER', ?, 'Return Requested', ?)`
+        )
+        .bind(generateId('ote'), String(order.id), auth.userId, `Reason: ${parsed.data.reasonCategory} — ${parsed.data.description.slice(0, 180)}`),
+      db
+        .prepare("INSERT INTO notifications (id, user_id, category, title, body) VALUES (?, ?, 'ORDER_RETURN', ?, ?)")
+        .bind(
+          generateId('ntf'),
+          String(order.merchant_owner_user_id),
+          `Return Request · ${String(order.order_reference)}`,
+          `Buyer submitted a return request (${parsed.data.reasonCategory}). Review in Merchant Portal -> Orders.`
+        ),
+      auditStmt.statement,
+    ]);
+
+    return c.json({
+      returnRequest: {
+        id: returnId,
+        orderId: String(order.id),
+        status: 'REQUESTED',
+        eligibilityStatus: eligibility.eligibilityStatus,
+        reasonCategory: parsed.data.reasonCategory,
+      },
+    }, 201);
   });
 
   app.get('/invoices/me', requireAuth, async (c) => {

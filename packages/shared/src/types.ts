@@ -135,3 +135,104 @@ export function formatInternalPiOauthEmail(piUid: string): string {
   return `pi-uid.${clean}.${suffix}${INTERNAL_PI_OAUTH_EMAIL_DOMAIN}`;
 }
 
+export enum AvailabilityStatus {
+  IN_STOCK = 'IN_STOCK',
+  LOW_STOCK = 'LOW_STOCK',
+  OUT_OF_STOCK = 'OUT_OF_STOCK',
+  DISCONTINUED = 'DISCONTINUED',
+}
+
+export enum ConnectorSourceType {
+  MANUAL = 'MANUAL',
+  CSV = 'CSV',
+  API = 'API',
+  WOOCOMMERCE = 'WOOCOMMERCE',
+  SHOPIFY = 'SHOPIFY',
+  CUSTOM = 'CUSTOM',
+}
+
+export enum ConnectorType {
+  WOOCOMMERCE = 'WOOCOMMERCE',
+  SHOPIFY = 'SHOPIFY',
+  CUSTOM_API = 'CUSTOM_API',
+  CSV_FEED = 'CSV_FEED',
+  MANUAL = 'MANUAL',
+}
+
+export enum SyncJobStatus {
+  PENDING = 'PENDING',
+  RUNNING = 'RUNNING',
+  SUCCEEDED = 'SUCCEEDED',
+  PARTIAL = 'PARTIAL',
+  FAILED = 'FAILED',
+}
+
+export enum OrderLifecycleStage {
+  CART = 'CART',
+  CREATED = 'CREATED',
+  AWAITING_PAYMENT = 'AWAITING_PAYMENT',
+  PAID = 'PAID',
+  CONFIRMED = 'CONFIRMED',
+  PROCESSING = 'PROCESSING',
+  READY_FOR_SHIPMENT = 'READY_FOR_SHIPMENT',
+  SHIPPED = 'SHIPPED',
+  IN_TRANSIT = 'IN_TRANSIT',
+  OUT_FOR_DELIVERY = 'OUT_FOR_DELIVERY',
+  DELIVERED = 'DELIVERED',
+  CANCELLED = 'CANCELLED',
+  RETURN_REQUESTED = 'RETURN_REQUESTED',
+  RETURN_APPROVED = 'RETURN_APPROVED',
+  RETURN_REJECTED = 'RETURN_REJECTED',
+  RETURNED = 'RETURNED',
+  REFUND_PENDING = 'REFUND_PENDING',
+  REFUNDED = 'REFUNDED',
+  DISPUTED = 'DISPUTED',
+}
+
+export enum ReturnRequestStatus {
+  REQUESTED = 'REQUESTED',
+  APPROVED = 'APPROVED',
+  REJECTED = 'REJECTED',
+  RETURNED = 'RETURNED',
+  REFUND_LINKED = 'REFUND_LINKED',
+}
+
+export interface ProductVariant {
+  sku: string;
+  label: string;
+  pricePi?: string;
+  stock?: number;
+  attributes?: Record<string, string>;
+}
+
+export interface ShippingAddress {
+  recipientName: string;
+  line1: string;
+  line2?: string;
+  city: string;
+  stateOrProvince?: string;
+  postalCode: string;
+  countryCode: string;
+  phone?: string;
+}
+
+export interface CartItemSummary {
+  id: string;
+  listingType: 'PRODUCT' | 'SERVICE';
+  listingId: string;
+  merchantId: string;
+  merchantName: string;
+  title: string;
+  sku: string;
+  variantSku: string | null;
+  variantLabel: string | null;
+  quantity: number;
+  unitPricePi: string;
+  effectiveUnitPricePi: string;
+  lineTotalPi: string;
+  availableStock: number | null;
+  availabilityStatus: AvailabilityStatus;
+  imageUrl: string | null;
+}
+
+

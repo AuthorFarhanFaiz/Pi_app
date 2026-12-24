@@ -116,6 +116,7 @@ export function createApiApp(options?: AppBuildOptions): { app: Express; db: Dat
         'X-Client-Context',
         'X-Request-Id',
         'X-Guest-Checkout-Token',
+        'X-Cart-Session',
       ],
     })
   );
@@ -137,7 +138,14 @@ export function createApiApp(options?: AppBuildOptions): { app: Express; db: Dat
   }
 
   app.use(cookieParser(runtimeConfig.cookieSecret));
-  app.use(express.json({ limit: '512kb' }));
+  app.use(
+    express.json({
+      limit: '512kb',
+      verify: (req, _res, buf) => {
+        (req as unknown as { rawBody?: string }).rawBody = buf.toString('utf8');
+      },
+    })
+  );
   app.use(attachAuthMiddleware(db));
 
   const apiLimiter = createRateLimiter({

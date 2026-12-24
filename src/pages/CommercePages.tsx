@@ -14,25 +14,32 @@ import {
   Layers,
   MessageSquarePlus,
   Package,
+  Plus,
   Printer,
   QrCode,
+  RotateCcw,
   Search,
   Send,
   ShoppingBag,
   Star,
   StickyNote,
   Tag,
+  Truck,
   X,
 } from 'lucide-react';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { startAuthentication } from '@simplewebauthn/browser';
+import { sanitizeHttpsImageUrl } from '../../packages/shared/src/merchant-connector';
+import { isOrderEligibleForReturn, STAGE_LABELS } from '../../packages/shared/src/order-lifecycle';
+import { OrderLifecycleStage } from '../../packages/shared/src/types';
 import {
   buildPiBlockExplorerTxUrl,
   getPiNetworkDisplayLabel,
   PI_BLOCK_EXPLORER_HOME,
 } from '../../packages/shared/src/blockchain';
 import { ApiError, apiRequest, asArray, type AuthUser, type PageRoute } from '../lib/api';
+import { useCart } from '../lib/cart';
 import { formatUserError, formatWebAuthnBrowserError } from '../lib/errors';
 import { formatDateTime, formatInteger, formatPi, humanizeNetworkMode, humanizeStatus } from '../lib/format';
 import {
@@ -77,6 +84,14 @@ interface CategoryItem {
   slug: string;
 }
 
+interface ListingVariantItem {
+  sku: string;
+  label: string;
+  pricePi?: string;
+  stock?: number;
+  attributes?: Record<string, string>;
+}
+
 interface ListingItem {
   id: string;
   merchant_id?: string;
@@ -96,6 +111,12 @@ interface ListingItem {
   delivery_regions_json?: string;
   reputation_avg_x100?: number;
   image_url?: string | null;
+  sku?: string | null;
+  variants?: ListingVariantItem[];
+  attributes?: Record<string, string>;
+  availability_status?: string;
+  availabilityStatus?: string;
+  source_type?: string;
 }
 
 interface PurchaseRequestItem {
@@ -215,10 +236,13 @@ export function ListingsAndMatchingPage({
   );
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const { addToCart, mutating: cartMutating } = useCart();
   const [orderingId, setOrderingId] = useState<string | null>(null);
+  const [addingToCartId, setAddingToCartId] = useState<string | null>(null);
 
   // Item Inspection Modal
   const [inspectItem, setInspectItem] = useState<ListingItem | null>(null);
+  const [selectedVariantSku, setSelectedVariantSku] = useState<string>('');
   const [orderQty, setOrderQty] = useState(1);
 
   // Purchase request form
@@ -315,6 +339,29 @@ export function ListingsAndMatchingPage({
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     void loadData();
+  };
+
+  const handleAddToCartListing = async (
+    item: ListingItem,
+    qty = 1,
+    variant?: ListingVariantItem | null
+  ) => {
+    if (addingToCartId || cartMutating) return;
+    setError('');
+    setAddingToCartId(item.id);
+    try {
+      const ok = await addToCart({
+        listingType: item.listingType,
+        listingId: item.id,
+        variantSku: variant?.sku || undefined,
+        variantLabel: variant?.label || undefined,
+        quantity: Math.max(1, qty),
+        openDrawer: true,
+      });
+      if (ok) setInspectItem(null);
+    } finally {
+      setAddingToCartId(null);
+    }
   };
 
   const handleOrderListing = async (item: ListingItem, qty = 1) => {
@@ -607,6 +654,10 @@ export function ListingsAndMatchingPage({
                   item.reputation_avg_x100 && Number(item.reputation_avg_x100) > 0
                     ? `${(Number(item.reputation_avg_x100) / 100).toFixed(1)}/5`
                     : null;
+                const availability = item.availabilityStatus || item.availability_status;
+                const isOutOfStock =
+                  item.listingType === 'PRODUCT' &&
+                  ((item.quantity_available ?? 0) < 1 || availability === 'OUT_OF_STOCK');
                 return (
                   <article
                     key={item.id}
@@ -628,8 +679,11 @@ export function ListingsAndMatchingPage({
                         />
                       </div>
                       <div className="p-5 space-y-2.5">
-                        <div className="text-xs text-ink-muted">
-                          {item.listingType === 'SERVICE' ? 'Service' : 'Product'} · {item.category_name} · {item.country}
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-ink-muted">
+                          <span>
+                            {item.listingType === 'SERVICE' ? 'Service' : 'Product'} · {item.category_name} · {item.country}
+                          </span>
+                          {item.sku && <span className="font-mono text-[10px]">SKU: {item.sku}</span>}
                         </div>
                         <h3 className="font-display text-lg font-semibold text-ink leading-snug">
                           {item.title}
@@ -652,24 +706,40 @@ export function ListingsAndMatchingPage({
                       </div>
                     </div>
 
-                    <div className="flex items-center justify-between gap-3 border-t border-subtle px-5 py-4">
-                      <div>
-                        <div className="font-mono text-lg font-semibold text-accent tabular-nums">
-                          {formatPi(item.pricePi)}
+                    <div className="space-y-3 border-t border-subtle px-5 py-4">
+                      <div className="flex items-center justify-between gap-3">
+                        <div>
+                          <div className="font-mono text-lg font-semibold text-accent tabular-nums">
+                            {formatPi(item.pricePi)}
+                          </div>
+                          <div className="text-xs text-ink-muted tabular-nums">
+                            {item.listingType === 'PRODUCT'
+                              ? `${formatInteger(item.quantity_available ?? 0)} available`
+                              : `${item.billing_unit || 'Fixed'} · ${item.delivery_days ?? 7}d delivery`}
+                          </div>
                         </div>
-                        <div className="text-xs text-ink-muted tabular-nums">
-                          {item.listingType === 'PRODUCT'
-                            ? `${formatInteger(item.quantity_available ?? 0)} available`
-                            : `${item.billing_unit || 'Fixed'} · ${item.delivery_days ?? 7}d delivery`}
-                        </div>
+                        {availability && (
+                          <StatusText
+                            tone={
+                              availability === 'OUT_OF_STOCK' || availability === 'DISCONTINUED'
+                                ? 'bad'
+                                : availability === 'LOW_STOCK'
+                                  ? 'warn'
+                                  : 'good'
+                            }
+                          >
+                            {humanizeStatus(availability)}
+                          </StatusText>
+                        )}
                       </div>
-                      <div className="flex items-center gap-2 shrink-0">
+                      <div className="flex flex-wrap items-center gap-2">
                         <Button
                           type="button"
                           variant="secondary"
                           size="sm"
                           onClick={() => {
                             setInspectItem(item);
+                            setSelectedVariantSku(item.variants?.[0]?.sku || '');
                             setOrderQty(1);
                           }}
                           aria-label={`Inspect details for ${item.title}`}
@@ -679,11 +749,19 @@ export function ListingsAndMatchingPage({
                         </Button>
                         <Button
                           type="button"
+                          variant="secondary"
                           size="sm"
-                          disabled={
-                            orderingId === item.id ||
-                            (item.listingType === 'PRODUCT' && (item.quantity_available ?? 0) < 1)
-                          }
+                          disabled={isOutOfStock || cartMutating || addingToCartId === item.id}
+                          onClick={() => void handleAddToCartListing(item, 1, item.variants?.[0] ?? null)}
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                          <span>{addingToCartId === item.id ? 'Adding...' : 'Add to Cart'}</span>
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          className="ml-auto"
+                          disabled={orderingId === item.id || isOutOfStock}
                           onClick={() => handleOrderListing(item, 1)}
                         >
                           <ShoppingBag className="h-3.5 w-3.5" />
@@ -889,7 +967,20 @@ export function ListingsAndMatchingPage({
         onClose={() => setInspectItem(null)}
         maxWidth="max-w-xl"
       >
-        {inspectItem && (
+        {inspectItem && (() => {
+          const activeVariant =
+            inspectItem.variants?.find((v) => v.sku === selectedVariantSku) ||
+            inspectItem.variants?.[0] ||
+            null;
+          const effectiveUnitPricePi = activeVariant?.pricePi || inspectItem.pricePi;
+          const effectiveStock =
+            typeof activeVariant?.stock === 'number'
+              ? activeVariant.stock
+              : (inspectItem.quantity_available ?? 0);
+          const attrEntries = inspectItem.attributes
+            ? Object.entries(inspectItem.attributes)
+            : [];
+          return (
           <div className="space-y-4">
             <div className="aspect-[16/9] w-full overflow-hidden rounded-md bg-surface-alt">
               <img
@@ -904,6 +995,31 @@ export function ListingsAndMatchingPage({
             </div>
 
             <p className="text-xs leading-relaxed text-ink-2">{inspectItem.description}</p>
+
+            {inspectItem.variants && inspectItem.variants.length > 0 && (
+              <div className="space-y-2 rounded-md border border-subtle bg-surface-alt p-3.5 text-xs">
+                <div className="font-medium text-ink">Select Variant / Option</div>
+                <div className="flex flex-wrap gap-2">
+                  {inspectItem.variants.map((v) => {
+                    const selected = (activeVariant?.sku || '') === v.sku;
+                    return (
+                      <button
+                        key={v.sku}
+                        type="button"
+                        onClick={() => setSelectedVariantSku(v.sku)}
+                        className={`rounded-md border px-3 py-1.5 text-xs font-medium cursor-pointer transition-colors ${
+                          selected
+                            ? 'border-accent bg-accent-soft text-accent font-semibold'
+                            : 'border-strong bg-surface text-ink-2 hover:border-accent'
+                        }`}
+                      >
+                        {v.label} {v.pricePi ? `(${formatPi(v.pricePi)})` : ''}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             <div className="grid grid-cols-2 gap-3 rounded-md border border-subtle bg-surface-alt p-3.5 text-xs">
               <div>
@@ -926,13 +1042,25 @@ export function ListingsAndMatchingPage({
                 <div className="text-ink-muted">Availability</div>
                 <div className="mt-0.5 font-mono text-ink-2">
                   {inspectItem.listingType === 'PRODUCT'
-                    ? `${formatInteger(inspectItem.quantity_available ?? 0)} in stock`
+                    ? `${formatInteger(effectiveStock)} in stock`
                     : `${inspectItem.billing_unit || 'Fixed'} · ${inspectItem.delivery_days ?? 7} days`}
                 </div>
               </div>
+              {(inspectItem.sku || activeVariant?.sku) && (
+                <div>
+                  <div className="text-ink-muted">SKU</div>
+                  <div className="mt-0.5 font-mono text-ink-2">{activeVariant?.sku || inspectItem.sku}</div>
+                </div>
+              )}
+              {attrEntries.map(([k, v]) => (
+                <div key={k}>
+                  <div className="text-ink-muted">{k}</div>
+                  <div className="mt-0.5 font-medium text-ink">{String(v)}</div>
+                </div>
+              ))}
             </div>
 
-            {inspectItem.listingType === 'PRODUCT' && (inspectItem.quantity_available ?? 0) > 1 && (
+            {inspectItem.listingType === 'PRODUCT' && effectiveStock > 1 && (
               <div className="flex items-center justify-between rounded-md border border-subtle bg-surface-alt px-3.5 py-2.5 text-xs">
                 <span className="text-ink-2">Quantity</span>
                 <div className="flex items-center gap-2">
@@ -949,7 +1077,7 @@ export function ListingsAndMatchingPage({
                   <button
                     type="button"
                     onClick={() =>
-                      setOrderQty((q) => Math.min(inspectItem.quantity_available || 1, q + 1))
+                      setOrderQty((q) => Math.min(effectiveStock || 1, q + 1))
                     }
                     className="h-8 w-8 rounded border border-strong bg-surface text-ink hover:border-accent cursor-pointer"
                   >
@@ -975,16 +1103,38 @@ export function ListingsAndMatchingPage({
               <div>
                 <div className="text-[11px] text-ink-muted">Estimated Total</div>
                 <div className="font-mono text-xl font-bold text-accent tabular-nums">
-                  {formatPi(Number(inspectItem.pricePi) * (inspectItem.listingType === 'PRODUCT' ? orderQty : 1))}
+                  {formatPi(Number(effectiveUnitPricePi) * (inspectItem.listingType === 'PRODUCT' ? orderQty : 1))}
                 </div>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <Button type="button" variant="secondary" onClick={() => setInspectItem(null)}>
                   Close
                 </Button>
                 <Button
                   type="button"
-                  disabled={orderingId === inspectItem.id}
+                  variant="secondary"
+                  disabled={
+                    cartMutating ||
+                    addingToCartId === inspectItem.id ||
+                    (inspectItem.listingType === 'PRODUCT' && effectiveStock < 1)
+                  }
+                  onClick={() =>
+                    void handleAddToCartListing(
+                      inspectItem,
+                      inspectItem.listingType === 'PRODUCT' ? orderQty : 1,
+                      activeVariant
+                    )
+                  }
+                >
+                  <Plus className="h-4 w-4" />
+                  <span>{addingToCartId === inspectItem.id ? 'Adding...' : 'Add to Cart'}</span>
+                </Button>
+                <Button
+                  type="button"
+                  disabled={
+                    orderingId === inspectItem.id ||
+                    (inspectItem.listingType === 'PRODUCT' && effectiveStock < 1)
+                  }
                   onClick={() =>
                     handleOrderListing(inspectItem, inspectItem.listingType === 'PRODUCT' ? orderQty : 1)
                   }
@@ -995,7 +1145,8 @@ export function ListingsAndMatchingPage({
               </div>
             </div>
           </div>
-        )}
+          );
+        })()}
       </Modal>
 
       {/* Merchant Seller Offer Modal */}
@@ -1788,6 +1939,17 @@ export function TransactionHistoryPage({
   const [reviewedOrderIds, setReviewedOrderIds] = useState<Record<string, boolean>>({});
   const [detailsModalPayment, setDetailsModalPayment] = useState<Record<string, unknown> | null>(null);
 
+  // Full Order Lifecycle Tracking & Buyer Returns
+  const [trackingOrder, setTrackingOrder] = useState<Record<string, unknown> | null>(null);
+  const [trackingLoading, setTrackingLoading] = useState(false);
+  const [returnModalPayment, setReturnModalPayment] = useState<Record<string, unknown> | null>(null);
+  const [returnReasonCategory, setReturnReasonCategory] = useState<
+    'DAMAGED' | 'NOT_AS_DESCRIBED' | 'MISSING_ITEMS' | 'WRONG_ITEM' | 'CHANGED_MIND' | 'OTHER'
+  >('DAMAGED');
+  const [returnDescription, setReturnDescription] = useState('');
+  const [returnEvidenceRef, setReturnEvidenceRef] = useState('');
+  const [submittingReturn, setSubmittingReturn] = useState(false);
+
   useEffect(() => {
     if (activeView === 'disputes') {
       setStatusFilter('DISPUTES_AND_REFUNDS');
@@ -1829,7 +1991,16 @@ export function TransactionHistoryPage({
   }, [user]);
 
   useEffect(() => {
-    if (!isExportModalOpen && !editingNotePayment && !disputeModalPayment && !viewingDisputePayment && !reviewModalPayment && !detailsModalPayment) {
+    if (
+      !isExportModalOpen &&
+      !editingNotePayment &&
+      !disputeModalPayment &&
+      !viewingDisputePayment &&
+      !reviewModalPayment &&
+      !detailsModalPayment &&
+      !trackingOrder &&
+      !returnModalPayment
+    ) {
       return;
     }
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1840,11 +2011,22 @@ export function TransactionHistoryPage({
         setViewingDisputePayment(null);
         setReviewModalPayment(null);
         setDetailsModalPayment(null);
+        setTrackingOrder(null);
+        setReturnModalPayment(null);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isExportModalOpen, editingNotePayment, disputeModalPayment, viewingDisputePayment, reviewModalPayment, detailsModalPayment]);
+  }, [
+    isExportModalOpen,
+    editingNotePayment,
+    disputeModalPayment,
+    viewingDisputePayment,
+    reviewModalPayment,
+    detailsModalPayment,
+    trackingOrder,
+    returnModalPayment,
+  ]);
 
   const availableStatuses = useMemo(() => {
     const base = ['COMPLETED', 'PENDING', 'APPROVED', 'CREATED', 'FAILED', 'CANCELLED', 'EXPIRED', 'REFUND_PENDING', 'REFUNDED', 'DISPUTED'];
@@ -2219,6 +2401,51 @@ export function TransactionHistoryPage({
     }
   };
 
+  const openOrderTracking = async (orderId: string) => {
+    setTrackingLoading(true);
+    setErr('');
+    try {
+      const detail = await apiRequest<Record<string, unknown>>(
+        `/api/v1/commerce/orders/${encodeURIComponent(orderId)}`
+      );
+      setTrackingOrder(detail);
+    } catch (e) {
+      setErr(formatUserError(e, 'Unable to load order tracking details.'));
+    } finally {
+      setTrackingLoading(false);
+    }
+  };
+
+  const handleSubmitReturn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!returnModalPayment) return;
+    setSubmittingReturn(true);
+    setErr('');
+    setMsg('');
+    try {
+      const orderId = String(returnModalPayment.order_id);
+      await apiRequest(`/api/v1/commerce/orders/${encodeURIComponent(orderId)}/returns`, {
+        method: 'POST',
+        body: JSON.stringify({
+          reasonCategory: returnReasonCategory,
+          description: returnDescription.trim(),
+          evidenceRef: returnEvidenceRef.trim() || undefined,
+        }),
+      });
+      setMsg(
+        `Return request submitted for order ${String(returnModalPayment.order_reference)}. Awaiting merchant review.`
+      );
+      setReturnModalPayment(null);
+      setReturnDescription('');
+      setReturnEvidenceRef('');
+      loadHistory();
+    } catch (e) {
+      setErr(formatUserError(e));
+    } finally {
+      setSubmittingReturn(false);
+    }
+  };
+
   const openDisputeModal = (p: Record<string, unknown>) => {
     setErr('');
     setDisputeModalPayment(p);
@@ -2489,6 +2716,15 @@ export function TransactionHistoryPage({
     const privateLabel = String(p.private_label || '').trim();
     const privateNote = String(p.private_note || '').trim();
     const orderIdStr = String(p.order_id);
+    const lifecycleStage = String(p.order_lifecycle_stage || p.order_status || 'PAID') as OrderLifecycleStage;
+    const lifecycleLabel = STAGE_LABELS[lifecycleStage] || humanizeStatus(lifecycleStage);
+    const canRequestReturn =
+      p.status === 'COMPLETED' &&
+      isOrderEligibleForReturn({
+        lifecycleStage,
+        paymentStatus: String(p.status || ''),
+        completedAt: p.completed_at ? String(p.completed_at) : null,
+      }).eligible;
     const canReview = p.status === 'COMPLETED' && (p.order_status === 'PAID' || p.order_status === 'FULFILLED') && !reviewedOrderIds[orderIdStr];
 
     return (
@@ -2498,6 +2734,14 @@ export function TransactionHistoryPage({
             <div className="font-medium text-sm text-ink truncate">{String(p.business_name)}</div>
             <div className="font-mono text-[11px] text-ink-muted truncate">
               <PrivacyMask>{String(p.order_reference)}</PrivacyMask>
+            </div>
+            <div className="text-[11px] text-ink-2">
+              Order: <span className="font-medium text-ink">{lifecycleLabel}</span>
+              {Boolean(p.tracking_number) && (
+                <span className="ml-2 font-mono text-ink-muted">
+                  · Track: {String(p.tracking_number)}
+                </span>
+              )}
             </div>
           </div>
           <div className="text-right shrink-0 space-y-0.5">
@@ -2546,6 +2790,15 @@ export function TransactionHistoryPage({
         )}
 
         <div className="flex flex-wrap items-center gap-2 border-t border-subtle pt-2.5">
+          <button
+            type="button"
+            disabled={trackingLoading}
+            onClick={() => void openOrderTracking(orderIdStr)}
+            className="inline-flex min-h-[36px] items-center gap-1 rounded border border-accent/50 bg-accent-soft px-2.5 py-1 text-xs font-medium text-accent cursor-pointer"
+          >
+            <Truck className="h-3 w-3" />
+            <span>Track Order</span>
+          </button>
           <button
             type="button"
             onClick={() => setDetailsModalPayment(p)}
@@ -2605,6 +2858,21 @@ export function TransactionHistoryPage({
               {reconcilingPaymentId === String(p.pi_payment_id) ? 'Reconciling...' : 'Reconcile'}
             </button>
           )}
+          {canRequestReturn && (
+            <button
+              type="button"
+              onClick={() => {
+                setReturnModalPayment(p);
+                setReturnReasonCategory('DAMAGED');
+                setReturnDescription('');
+                setReturnEvidenceRef('');
+              }}
+              className="inline-flex min-h-[36px] items-center gap-1 rounded border border-strong bg-surface-alt px-2.5 py-1 text-xs text-ink font-medium cursor-pointer"
+            >
+              <RotateCcw className="h-3 w-3" />
+              <span>Return</span>
+            </button>
+          )}
           {p.status === 'COMPLETED' && (
             <>
               <button
@@ -2649,6 +2917,15 @@ export function TransactionHistoryPage({
     const privateLabel = String(p.private_label || '').trim();
     const privateNote = String(p.private_note || '').trim();
     const orderIdStr = String(p.order_id);
+    const lifecycleStage = String(p.order_lifecycle_stage || p.order_status || 'PAID') as OrderLifecycleStage;
+    const lifecycleLabel = STAGE_LABELS[lifecycleStage] || humanizeStatus(lifecycleStage);
+    const canRequestReturn =
+      p.status === 'COMPLETED' &&
+      isOrderEligibleForReturn({
+        lifecycleStage,
+        paymentStatus: String(p.status || ''),
+        completedAt: p.completed_at ? String(p.completed_at) : null,
+      }).eligible;
     const canReview = p.status === 'COMPLETED' && (p.order_status === 'PAID' || p.order_status === 'FULFILLED') && !reviewedOrderIds[orderIdStr];
 
     return (
@@ -2711,9 +2988,12 @@ export function TransactionHistoryPage({
           <PrivacyMask>{formatPi(String(p.amountPi || '0'))}</PrivacyMask>
         </td>
         <td className="px-4 py-3 whitespace-nowrap">
-          <StatusText tone={getStatusTone(String(p.status || ''))}>
-            {humanizeStatus(p.status)}
-          </StatusText>
+          <div>
+            <StatusText tone={getStatusTone(String(p.status || ''))}>
+              {humanizeStatus(p.status)}
+            </StatusText>
+          </div>
+          <div className="text-[11px] text-ink-muted mt-0.5">{lifecycleLabel}</div>
         </td>
         <td className="px-4 py-3 text-ink-muted tabular-nums whitespace-nowrap">
           {formatDateTime(p.created_at)}
@@ -2736,6 +3016,15 @@ export function TransactionHistoryPage({
           </div>
         </td>
         <td className="px-4 py-3 text-right space-x-2.5 whitespace-nowrap">
+          <button
+            type="button"
+            disabled={trackingLoading}
+            onClick={() => void openOrderTracking(orderIdStr)}
+            className="inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline cursor-pointer"
+          >
+            <Truck className="h-3 w-3 shrink-0" />
+            <span>Track</span>
+          </button>
           <button
             type="button"
             onClick={() => setDetailsModalPayment(p)}
@@ -2777,6 +3066,20 @@ export function TransactionHistoryPage({
               className="text-xs font-medium text-accent hover:underline cursor-pointer disabled:opacity-50"
             >
               {reconcilingPaymentId === String(p.pi_payment_id) ? 'Reconciling...' : 'Reconcile'}
+            </button>
+          )}
+          {canRequestReturn && (
+            <button
+              type="button"
+              onClick={() => {
+                setReturnModalPayment(p);
+                setReturnReasonCategory('DAMAGED');
+                setReturnDescription('');
+                setReturnEvidenceRef('');
+              }}
+              className="text-xs font-medium text-ink hover:text-accent hover:underline cursor-pointer"
+            >
+              Return
             </button>
           )}
           {p.status === 'COMPLETED' && (
@@ -3870,6 +4173,250 @@ export function TransactionHistoryPage({
             </div>
           );
         })()}
+      </Modal>
+
+      {/* Order Lifecycle Tracking & Fulfillment Modal */}
+      <Modal
+        open={Boolean(trackingOrder)}
+        title={
+          trackingOrder
+            ? `Order ${String((trackingOrder.order as Record<string, unknown>)?.order_reference || '')}`
+            : 'Order Tracking'
+        }
+        eyebrow={
+          trackingOrder
+            ? String(
+                (trackingOrder.order as Record<string, unknown>)?.lifecycleLabel ||
+                  humanizeStatus((trackingOrder.order as Record<string, unknown>)?.lifecycleStage || 'PAID')
+              )
+            : undefined
+        }
+        onClose={() => setTrackingOrder(null)}
+        maxWidth="max-w-2xl"
+      >
+        {trackingOrder && (() => {
+          const ord = (trackingOrder.order || {}) as Record<string, unknown>;
+          const items = asArray<Record<string, unknown>>(trackingOrder.items);
+          const shipment = (trackingOrder.shipment || null) as Record<string, unknown> | null;
+          const timeline = asArray<Record<string, unknown>>(trackingOrder.timeline);
+          const returns = asArray<Record<string, unknown>>(trackingOrder.returns);
+          const safeTrackingUrl = shipment?.tracking_url
+            ? sanitizeHttpsImageUrl(String(shipment.tracking_url))
+            : null;
+          return (
+            <div className="space-y-4 text-xs">
+              <div className="grid grid-cols-2 gap-3 rounded-md border border-subtle bg-surface-alt p-3.5 sm:grid-cols-3">
+                <div>
+                  <div className="text-ink-muted">Lifecycle Stage</div>
+                  <div className="mt-0.5 font-semibold text-accent">
+                    {String(ord.lifecycleLabel || humanizeStatus(ord.lifecycleStage || ord.status))}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-ink-muted">Order Total</div>
+                  <div className="mt-0.5 font-mono font-semibold text-ink">
+                    {formatPi(String(ord.totalPi || '0'))}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-ink-muted">Created</div>
+                  <div className="mt-0.5 font-mono text-ink-2">{formatDateTime(ord.created_at)}</div>
+                </div>
+              </div>
+
+              {items.length > 0 && (
+                <div className="space-y-2">
+                  <div className="font-semibold text-ink">Line Items ({items.length})</div>
+                  <div className="divide-y divide-subtle rounded-md border border-subtle bg-surface-alt px-3.5">
+                    {items.map((item, idx) => (
+                      <div key={String(item.id || idx)} className="flex items-center justify-between gap-3 py-2">
+                        <div className="min-w-0">
+                          <div className="font-medium text-ink truncate">{String(item.title)}</div>
+                          <div className="text-[11px] text-ink-muted">
+                            {String(item.item_type)} × {String(item.quantity)}
+                          </div>
+                        </div>
+                        <span className="font-mono font-semibold text-ink shrink-0">
+                          {formatPi(String(item.lineTotalPi || '0'))}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {shipment && (
+                <div className="rounded-md border border-accent/40 bg-accent-soft p-3.5 space-y-1.5">
+                  <div className="flex items-center gap-2 font-semibold text-ink">
+                    <Truck className="h-4 w-4 text-accent" />
+                    <span>Carrier &amp; Shipment Tracking</span>
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 text-ink-2">
+                    <div>
+                      Carrier: <span className="font-medium text-ink">{String(shipment.carrier || 'Pending')}</span>
+                    </div>
+                    <div>
+                      Tracking #: <span className="font-mono text-ink">{String(shipment.tracking_number || 'Not assigned')}</span>
+                    </div>
+                    {Boolean(shipment.estimated_delivery_at) && (
+                      <div>
+                        Est. Delivery:{' '}
+                        <span className="font-mono text-ink">{formatDateTime(shipment.estimated_delivery_at)}</span>
+                      </div>
+                    )}
+                    {safeTrackingUrl && (
+                      <div>
+                        <a
+                          href={safeTrackingUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 font-semibold text-accent hover:underline"
+                        >
+                          <span>Track Package on Carrier Site</span>
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      </div>
+                    )}
+                  </div>
+                  {Boolean(shipment.notes) && (
+                    <div className="text-[11px] text-ink-2 pt-1">Notes: {String(shipment.notes)}</div>
+                  )}
+                </div>
+              )}
+
+              {returns.length > 0 && (
+                <div className="space-y-2">
+                  <div className="font-semibold text-ink">Return Requests ({returns.length})</div>
+                  {returns.map((ret) => (
+                    <div key={String(ret.id)} className="rounded-md border border-subtle bg-surface-alt p-3 space-y-1">
+                      <div className="flex items-center justify-between">
+                        <span className="font-medium text-ink">{humanizeStatus(ret.reason_category)}</span>
+                        <StatusText tone={ret.status === 'REJECTED' ? 'bad' : 'gold'}>
+                          {humanizeStatus(ret.status)}
+                        </StatusText>
+                      </div>
+                      <p className="text-ink-2">{String(ret.description)}</p>
+                      {Boolean(ret.merchant_notes) && (
+                        <p className="text-[11px] text-ink-muted">Merchant note: {String(ret.merchant_notes)}</p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="space-y-2">
+                <div className="font-semibold text-ink">Order Timeline</div>
+                {timeline.length === 0 ? (
+                  <p className="text-ink-muted">No timeline events recorded yet.</p>
+                ) : (
+                  <ol className="space-y-2 border-l-2 border-accent/40 pl-3.5">
+                    {timeline.map((ev) => (
+                      <li key={String(ev.id)} className="space-y-0.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-semibold text-ink">{String(ev.title)}</span>
+                          <span className="font-mono text-[10px] text-ink-muted">
+                            {formatDateTime(ev.created_at)}
+                          </span>
+                        </div>
+                        {Boolean(ev.description) && (
+                          <p className="text-ink-2">{String(ev.description)}</p>
+                        )}
+                      </li>
+                    ))}
+                  </ol>
+                )}
+              </div>
+
+              <div className="flex justify-end border-t border-subtle pt-3">
+                <Button type="button" variant="secondary" size="sm" onClick={() => setTrackingOrder(null)}>
+                  Close
+                </Button>
+              </div>
+            </div>
+          );
+        })()}
+      </Modal>
+
+      {/* Buyer Return Request Modal */}
+      <Modal
+        open={Boolean(returnModalPayment)}
+        title="Submit Order Return Request"
+        eyebrow={
+          returnModalPayment
+            ? `${String(returnModalPayment.order_reference)} · ${String(returnModalPayment.business_name)}`
+            : undefined
+        }
+        onClose={() => setReturnModalPayment(null)}
+      >
+        {returnModalPayment && (
+          <form onSubmit={handleSubmitReturn} className="space-y-4 text-xs">
+            <AlertBanner
+              variant="info"
+              message="Submitting a return opens a tracked RMA request with the merchant. Approved returns enter REFUND_PENDING until the merchant records an on-chain verified Pi refund transaction."
+            />
+
+            <label className="block space-y-1.5">
+              <span className="block font-medium text-ink-2">Return Reason</span>
+              <select
+                value={returnReasonCategory}
+                onChange={(e) =>
+                  setReturnReasonCategory(
+                    e.target.value as
+                      | 'DAMAGED'
+                      | 'NOT_AS_DESCRIBED'
+                      | 'MISSING_ITEMS'
+                      | 'WRONG_ITEM'
+                      | 'CHANGED_MIND'
+                      | 'OTHER'
+                  )
+                }
+                className="w-full min-h-[42px] rounded-md border border-strong bg-surface-alt px-3 py-2 text-xs text-ink focus:border-accent focus:outline-none"
+              >
+                <option value="DAMAGED">Item Arrived Damaged</option>
+                <option value="NOT_AS_DESCRIBED">Not As Described</option>
+                <option value="MISSING_ITEMS">Missing Items / Parts</option>
+                <option value="WRONG_ITEM">Wrong Item Sent</option>
+                <option value="CHANGED_MIND">Changed Mind / Unopened Return</option>
+                <option value="OTHER">Other Issue</option>
+              </select>
+            </label>
+
+            <label className="block space-y-1.5">
+              <span className="block font-medium text-ink-2">Details (min 10 chars)</span>
+              <textarea
+                required
+                minLength={10}
+                maxLength={2000}
+                rows={4}
+                value={returnDescription}
+                onChange={(e) => setReturnDescription(e.target.value)}
+                placeholder="Describe item condition, packaging state, and why you are requesting a return..."
+                className="w-full rounded-md border border-strong bg-surface-alt px-3 py-2 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
+              />
+            </label>
+
+            <label className="block space-y-1.5">
+              <span className="block font-medium text-ink-2">Photo / Reference Link (Optional)</span>
+              <input
+                type="text"
+                maxLength={500}
+                value={returnEvidenceRef}
+                onChange={(e) => setReturnEvidenceRef(e.target.value)}
+                placeholder="Optional HTTPS image or courier reference"
+                className="w-full min-h-[42px] rounded-md border border-strong bg-surface-alt px-3 py-2 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
+              />
+            </label>
+
+            <div className="flex justify-end gap-2 border-t border-subtle pt-3">
+              <Button type="button" variant="secondary" size="sm" onClick={() => setReturnModalPayment(null)}>
+                Cancel
+              </Button>
+              <Button type="submit" size="sm" disabled={submittingReturn}>
+                {submittingReturn ? 'Submitting...' : 'Submit Return Request'}
+              </Button>
+            </div>
+          </form>
+        )}
       </Modal>
 
       <QrScannerModal

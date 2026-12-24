@@ -3,19 +3,41 @@ import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import {
+  decryptSecret,
   encryptSecret,
   generateApiKeyPair,
   generateOpaqueToken,
   isSafeHttpUrl,
   isSafeWebhookUrl,
   sha256Hex,
+  verifyHmacSignature,
 } from '../../../../packages/security/src/crypto.ts';
 import { piToStroops, stroopsToPi } from '../../../../packages/payment-core/src/decimal-money.ts';
 import { calculateCommission } from '../../../../packages/payment-core/src/commission-engine.ts';
 import { PiNetworkClient } from '../../../../packages/payment-core/src/pi-network-client.ts';
 import { assertValidPaymentTransition } from '../../../../packages/payment-core/src/state-machine.ts';
 import { SUBSCRIPTION_PLANS } from '../../../../packages/shared/src/pi-constants.ts';
-import { PaymentStatus, PlanTier, UserRole } from '../../../../packages/shared/src/types.ts';
+import {
+  ConnectorSourceType,
+  ConnectorType,
+  OrderLifecycleStage,
+  PaymentStatus,
+  PlanTier,
+  UserRole,
+} from '../../../../packages/shared/src/types.ts';
+import {
+  createMerchantConnector,
+  deriveAvailabilityStatus,
+  isAllowedConnectorTargetUrl,
+  parseCsvCatalogItems,
+  type CanonicalCatalogItem,
+} from '../../../../packages/shared/src/merchant-connector.ts';
+import {
+  STAGE_LABELS,
+  mapLifecycleStageToLegacyOrderStatus,
+  normalizeLifecycleStage,
+  validateLifecycleTransition,
+} from '../../../../packages/shared/src/order-lifecycle.ts';
 import {
   checkHighValueWebAuthnRequirement,
   requireAuth,
@@ -34,6 +56,277 @@ export function createMerchantsRouter(
   piClient: PiNetworkClient = new PiNetworkClient()
 ): Router {
   const router = Router();
+
+  function upsertSyncedCatalogItems(params: {
+    merchantId: string;
+    storeId: string | null;
+    items: CanonicalCatalogItem[];
+    deactivatedExternalIds?: string[];
+    conflictMode: 'UPDATE' | 'SKIP';
+    syncType: 'FULL_IMPORT' | 'INVENTORY_SYNC' | 'PRICE_SYNC' | 'CSV_IMPORT' | 'WEBHOOK_DELTA';
+  }) {
+    const { merchantId, storeId, items, deactivatedExternalIds = [], conflictMode, syncType } = params;
+    const categories = db.prepare('SELECT id, slug FROM categories').all() as Array<{ id: string; slug: string }>;
+    const catBySlug = new Map(categories.map((cat) => [cat.slug.toLowerCase(), cat.id]));
+    const fallbackCategoryId = categories[0]?.id || 'cat_digital';
+
+    let itemsCreated = 0;
+    let itemsUpdated = 0;
+    let itemsSkipped = 0;
+    let itemsFailed = 0;
+    const errors: string[] = [];
+
+    const tx = db.transaction(() => {
+      for (const item of items) {
+        try {
+          const categoryId = catBySlug.get(item.categorySlug.toLowerCase()) || fallbackCategoryId;
+          const priceStroops = piToStroops(item.pricePi);
+          const regionsJson = JSON.stringify(item.deliveryRegions.length > 0 ? item.deliveryRegions : ['GLOBAL']);
+          const variantsJson = JSON.stringify(item.variants || []);
+          const attributesJson = JSON.stringify(item.attributes || {});
+          const availabilityStatus = deriveAvailabilityStatus(item.stockQuantity, item.isActive);
+
+          let existing: { id: string; sku: string } | undefined;
+          if (storeId && item.externalProductId) {
+            existing = db
+              .prepare(
+                `SELECT id, sku FROM products
+                 WHERE merchant_id = ? AND external_store_id = ? AND external_product_id = ?
+                 LIMIT 1`
+              )
+              .get(merchantId, storeId, item.externalProductId) as { id: string; sku: string } | undefined;
+          }
+          if (!existing) {
+            existing = db
+              .prepare('SELECT id, sku FROM products WHERE merchant_id = ? AND UPPER(sku) = UPPER(?) LIMIT 1')
+              .get(merchantId, item.sku) as { id: string; sku: string } | undefined;
+          }
+
+          if (existing) {
+            if (conflictMode === 'SKIP') {
+              itemsSkipped += 1;
+              continue;
+            }
+            if (syncType === 'INVENTORY_SYNC') {
+              db.prepare(
+                `UPDATE products
+                 SET availability_status = ?, is_active = ?, last_synced_at = datetime('now'), updated_at = datetime('now')
+                 WHERE id = ? AND merchant_id = ?`
+              ).run(availabilityStatus, item.isActive ? 1 : 0, existing.id, merchantId);
+              db.prepare("UPDATE inventory SET quantity_available = ?, updated_at = datetime('now') WHERE product_id = ?").run(
+                item.stockQuantity,
+                existing.id
+              );
+            } else if (syncType === 'PRICE_SYNC') {
+              db.prepare(
+                `UPDATE products
+                 SET price_stroops = ?, discount_bps = ?, last_synced_at = datetime('now'), updated_at = datetime('now')
+                 WHERE id = ? AND merchant_id = ?`
+              ).run(priceStroops, item.discountBps, existing.id, merchantId);
+            } else {
+              db.prepare(
+                `UPDATE products
+                 SET category_id = ?, title = ?, description = ?, price_stroops = ?, discount_bps = ?,
+                     delivery_regions_json = ?, image_url = COALESCE(?, image_url),
+                     is_active = ?, variants_json = COALESCE(?, variants_json), attributes_json = COALESCE(?, attributes_json), availability_status = ?,
+                     source_type = ?, external_product_id = COALESCE(?, external_product_id),
+                     external_store_id = COALESCE(?, external_store_id),
+                     last_synced_at = datetime('now'), updated_at = datetime('now')
+                 WHERE id = ? AND merchant_id = ?`
+              ).run(
+                categoryId,
+                item.title,
+                item.description,
+                priceStroops,
+                item.discountBps,
+                regionsJson,
+                item.imageUrl || null,
+                item.isActive ? 1 : 0,
+                item.variants && item.variants.length > 0 ? variantsJson : null,
+                item.attributes && Object.keys(item.attributes).length > 0 ? attributesJson : null,
+                availabilityStatus,
+                item.sourceType,
+                item.externalProductId || null,
+                storeId,
+                existing.id,
+                merchantId
+              );
+              db.prepare("UPDATE inventory SET quantity_available = ?, updated_at = datetime('now') WHERE product_id = ?").run(
+                item.stockQuantity,
+                existing.id
+              );
+            }
+            itemsUpdated += 1;
+          } else {
+            const productId = `prd_${crypto.randomUUID().replace(/-/g, '')}`;
+            const invId = `inv_${crypto.randomUUID().replace(/-/g, '')}`;
+            db.prepare(
+              `INSERT INTO products (
+                 id, merchant_id, category_id, sku, title, description, price_stroops, discount_bps,
+                 delivery_regions_json, image_url, is_active, variants_json, attributes_json,
+                 availability_status, source_type, external_product_id, external_store_id, last_synced_at
+               )
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`
+            ).run(
+              productId,
+              merchantId,
+              categoryId,
+              item.sku,
+              item.title,
+              item.description,
+              priceStroops,
+              item.discountBps,
+              regionsJson,
+              item.imageUrl || null,
+              item.isActive ? 1 : 0,
+              variantsJson,
+              attributesJson,
+              availabilityStatus,
+              item.sourceType,
+              item.externalProductId || null,
+              storeId
+            );
+            db.prepare(
+              `INSERT INTO inventory (id, product_id, quantity_available, reserved_quantity)
+               VALUES (?, ?, ?, 0)`
+            ).run(invId, productId, item.stockQuantity);
+            itemsCreated += 1;
+          }
+        } catch (err) {
+          itemsFailed += 1;
+          errors.push(`${item.sku}: ${err instanceof Error ? err.message : 'Sync row error'}`);
+        }
+      }
+
+      for (const extId of deactivatedExternalIds) {
+        if (!storeId || !extId) continue;
+        const info = db
+          .prepare(
+            `UPDATE products
+             SET is_active = 0, availability_status = 'DISCONTINUED', last_synced_at = datetime('now'), updated_at = datetime('now')
+             WHERE merchant_id = ? AND external_store_id = ? AND external_product_id = ?`
+          )
+          .run(merchantId, storeId, extId);
+        if (info.changes > 0) itemsUpdated += 1;
+      }
+    });
+    tx();
+
+    return { itemsCreated, itemsUpdated, itemsSkipped, itemsFailed, errors };
+  }
+
+  // Signed inbound connector webhook endpoint (cryptographically verified with stored HMAC secret)
+  router.post('/stores/:id/connector-webhook', async (req, res) => {
+    const storeId = req.params.id;
+    const rawBody = (req as unknown as { rawBody?: string }).rawBody ?? JSON.stringify(req.body ?? {});
+    if (!rawBody || rawBody.length > 512_000) {
+      return res.status(400).json({ error: 'INVALID_WEBHOOK_PAYLOAD' });
+    }
+
+    let connectorRow: Record<string, unknown> | undefined;
+    try {
+      connectorRow = db
+        .prepare('SELECT * FROM merchant_store_connectors WHERE store_id = ?')
+        .get(storeId) as Record<string, unknown> | undefined;
+    } catch (err) {
+      if (isMissingSchemaError(err)) {
+        return res.status(404).json({ error: 'CONNECTOR_WEBHOOK_NOT_CONFIGURED' });
+      }
+      throw err;
+    }
+
+    if (!connectorRow || !connectorRow.webhook_secret_enc) {
+      return res.status(404).json({ error: 'CONNECTOR_WEBHOOK_NOT_CONFIGURED' });
+    }
+
+    const webhookSecret = decryptSecret(String(connectorRow.webhook_secret_enc));
+    if (!webhookSecret) {
+      return res.status(500).json({ error: 'WEBHOOK_SECRET_DECRYPT_FAILED' });
+    }
+
+    const sigCheck = verifyHmacSignature(
+      webhookSecret,
+      req.header('x-ptc-timestamp'),
+      req.header('x-ptc-signature'),
+      rawBody
+    );
+    if (!sigCheck.valid) {
+      return res.status(401).json({ error: 'INVALID_WEBHOOK_SIGNATURE', message: sigCheck.reason });
+    }
+
+    let payload: unknown = req.body;
+    if (typeof payload !== 'object' || payload === null) {
+      try {
+        payload = JSON.parse(rawBody);
+      } catch {
+        return res.status(400).json({ error: 'INVALID_JSON' });
+      }
+    }
+
+    const connector = createMerchantConnector(String(connectorRow.connector_type));
+    const delta = await connector.handleWebhook(
+      {
+        'x-shopify-topic': req.header('x-shopify-topic'),
+        'x-wc-webhook-topic': req.header('x-wc-webhook-topic'),
+      },
+      payload
+    );
+
+    const jobId = `sync_${crypto.randomUUID().replace(/-/g, '')}`;
+    db.prepare(
+      `INSERT INTO synchronization_jobs (
+         id, merchant_id, store_id, job_type, trigger_source, status, items_total, payload_snapshot_json
+       )
+       VALUES (?, ?, ?, 'WEBHOOK_DELTA', 'WEBHOOK', 'RUNNING', ?, ?)`
+    ).run(
+      jobId,
+      String(connectorRow.merchant_id),
+      storeId,
+      delta.items.length + delta.deactivatedExternalIds.length,
+      JSON.stringify({ items: delta.items, deactivatedExternalIds: delta.deactivatedExternalIds }).slice(0, 64_000)
+    );
+
+    const summary = upsertSyncedCatalogItems({
+      merchantId: String(connectorRow.merchant_id),
+      storeId,
+      items: delta.items,
+      deactivatedExternalIds: delta.deactivatedExternalIds,
+      conflictMode: 'UPDATE',
+      syncType: 'WEBHOOK_DELTA',
+    });
+
+    const jobStatus = summary.itemsFailed > 0 ? (summary.itemsCreated + summary.itemsUpdated > 0 ? 'PARTIAL' : 'FAILED') : 'SUCCEEDED';
+    db.transaction(() => {
+      db.prepare(
+        `UPDATE synchronization_jobs
+         SET status = ?, items_created = ?, items_updated = ?, items_skipped = ?, items_failed = ?,
+             error_summary = ?, error_details_json = ?, completed_at = datetime('now')
+         WHERE id = ?`
+      ).run(
+        jobStatus,
+        summary.itemsCreated,
+        summary.itemsUpdated,
+        summary.itemsSkipped,
+        summary.itemsFailed,
+        summary.errors[0] || null,
+        JSON.stringify(summary.errors.slice(0, 50)),
+        jobId
+      );
+      db.prepare(
+        `UPDATE merchant_store_connectors
+         SET sync_status = ?, last_synced_at = datetime('now'), last_sync_error = ?, updated_at = datetime('now')
+         WHERE store_id = ?`
+      ).run(jobStatus === 'FAILED' ? 'ERROR' : 'HEALTHY', summary.errors[0] || null, storeId);
+    })();
+
+    return res.json({
+      processed: true,
+      jobId,
+      eventType: delta.eventType,
+      status: jobStatus,
+      ...summary,
+    });
+  });
 
   router.use(requireAuth, requireRole(UserRole.MERCHANT, UserRole.ADMIN, UserRole.SUPER_ADMIN));
 
@@ -761,6 +1054,19 @@ export function createMerchantsRouter(
       discountBps: z.number().int().min(0).max(5000).default(0),
       deliveryRegions: z.array(z.string()).min(1).default(['GLOBAL']),
       imageUrl: z.string().max(300).optional(),
+      variants: z
+        .array(
+          z.object({
+            sku: z.string().min(1).max(60),
+            label: z.string().min(1).max(80),
+            pricePi: z.union([z.string(), z.number()]).optional(),
+            stock: z.number().int().min(0).optional(),
+          })
+        )
+        .max(40)
+        .optional(),
+      attributes: z.record(z.string().max(60), z.string().max(240)).optional(),
+      availabilityStatus: z.enum(['IN_STOCK', 'LOW_STOCK', 'OUT_OF_STOCK', 'DISCONTINUED']).optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() });
@@ -817,7 +1123,23 @@ export function createMerchantsRouter(
     });
     tx();
 
-    return res.status(201).json({ productId, priceStroops });
+    const derivedAvail = parsed.data.availabilityStatus || deriveAvailabilityStatus(parsed.data.stock, true);
+    try {
+      db.prepare(
+        `UPDATE products
+         SET variants_json = ?, attributes_json = ?, availability_status = ?, source_type = 'MANUAL'
+         WHERE id = ?`
+      ).run(
+        JSON.stringify(parsed.data.variants || []),
+        JSON.stringify(parsed.data.attributes || {}),
+        derivedAvail,
+        productId
+      );
+    } catch (err) {
+      if (!isMissingSchemaError(err)) throw err;
+    }
+
+    return res.status(201).json({ productId, priceStroops, availabilityStatus: derivedAvail });
   });
 
   router.post('/services', (req, res) => {
@@ -937,6 +1259,19 @@ export function createMerchantsRouter(
       deliveryRegions: z.array(z.string().min(1)).min(1).optional(),
       imageUrl: z.string().max(300).optional(),
       isActive: z.boolean().optional(),
+      variants: z
+        .array(
+          z.object({
+            sku: z.string().min(1).max(60),
+            label: z.string().min(1).max(80),
+            pricePi: z.union([z.string(), z.number()]).optional(),
+            stock: z.number().int().min(0).optional(),
+          })
+        )
+        .max(40)
+        .optional(),
+      attributes: z.record(z.string().max(60), z.string().max(240)).optional(),
+      availabilityStatus: z.enum(['IN_STOCK', 'LOW_STOCK', 'OUT_OF_STOCK', 'DISCONTINUED']).optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() });
@@ -1009,12 +1344,32 @@ export function createMerchantsRouter(
     });
     tx();
 
+    const nextAvail = parsed.data.availabilityStatus || deriveAvailabilityStatus(nextStock, nextActive === 1);
+    try {
+      db.prepare(
+        `UPDATE products
+         SET variants_json = COALESCE(?, variants_json),
+             attributes_json = COALESCE(?, attributes_json),
+             availability_status = ?
+         WHERE id = ? AND merchant_id = ?`
+      ).run(
+        parsed.data.variants ? JSON.stringify(parsed.data.variants) : null,
+        parsed.data.attributes ? JSON.stringify(parsed.data.attributes) : null,
+        nextAvail,
+        productId,
+        merchantId
+      );
+    } catch (err) {
+      if (!isMissingSchemaError(err)) throw err;
+    }
+
     return res.json({
       updated: true,
       productId,
       pricePi: stroopsToPi(nextPriceStroops),
       stock: nextStock,
       isActive: nextActive === 1,
+      availabilityStatus: nextAvail,
     });
   });
 
@@ -1280,6 +1635,44 @@ export function createMerchantsRouter(
       }
     });
     tx();
+
+    try {
+      const stage = tracking ? OrderLifecycleStage.SHIPPED : OrderLifecycleStage.DELIVERED;
+      db.transaction(() => {
+        db.prepare(
+          `UPDATE orders
+           SET lifecycle_stage = ?,
+               shipped_at = CASE WHEN ? = 'SHIPPED' THEN COALESCE(shipped_at, datetime('now')) ELSE shipped_at END,
+               delivered_at = CASE WHEN ? = 'DELIVERED' THEN COALESCE(delivered_at, datetime('now')) ELSE delivered_at END
+           WHERE id = ? AND merchant_id = ?`
+        ).run(stage, stage, stage, orderId, merchantId);
+        db.prepare(
+          `INSERT INTO order_timeline_events (id, order_id, stage, actor_type, actor_user_id, title, description)
+           VALUES (?, ?, ?, 'MERCHANT', ?, ?, ?)`
+        ).run(
+          `ote_${crypto.randomUUID().replace(/-/g, '')}`,
+          orderId,
+          stage,
+          req.auth!.userId,
+          STAGE_LABELS[stage],
+          summaryParts.join(' · ')
+        );
+        if (tracking) {
+          db.prepare(
+            `INSERT INTO order_shipments (id, order_id, merchant_id, tracking_number, shipped_at, notes)
+             VALUES (?, ?, ?, ?, datetime('now'), ?)
+             ON CONFLICT(order_id) DO UPDATE SET
+               tracking_number = excluded.tracking_number,
+               shipped_at = COALESCE(order_shipments.shipped_at, datetime('now')),
+               notes = COALESCE(excluded.notes, order_shipments.notes),
+               updated_at = datetime('now')`
+          ).run(`shp_${crypto.randomUUID().replace(/-/g, '')}`, orderId, merchantId, tracking, note || null);
+        }
+      })();
+    } catch (err) {
+      if (!isMissingSchemaError(err)) throw err;
+    }
+
     return res.json({
       fulfilled: true,
       orderId,
@@ -2406,6 +2799,1022 @@ export function createMerchantsRouter(
       payoutTxid: null,
       idempotent: false,
       message: 'Seller payout queued for manual settlement review. On-chain TXID will remain empty until a verified payout completes.',
+    });
+  });
+
+  // =========================================================================
+  // MODULAR STOREFRONT CONNECTORS, INVENTORY SYNC JOBS, ORDER LIFECYCLE & RETURNS
+  // =========================================================================
+
+  router.get('/stores/:id/connector', (req, res) => {
+    const merchantId = resolveMerchantId(req);
+    if (!merchantId) return res.status(404).json({ error: 'MERCHANT_NOT_FOUND' });
+    const storeId = req.params.id;
+
+    const store = db
+      .prepare('SELECT * FROM merchant_stores WHERE id = ? AND merchant_id = ?')
+      .get(storeId, merchantId) as Record<string, unknown> | undefined;
+    if (!store) return res.status(404).json({ error: 'STORE_NOT_FOUND' });
+
+    try {
+      const connectorRow = db
+        .prepare('SELECT * FROM merchant_store_connectors WHERE store_id = ? AND merchant_id = ?')
+        .get(storeId, merchantId) as Record<string, unknown> | undefined;
+      const jobs = db
+        .prepare(
+          `SELECT id, job_type, trigger_source, status, items_total, items_created, items_updated,
+                  items_skipped, items_failed, retry_count, max_retries, error_summary, started_at, completed_at
+           FROM synchronization_jobs
+           WHERE merchant_id = ? AND store_id = ?
+           ORDER BY created_at DESC
+           LIMIT 15`
+        )
+        .all(merchantId, storeId) as Array<Record<string, unknown>>;
+
+      let credFlags = { hasApiKey: false, hasApiSecret: false, hasAccessToken: false };
+      if (connectorRow?.credentials_enc) {
+        const plain = decryptSecret(String(connectorRow.credentials_enc));
+        if (plain) {
+          try {
+            const parsedCreds = JSON.parse(plain) as Record<string, unknown>;
+            credFlags = {
+              hasApiKey: Boolean(parsedCreds.apiKey),
+              hasApiSecret: Boolean(parsedCreds.apiSecret),
+              hasAccessToken: Boolean(parsedCreds.accessToken),
+            };
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      return res.json({
+        connector: connectorRow
+          ? {
+              id: connectorRow.id,
+              storeId: connectorRow.store_id,
+              connectorType: connectorRow.connector_type,
+              syncMode: connectorRow.sync_mode,
+              syncStatus: connectorRow.sync_status,
+              apiBaseUrl: connectorRow.api_base_url,
+              settings: JSON.parse(String(connectorRow.settings_json || '{}')),
+              lastSyncedAt: connectorRow.last_synced_at,
+              lastSyncError: connectorRow.last_sync_error,
+              hasWebhookSecret: Boolean(connectorRow.webhook_secret_enc),
+              ...credFlags,
+            }
+          : null,
+        jobs,
+      });
+    } catch (err) {
+      if (isMissingSchemaError(err)) {
+        return res.json({ connector: null, jobs: [], migrationRequired: true });
+      }
+      throw err;
+    }
+  });
+
+  router.put('/stores/:id/connector', (req, res) => {
+    const merchantId = resolveMerchantId(req);
+    if (!merchantId) return res.status(404).json({ error: 'MERCHANT_NOT_FOUND' });
+    const storeId = req.params.id;
+    const isProduction = process.env.NODE_ENV === 'production';
+
+    const store = db
+      .prepare('SELECT id, platform FROM merchant_stores WHERE id = ? AND merchant_id = ?')
+      .get(storeId, merchantId) as Record<string, unknown> | undefined;
+    if (!store) return res.status(404).json({ error: 'STORE_NOT_FOUND' });
+
+    const parsed = z
+      .object({
+        connectorType: z.nativeEnum(ConnectorType),
+        syncMode: z.enum(['MANUAL', 'WEBHOOK', 'SCHEDULED']).default('MANUAL'),
+        apiBaseUrl: z.string().trim().max(300).optional().or(z.literal('')),
+        apiKey: z.string().trim().max(300).optional(),
+        apiSecret: z.string().trim().max(300).optional(),
+        accessToken: z.string().trim().max(500).optional(),
+        rotateWebhookSecret: z.boolean().default(false),
+        settings: z.record(z.string(), z.unknown()).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() });
+
+    const d = parsed.data;
+    if (d.apiBaseUrl && d.apiBaseUrl.trim()) {
+      const targetCheck = isAllowedConnectorTargetUrl(d.apiBaseUrl, !isProduction);
+      if (!targetCheck.valid) {
+        return res.status(400).json({ error: 'INVALID_CONNECTOR_URL', message: targetCheck.reason });
+      }
+    }
+
+    const existing = db
+      .prepare('SELECT * FROM merchant_store_connectors WHERE store_id = ? AND merchant_id = ?')
+      .get(storeId, merchantId) as Record<string, unknown> | undefined;
+
+    let prevCreds: Record<string, unknown> = {};
+    if (existing?.credentials_enc) {
+      const plain = decryptSecret(String(existing.credentials_enc));
+      if (plain) {
+        try {
+          prevCreds = JSON.parse(plain) as Record<string, unknown>;
+        } catch {
+          prevCreds = {};
+        }
+      }
+    }
+
+    const mergedCreds = {
+      apiKey: d.apiKey !== undefined ? d.apiKey : prevCreds.apiKey,
+      apiSecret: d.apiSecret !== undefined ? d.apiSecret : prevCreds.apiSecret,
+      accessToken: d.accessToken !== undefined ? d.accessToken : prevCreds.accessToken,
+    };
+    const credentialsEnc = encryptSecret(JSON.stringify(mergedCreds));
+
+    let generatedWebhookSecret: string | null = null;
+    let webhookSecretHash = existing?.webhook_secret_hash ? String(existing.webhook_secret_hash) : null;
+    let webhookSecretEnc = existing?.webhook_secret_enc ? String(existing.webhook_secret_enc) : null;
+    if (!webhookSecretEnc || d.rotateWebhookSecret) {
+      generatedWebhookSecret = `cwh_${generateOpaqueToken(20)}`;
+      webhookSecretHash = sha256Hex(generatedWebhookSecret);
+      webhookSecretEnc = encryptSecret(generatedWebhookSecret);
+    }
+
+    const connectorId = existing ? String(existing.id) : `conn_${crypto.randomUUID().replace(/-/g, '')}`;
+    const settingsJson = JSON.stringify(d.settings || (existing ? JSON.parse(String(existing.settings_json || '{}')) : {}));
+
+    db.transaction(() => {
+      db.prepare(
+        `INSERT INTO merchant_store_connectors (
+           id, store_id, merchant_id, connector_type, sync_mode, sync_status,
+           api_base_url, credentials_enc, webhook_secret_hash, webhook_secret_enc, settings_json
+         )
+         VALUES (?, ?, ?, ?, ?, 'CONFIGURED', ?, ?, ?, ?, ?)
+         ON CONFLICT(store_id) DO UPDATE SET
+           connector_type = excluded.connector_type,
+           sync_mode = excluded.sync_mode,
+           api_base_url = excluded.api_base_url,
+           credentials_enc = excluded.credentials_enc,
+           webhook_secret_hash = COALESCE(excluded.webhook_secret_hash, merchant_store_connectors.webhook_secret_hash),
+           webhook_secret_enc = COALESCE(excluded.webhook_secret_enc, merchant_store_connectors.webhook_secret_enc),
+           settings_json = excluded.settings_json,
+           updated_at = datetime('now')`
+      ).run(
+        connectorId,
+        storeId,
+        merchantId,
+        d.connectorType,
+        d.syncMode,
+        d.apiBaseUrl ? d.apiBaseUrl.trim() : null,
+        credentialsEnc,
+        webhookSecretHash,
+        webhookSecretEnc,
+        settingsJson
+      );
+
+      writeAuditLog(db, {
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+        action: 'STORE_CONNECTOR_CONFIGURED',
+        entityType: 'merchant_store_connector',
+        entityId: connectorId,
+        natureOfChange: `Configured ${d.connectorType} connector (${d.syncMode}) for store ${storeId}`,
+        metadata: { storeId, connectorType: d.connectorType, syncMode: d.syncMode },
+        ipAddress: req.ip,
+      });
+    })();
+
+    return res.json({
+      configured: true,
+      connectorId,
+      storeId,
+      connectorType: d.connectorType,
+      syncMode: d.syncMode,
+      webhookEndpointPath: `/api/v1/merchants/stores/${storeId}/connector-webhook`,
+      webhookSecret: generatedWebhookSecret,
+    });
+  });
+
+  router.post('/stores/:id/authenticate', async (req, res) => {
+    const merchantId = resolveMerchantId(req);
+    if (!merchantId) return res.status(404).json({ error: 'MERCHANT_NOT_FOUND' });
+    const storeId = req.params.id;
+    const isProduction = process.env.NODE_ENV === 'production';
+
+    const connRow = db
+      .prepare('SELECT * FROM merchant_store_connectors WHERE store_id = ? AND merchant_id = ?')
+      .get(storeId, merchantId) as Record<string, unknown> | undefined;
+    if (!connRow) {
+      return res.status(404).json({ error: 'CONNECTOR_NOT_CONFIGURED', message: 'Save connector settings before testing authentication.' });
+    }
+
+    if (connRow.api_base_url) {
+      const targetCheck = isAllowedConnectorTargetUrl(String(connRow.api_base_url), !isProduction);
+      if (!targetCheck.valid) {
+        return res.status(400).json({ error: 'INVALID_CONNECTOR_URL', message: targetCheck.reason });
+      }
+    }
+
+    let creds: Record<string, string | undefined> = {};
+    if (connRow.credentials_enc) {
+      const plain = decryptSecret(String(connRow.credentials_enc));
+      if (plain) creds = JSON.parse(plain) as Record<string, string | undefined>;
+    }
+
+    const connector = createMerchantConnector(String(connRow.connector_type));
+    let authResult;
+    try {
+      authResult = await connector.authenticate({
+        connectorType: String(connRow.connector_type) as ConnectorType,
+        apiBaseUrl: connRow.api_base_url ? String(connRow.api_base_url) : null,
+        apiKey: creds.apiKey,
+        apiSecret: creds.apiSecret,
+        accessToken: creds.accessToken,
+      });
+    } catch (err) {
+      authResult = {
+        authenticated: false,
+        connectorType: String(connRow.connector_type) as ConnectorType,
+        message: err instanceof Error ? err.message : 'Connector authentication probe failed',
+      };
+    }
+
+    db.prepare(
+      `UPDATE merchant_store_connectors
+       SET sync_status = ?, last_sync_error = ?, updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(authResult.authenticated ? 'AUTHENTICATED' : 'ERROR', authResult.authenticated ? null : authResult.message, String(connRow.id));
+
+    return res.status(authResult.authenticated ? 200 : 400).json(authResult);
+  });
+
+  router.post('/stores/:id/import-csv', async (req, res) => {
+    const merchantId = resolveMerchantId(req);
+    if (!merchantId) return res.status(404).json({ error: 'MERCHANT_NOT_FOUND' });
+    const storeId = req.params.id;
+
+    const store = db
+      .prepare('SELECT id, store_name FROM merchant_stores WHERE id = ? AND merchant_id = ?')
+      .get(storeId, merchantId) as Record<string, unknown> | undefined;
+    if (!store) return res.status(404).json({ error: 'STORE_NOT_FOUND' });
+
+    const parsed = z
+      .object({
+        csvContent: z.string().min(10).max(500_000).optional(),
+        items: z.array(z.record(z.string(), z.unknown())).max(500).optional(),
+        conflictMode: z.enum(['UPDATE', 'SKIP']).default('UPDATE'),
+        dryRun: z.boolean().default(false),
+      })
+      .safeParse(req.body);
+    if (!parsed.success || (!parsed.data.csvContent && (!parsed.data.items || parsed.data.items.length === 0))) {
+      return res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Provide csvContent or a non-empty items array.' });
+    }
+
+    let fetchResult;
+    try {
+      if (parsed.data.csvContent) {
+        fetchResult = parseCsvCatalogItems(parsed.data.csvContent, ConnectorSourceType.CSV);
+      } else {
+        const connector = createMerchantConnector(ConnectorType.CUSTOM_API);
+        fetchResult = await connector.importProducts(
+          { connectorType: ConnectorType.CUSTOM_API },
+          { items: parsed.data.items }
+        );
+      }
+    } catch (err) {
+      return res.status(400).json({ error: 'CATALOG_PARSE_FAILED', message: err instanceof Error ? err.message : 'Unable to parse catalog feed' });
+    }
+
+    if (parsed.data.dryRun) {
+      return res.json({
+        dryRun: true,
+        totalValid: fetchResult.items.length,
+        preview: fetchResult.items.slice(0, 50),
+        warnings: fetchResult.warnings,
+      });
+    }
+
+    const jobId = `sync_${crypto.randomUUID().replace(/-/g, '')}`;
+    const snapshot = JSON.stringify({
+      conflictMode: parsed.data.conflictMode,
+      items: fetchResult.items,
+    }).slice(0, 64_000);
+
+    db.prepare(
+      `INSERT INTO synchronization_jobs (
+         id, merchant_id, store_id, job_type, trigger_source, status, items_total, payload_snapshot_json
+       )
+       VALUES (?, ?, ?, 'CSV_IMPORT', 'MERCHANT_MANUAL', 'RUNNING', ?, ?)`
+    ).run(jobId, merchantId, storeId, fetchResult.items.length, snapshot);
+
+    const summary = upsertSyncedCatalogItems({
+      merchantId,
+      storeId,
+      items: fetchResult.items,
+      conflictMode: parsed.data.conflictMode,
+      syncType: 'CSV_IMPORT',
+    });
+
+    const allErrors = [...fetchResult.warnings, ...summary.errors];
+    const finalStatus =
+      summary.itemsFailed > 0
+        ? summary.itemsCreated + summary.itemsUpdated > 0
+          ? 'PARTIAL'
+          : 'FAILED'
+        : fetchResult.warnings.length > 0 && fetchResult.items.length === 0
+          ? 'FAILED'
+          : 'SUCCEEDED';
+
+    db.transaction(() => {
+      db.prepare(
+        `UPDATE synchronization_jobs
+         SET status = ?, items_created = ?, items_updated = ?, items_skipped = ?, items_failed = ?,
+             error_summary = ?, error_details_json = ?, completed_at = datetime('now')
+         WHERE id = ?`
+      ).run(
+        finalStatus,
+        summary.itemsCreated,
+        summary.itemsUpdated,
+        summary.itemsSkipped,
+        summary.itemsFailed,
+        allErrors[0] || null,
+        JSON.stringify(allErrors.slice(0, 50)),
+        jobId
+      );
+      writeAuditLog(db, {
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+        action: 'CATALOG_CSV_IMPORTED',
+        entityType: 'synchronization_job',
+        entityId: jobId,
+        natureOfChange: `Imported ${summary.itemsCreated} created / ${summary.itemsUpdated} updated products to store "${String(store.store_name)}"`,
+        metadata: { storeId, jobId, ...summary },
+        ipAddress: req.ip,
+      });
+    })();
+
+    return res.json({
+      jobId,
+      status: finalStatus,
+      total: fetchResult.items.length,
+      warnings: fetchResult.warnings,
+      ...summary,
+    });
+  });
+
+  router.post('/stores/:id/sync', async (req, res) => {
+    const merchantId = resolveMerchantId(req);
+    if (!merchantId) return res.status(404).json({ error: 'MERCHANT_NOT_FOUND' });
+    const storeId = req.params.id;
+    const isProduction = process.env.NODE_ENV === 'production';
+
+    const store = db
+      .prepare('SELECT id, store_name, platform FROM merchant_stores WHERE id = ? AND merchant_id = ?')
+      .get(storeId, merchantId) as Record<string, unknown> | undefined;
+    if (!store) return res.status(404).json({ error: 'STORE_NOT_FOUND' });
+
+    const parsed = z
+      .object({
+        syncType: z.enum(['FULL_IMPORT', 'INVENTORY_SYNC', 'PRICE_SYNC']).default('FULL_IMPORT'),
+        conflictMode: z.enum(['UPDATE', 'SKIP']).default('UPDATE'),
+        items: z.array(z.record(z.string(), z.unknown())).max(500).optional(),
+        csvContent: z.string().max(500_000).optional(),
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) return res.status(400).json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() });
+
+    const connRow = db
+      .prepare('SELECT * FROM merchant_store_connectors WHERE store_id = ? AND merchant_id = ?')
+      .get(storeId, merchantId) as Record<string, unknown> | undefined;
+
+    const connectorType = connRow
+      ? (String(connRow.connector_type) as ConnectorType)
+      : store.platform === 'WOOCOMMERCE'
+        ? ConnectorType.WOOCOMMERCE
+        : store.platform === 'SHOPIFY'
+          ? ConnectorType.SHOPIFY
+          : ConnectorType.CUSTOM_API;
+
+    if (connRow?.api_base_url) {
+      const targetCheck = isAllowedConnectorTargetUrl(String(connRow.api_base_url), !isProduction);
+      if (!targetCheck.valid) {
+        return res.status(400).json({ error: 'INVALID_CONNECTOR_URL', message: targetCheck.reason });
+      }
+    }
+
+    let creds: Record<string, string | undefined> = {};
+    if (connRow?.credentials_enc) {
+      const plain = decryptSecret(String(connRow.credentials_enc));
+      if (plain) creds = JSON.parse(plain) as Record<string, string | undefined>;
+    }
+
+    const jobId = `sync_${crypto.randomUUID().replace(/-/g, '')}`;
+    db.prepare(
+      `INSERT INTO synchronization_jobs (id, merchant_id, store_id, job_type, trigger_source, status)
+       VALUES (?, ?, ?, ?, 'MERCHANT_MANUAL', 'RUNNING')`
+    ).run(jobId, merchantId, storeId, parsed.data.syncType);
+
+    const connector = createMerchantConnector(connectorType);
+    const connConfig = {
+      connectorType,
+      apiBaseUrl: connRow?.api_base_url ? String(connRow.api_base_url) : null,
+      apiKey: creds.apiKey,
+      apiSecret: creds.apiSecret,
+      accessToken: creds.accessToken,
+    };
+    const payload = { items: parsed.data.items, csvContent: parsed.data.csvContent };
+
+    try {
+      const fetchResult =
+        parsed.data.syncType === 'INVENTORY_SYNC'
+          ? await connector.synchronizeInventory(connConfig, payload)
+          : parsed.data.syncType === 'PRICE_SYNC'
+            ? await connector.synchronizePrices(connConfig, payload)
+            : await connector.importProducts(connConfig, payload);
+
+      const snapshot = JSON.stringify({
+        syncType: parsed.data.syncType,
+        conflictMode: parsed.data.conflictMode,
+        items: fetchResult.items,
+      }).slice(0, 64_000);
+
+      const summary = upsertSyncedCatalogItems({
+        merchantId,
+        storeId,
+        items: fetchResult.items,
+        conflictMode: parsed.data.conflictMode,
+        syncType: parsed.data.syncType,
+      });
+
+      const finalStatus =
+        summary.itemsFailed > 0 ? (summary.itemsCreated + summary.itemsUpdated > 0 ? 'PARTIAL' : 'FAILED') : 'SUCCEEDED';
+      const allErrors = [...fetchResult.warnings, ...summary.errors];
+
+      db.transaction(() => {
+        db.prepare(
+          `UPDATE synchronization_jobs
+           SET status = ?, items_total = ?, items_created = ?, items_updated = ?, items_skipped = ?,
+               items_failed = ?, error_summary = ?, error_details_json = ?, payload_snapshot_json = ?,
+               completed_at = datetime('now')
+           WHERE id = ?`
+        ).run(
+          finalStatus,
+          fetchResult.items.length,
+          summary.itemsCreated,
+          summary.itemsUpdated,
+          summary.itemsSkipped,
+          summary.itemsFailed,
+          allErrors[0] || null,
+          JSON.stringify(allErrors.slice(0, 50)),
+          snapshot,
+          jobId
+        );
+        if (connRow) {
+          db.prepare(
+            `UPDATE merchant_store_connectors
+             SET sync_status = ?, last_synced_at = datetime('now'), last_sync_error = ?, updated_at = datetime('now')
+             WHERE id = ?`
+          ).run(finalStatus === 'FAILED' ? 'ERROR' : 'HEALTHY', allErrors[0] || null, String(connRow.id));
+        }
+        writeAuditLog(db, {
+          actorUserId: req.auth!.userId,
+          actorRole: req.auth!.role,
+          action: 'STORE_CATALOG_SYNCED',
+          entityType: 'synchronization_job',
+          entityId: jobId,
+          natureOfChange: `Completed ${parsed.data.syncType} via ${connectorType} (${summary.itemsCreated} created, ${summary.itemsUpdated} updated)`,
+          metadata: { storeId, connectorType, ...summary },
+          ipAddress: req.ip,
+        });
+      })();
+
+      return res.json({
+        jobId,
+        status: finalStatus,
+        connectorType,
+        total: fetchResult.items.length,
+        warnings: fetchResult.warnings,
+        ...summary,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Storefront connector synchronization error';
+      db.prepare(
+        `UPDATE synchronization_jobs
+         SET status = 'FAILED', error_summary = ?, error_details_json = ?, completed_at = datetime('now')
+         WHERE id = ?`
+      ).run(msg.slice(0, 400), JSON.stringify([msg]), jobId);
+      if (connRow) {
+        db.prepare(
+          `UPDATE merchant_store_connectors
+           SET sync_status = 'ERROR', last_sync_error = ?, updated_at = datetime('now')
+           WHERE id = ?`
+        ).run(msg.slice(0, 400), String(connRow.id));
+      }
+      return res.status(400).json({ error: 'STORE_SYNC_FAILED', jobId, message: msg });
+    }
+  });
+
+  router.get('/sync-jobs', (req, res) => {
+    const merchantId = resolveMerchantId(req);
+    if (!merchantId) return res.status(404).json({ error: 'MERCHANT_NOT_FOUND' });
+
+    try {
+      const jobs = db
+        .prepare(
+          `SELECT sj.*, ms.store_name, ms.platform
+           FROM synchronization_jobs sj
+           LEFT JOIN merchant_stores ms ON ms.id = sj.store_id
+           WHERE sj.merchant_id = ?
+           ORDER BY sj.created_at DESC
+           LIMIT 50`
+        )
+        .all(merchantId) as Array<Record<string, unknown>>;
+      return res.json({ jobs });
+    } catch (err) {
+      if (isMissingSchemaError(err)) return res.json({ jobs: [] });
+      throw err;
+    }
+  });
+
+  router.post('/sync-jobs/:jobId/retry', async (req, res) => {
+    const merchantId = resolveMerchantId(req);
+    if (!merchantId) return res.status(404).json({ error: 'MERCHANT_NOT_FOUND' });
+    const jobId = req.params.jobId;
+    const isProduction = process.env.NODE_ENV === 'production';
+
+    const job = db
+      .prepare('SELECT * FROM synchronization_jobs WHERE id = ? AND merchant_id = ?')
+      .get(jobId, merchantId) as Record<string, unknown> | undefined;
+    if (!job) return res.status(404).json({ error: 'SYNC_JOB_NOT_FOUND' });
+
+    const retryCount = Number(job.retry_count || 0);
+    const maxRetries = Number(job.max_retries || 3);
+    if (retryCount >= maxRetries) {
+      return res.status(409).json({
+        error: 'RETRY_LIMIT_REACHED',
+        message: `Bounded retry limit (${maxRetries}) reached for this sync job.`,
+      });
+    }
+
+    const nextRetryCount = retryCount + 1;
+    let items: CanonicalCatalogItem[] = [];
+    let conflictMode: 'UPDATE' | 'SKIP' = 'UPDATE';
+    if (job.payload_snapshot_json) {
+      try {
+        const snap = JSON.parse(String(job.payload_snapshot_json)) as {
+          items?: CanonicalCatalogItem[];
+          conflictMode?: 'UPDATE' | 'SKIP';
+        };
+        if (Array.isArray(snap.items)) items = snap.items;
+        if (snap.conflictMode === 'SKIP') conflictMode = 'SKIP';
+      } catch {
+        items = [];
+      }
+    }
+
+    if (items.length === 0 && job.store_id) {
+      const connRow = db
+        .prepare('SELECT * FROM merchant_store_connectors WHERE store_id = ? AND merchant_id = ?')
+        .get(String(job.store_id), merchantId) as Record<string, unknown> | undefined;
+      if (!connRow || !connRow.api_base_url) {
+        return res.status(400).json({ error: 'NO_RETRY_SOURCE', message: 'No saved feed snapshot or remote connector URL available to retry.' });
+      }
+      const targetCheck = isAllowedConnectorTargetUrl(String(connRow.api_base_url), !isProduction);
+      if (!targetCheck.valid) {
+        return res.status(400).json({ error: 'INVALID_CONNECTOR_URL', message: targetCheck.reason });
+      }
+      let creds: Record<string, string | undefined> = {};
+      if (connRow.credentials_enc) {
+        const plain = decryptSecret(String(connRow.credentials_enc));
+        if (plain) creds = JSON.parse(plain) as Record<string, string | undefined>;
+      }
+      const connector = createMerchantConnector(String(connRow.connector_type));
+      const fetched = await connector.importProducts({
+        connectorType: String(connRow.connector_type) as ConnectorType,
+        apiBaseUrl: String(connRow.api_base_url),
+        apiKey: creds.apiKey,
+        apiSecret: creds.apiSecret,
+        accessToken: creds.accessToken,
+      });
+      items = fetched.items;
+    }
+
+    const syncType = String(job.job_type) as 'FULL_IMPORT' | 'INVENTORY_SYNC' | 'PRICE_SYNC' | 'CSV_IMPORT' | 'WEBHOOK_DELTA';
+    const summary = upsertSyncedCatalogItems({
+      merchantId,
+      storeId: job.store_id ? String(job.store_id) : null,
+      items,
+      conflictMode,
+      syncType,
+    });
+
+    const finalStatus = summary.itemsFailed > 0 ? (summary.itemsCreated + summary.itemsUpdated > 0 ? 'PARTIAL' : 'FAILED') : 'SUCCEEDED';
+    db.prepare(
+      `UPDATE synchronization_jobs
+       SET status = ?, retry_count = ?, items_created = ?, items_updated = ?, items_skipped = ?,
+           items_failed = ?, error_summary = ?, error_details_json = ?, completed_at = datetime('now')
+       WHERE id = ?`
+    ).run(
+      finalStatus,
+      nextRetryCount,
+      summary.itemsCreated,
+      summary.itemsUpdated,
+      summary.itemsSkipped,
+      summary.itemsFailed,
+      summary.errors[0] || null,
+      JSON.stringify(summary.errors.slice(0, 50)),
+      jobId
+    );
+
+    return res.json({ retried: true, jobId, retryCount: nextRetryCount, status: finalStatus, ...summary });
+  });
+
+  router.patch('/orders/:orderId/lifecycle', (req, res) => {
+    const merchantId = resolveMerchantId(req);
+    if (!merchantId) return res.status(404).json({ error: 'MERCHANT_NOT_FOUND' });
+
+    const orderId = req.params.orderId;
+    const parsed = z
+      .object({
+        lifecycleStage: z.nativeEnum(OrderLifecycleStage),
+        carrier: z.string().trim().max(80).optional(),
+        trackingNumber: z.string().trim().max(120).optional(),
+        trackingUrl: z.string().trim().max(300).optional(),
+        shippingMethod: z.string().trim().max(80).optional(),
+        estimatedDeliveryAt: z.string().trim().max(64).optional(),
+        notes: z.string().trim().max(500).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() });
+
+    if (parsed.data.trackingUrl) {
+      const check = isSafeHttpUrl(parsed.data.trackingUrl);
+      if (!check.valid) return res.status(400).json({ error: 'INVALID_TRACKING_URL', message: check.reason });
+    }
+
+    const order = db
+      .prepare('SELECT * FROM orders WHERE id = ? AND merchant_id = ?')
+      .get(orderId, merchantId) as Record<string, unknown> | undefined;
+    if (!order) return res.status(404).json({ error: 'ORDER_NOT_FOUND' });
+
+    const currentStage = normalizeLifecycleStage(
+      order.lifecycle_stage ? String(order.lifecycle_stage) : null,
+      String(order.status)
+    );
+    const nextStage = parsed.data.lifecycleStage;
+    const transition = validateLifecycleTransition(currentStage, nextStage, UserRole.MERCHANT);
+    if (!transition.valid) {
+      return res.status(409).json({ error: 'INVALID_LIFECYCLE_TRANSITION', message: transition.reason });
+    }
+
+    const legacyStatus = mapLifecycleStageToLegacyOrderStatus(nextStage);
+    const stageLabel = STAGE_LABELS[nextStage];
+    const hasShipmentDetails = Boolean(
+      parsed.data.carrier ||
+        parsed.data.trackingNumber ||
+        parsed.data.trackingUrl ||
+        parsed.data.shippingMethod ||
+        parsed.data.estimatedDeliveryAt
+    );
+
+    db.transaction(() => {
+      db.prepare(
+        `UPDATE orders
+         SET status = ?,
+             lifecycle_stage = ?,
+             estimated_delivery_at = COALESCE(?, estimated_delivery_at),
+             confirmed_at = CASE WHEN ? IN ('CONFIRMED', 'PROCESSING') THEN COALESCE(confirmed_at, datetime('now')) ELSE confirmed_at END,
+             shipped_at = CASE WHEN ? IN ('SHIPPED', 'IN_TRANSIT', 'OUT_FOR_DELIVERY') THEN COALESCE(shipped_at, datetime('now')) ELSE shipped_at END,
+             delivered_at = CASE WHEN ? = 'DELIVERED' THEN COALESCE(delivered_at, datetime('now')) ELSE delivered_at END,
+             updated_at = datetime('now')
+         WHERE id = ? AND merchant_id = ?`
+      ).run(
+        legacyStatus,
+        nextStage,
+        parsed.data.estimatedDeliveryAt || null,
+        nextStage,
+        nextStage,
+        nextStage,
+        orderId,
+        merchantId
+      );
+
+      db.prepare(
+        `INSERT INTO order_timeline_events (id, order_id, stage, actor_type, actor_user_id, title, description, metadata_json)
+         VALUES (?, ?, ?, 'MERCHANT', ?, ?, ?, ?)`
+      ).run(
+        `ote_${crypto.randomUUID().replace(/-/g, '')}`,
+        orderId,
+        nextStage,
+        req.auth!.userId,
+        stageLabel,
+        parsed.data.notes ||
+          (parsed.data.trackingNumber
+            ? `${parsed.data.carrier ? `${parsed.data.carrier} · ` : ''}Tracking: ${parsed.data.trackingNumber}`
+            : `Order moved to ${stageLabel}`),
+        JSON.stringify({
+          carrier: parsed.data.carrier || null,
+          trackingNumber: parsed.data.trackingNumber || null,
+          trackingUrl: parsed.data.trackingUrl || null,
+          estimatedDeliveryAt: parsed.data.estimatedDeliveryAt || null,
+        })
+      );
+
+      if (hasShipmentDetails) {
+        db.prepare(
+          `INSERT INTO order_shipments (
+             id, order_id, merchant_id, carrier, tracking_number, tracking_url,
+             shipping_method, estimated_delivery_at, shipped_at, delivered_at, notes
+           )
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(order_id) DO UPDATE SET
+             carrier = COALESCE(excluded.carrier, order_shipments.carrier),
+             tracking_number = COALESCE(excluded.tracking_number, order_shipments.tracking_number),
+             tracking_url = COALESCE(excluded.tracking_url, order_shipments.tracking_url),
+             shipping_method = COALESCE(excluded.shipping_method, order_shipments.shipping_method),
+             estimated_delivery_at = COALESCE(excluded.estimated_delivery_at, order_shipments.estimated_delivery_at),
+             shipped_at = COALESCE(excluded.shipped_at, order_shipments.shipped_at),
+             delivered_at = COALESCE(excluded.delivered_at, order_shipments.delivered_at),
+             notes = COALESCE(excluded.notes, order_shipments.notes),
+             updated_at = datetime('now')`
+        ).run(
+          `shp_${crypto.randomUUID().replace(/-/g, '')}`,
+          orderId,
+          merchantId,
+          parsed.data.carrier || null,
+          parsed.data.trackingNumber || null,
+          parsed.data.trackingUrl || null,
+          parsed.data.shippingMethod || null,
+          parsed.data.estimatedDeliveryAt || null,
+          ['SHIPPED', 'IN_TRANSIT', 'OUT_FOR_DELIVERY'].includes(nextStage) ? new Date().toISOString().slice(0, 19).replace('T', ' ') : null,
+          nextStage === OrderLifecycleStage.DELIVERED ? new Date().toISOString().slice(0, 19).replace('T', ' ') : null,
+          parsed.data.notes || null
+        );
+      }
+
+      if (order.buyer_user_id) {
+        db.prepare("INSERT INTO notifications (id, user_id, category, title, body) VALUES (?, ?, 'ORDER_LIFECYCLE', ?, ?)").run(
+          `ntf_${crypto.randomUUID().replace(/-/g, '')}`,
+          String(order.buyer_user_id),
+          `Order ${String(order.order_reference)} — ${stageLabel}`,
+          [
+            `Status updated to ${stageLabel}.`,
+            parsed.data.carrier ? `Carrier: ${parsed.data.carrier}.` : '',
+            parsed.data.trackingNumber ? `Tracking #: ${parsed.data.trackingNumber}.` : '',
+            parsed.data.notes || '',
+          ]
+            .filter(Boolean)
+            .join(' ')
+        );
+      }
+
+      writeAuditLog(db, {
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+        action: 'ORDER_LIFECYCLE_UPDATED',
+        entityType: 'order',
+        entityId: orderId,
+        natureOfChange: `Updated order ${String(order.order_reference)} from ${currentStage} to ${nextStage}`,
+        metadata: {
+          previousStage: currentStage,
+          nextStage,
+          carrier: parsed.data.carrier || null,
+          trackingNumber: parsed.data.trackingNumber || null,
+        },
+        ipAddress: req.ip,
+      });
+    })();
+
+    void dispatchMerchantWebhook(db, merchantId, 'order.lifecycle_updated', {
+      orderId,
+      orderReference: order.order_reference,
+      lifecycleStage: nextStage,
+      legacyStatus,
+      carrier: parsed.data.carrier || null,
+      trackingNumber: parsed.data.trackingNumber || null,
+    }).catch(() => {});
+
+    return res.json({
+      updated: true,
+      orderId,
+      orderReference: order.order_reference,
+      lifecycleStage: nextStage,
+      lifecycleLabel: stageLabel,
+      status: legacyStatus,
+    });
+  });
+
+  router.get('/returns', (req, res) => {
+    const merchantId = resolveMerchantId(req);
+    if (!merchantId) return res.status(404).json({ error: 'MERCHANT_NOT_FOUND' });
+
+    try {
+      const rows = db
+        .prepare(
+          `SELECT rr.*, o.order_reference, o.total_stroops, o.lifecycle_stage, o.buyer_email,
+                  p.pi_payment_id, p.status as payment_status, ref.status as refund_status
+           FROM return_requests rr
+           JOIN orders o ON o.id = rr.order_id
+           LEFT JOIN payments p ON p.id = rr.payment_id
+           LEFT JOIN refunds ref ON ref.id = rr.refund_id
+           WHERE rr.merchant_id = ?
+           ORDER BY rr.created_at DESC
+           LIMIT 50`
+        )
+        .all(merchantId) as Array<Record<string, unknown>>;
+
+      return res.json({
+        returns: rows.map((r) => ({
+          ...r,
+          orderTotalPi: stroopsToPi(Number(r.total_stroops || 0)),
+        })),
+      });
+    } catch (err) {
+      if (isMissingSchemaError(err)) return res.json({ returns: [] });
+      throw err;
+    }
+  });
+
+  router.post('/returns/:returnId/decision', (req, res) => {
+    const merchantId = resolveMerchantId(req);
+    if (!merchantId) return res.status(404).json({ error: 'MERCHANT_NOT_FOUND' });
+
+    const returnId = req.params.returnId;
+    const parsed = z
+      .object({
+        decision: z.enum(['APPROVE', 'REJECT', 'MARK_RETURNED', 'LINK_REFUND']),
+        notes: z.string().trim().max(500).optional(),
+        returnCarrier: z.string().trim().max(80).optional(),
+        returnTrackingNumber: z.string().trim().max(120).optional(),
+        createRefundRequest: z.boolean().default(false),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() });
+
+    const rr = db
+      .prepare(
+        `SELECT rr.*, o.order_reference, o.status as order_status, o.lifecycle_stage,
+                p.id as pay_id, p.status as payment_status, p.amount_stroops as payment_amount_stroops
+         FROM return_requests rr
+         JOIN orders o ON o.id = rr.order_id
+         LEFT JOIN payments p ON p.order_id = rr.order_id
+         WHERE rr.id = ? AND rr.merchant_id = ?
+         ORDER BY p.created_at DESC
+         LIMIT 1`
+      )
+      .get(returnId, merchantId) as Record<string, unknown> | undefined;
+    if (!rr) return res.status(404).json({ error: 'RETURN_REQUEST_NOT_FOUND' });
+
+    const currentStatus = String(rr.status);
+    const d = parsed.data;
+    if (d.decision === 'REJECT' && (!d.notes || d.notes.length < 5)) {
+      return res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Provide a clear rejection explanation (min 5 characters).' });
+    }
+
+    let nextReturnStatus = currentStatus;
+    let nextLifecycleStage = String(rr.lifecycle_stage || 'RETURN_REQUESTED');
+    if (d.decision === 'APPROVE') {
+      if (currentStatus !== 'REQUESTED') {
+        return res.status(409).json({ error: 'INVALID_RETURN_STATE', message: `Cannot approve return from status ${currentStatus}.` });
+      }
+      nextReturnStatus = 'APPROVED';
+      nextLifecycleStage = OrderLifecycleStage.RETURN_APPROVED;
+    } else if (d.decision === 'REJECT') {
+      if (currentStatus !== 'REQUESTED') {
+        return res.status(409).json({ error: 'INVALID_RETURN_STATE', message: `Cannot reject return from status ${currentStatus}.` });
+      }
+      nextReturnStatus = 'REJECTED';
+      nextLifecycleStage = OrderLifecycleStage.RETURN_REJECTED;
+    } else if (d.decision === 'MARK_RETURNED') {
+      if (!['REQUESTED', 'APPROVED'].includes(currentStatus)) {
+        return res.status(409).json({ error: 'INVALID_RETURN_STATE', message: `Cannot mark returned from status ${currentStatus}.` });
+      }
+      nextReturnStatus = 'RETURNED';
+      nextLifecycleStage = OrderLifecycleStage.RETURNED;
+    } else if (d.decision === 'LINK_REFUND') {
+      if (!['APPROVED', 'RETURNED', 'REQUESTED'].includes(currentStatus)) {
+        return res.status(409).json({ error: 'INVALID_RETURN_STATE', message: `Cannot link Pi refund from status ${currentStatus}.` });
+      }
+    }
+
+    let linkedRefundId: string | null = rr.refund_id ? String(rr.refund_id) : null;
+    const shouldLinkRefund = d.decision === 'LINK_REFUND' || (d.createRefundRequest && ['APPROVE', 'MARK_RETURNED'].includes(d.decision));
+
+    if (shouldLinkRefund) {
+      if (!rr.pay_id || String(rr.payment_status) !== 'COMPLETED') {
+        const existingRef = db.prepare('SELECT id FROM refunds WHERE order_id = ? LIMIT 1').get(String(rr.order_id)) as { id: string } | undefined;
+        if (!existingRef) {
+          return res.status(409).json({
+            error: 'REFUND_REQUIRES_COMPLETED_PAYMENT',
+            message: 'A verified COMPLETED payment is required before linking a pending Pi refund settlement.',
+          });
+        }
+        linkedRefundId = existingRef.id;
+      } else {
+        const existingRef = db.prepare('SELECT id FROM refunds WHERE payment_id = ? LIMIT 1').get(String(rr.pay_id)) as { id: string } | undefined;
+        if (existingRef) {
+          linkedRefundId = existingRef.id;
+        }
+      }
+    }
+
+    const tx = db.transaction(() => {
+      if (shouldLinkRefund && rr.pay_id && String(rr.payment_status) === 'COMPLETED' && !linkedRefundId) {
+        linkedRefundId = `ref_${crypto.randomUUID().replace(/-/g, '')}`;
+        const custodial = db
+          .prepare("SELECT value FROM system_settings WHERE key = 'custodial_a2u_payouts_enabled'")
+          .get() as { value: string } | undefined;
+        const a2uEnabled = (custodial?.value || process.env.ENABLE_CUSTODIAL_A2U_PAYOUTS) === 'true';
+        const refNote = a2uEnabled
+          ? `Linked from return request ${returnId}`
+          : `Linked from return request ${returnId} — Merchant direct-refund settlement review required (no automated A2U tx executed)`;
+        db.prepare(
+          `INSERT INTO refunds (id, payment_id, order_id, merchant_id, requested_by_user_id, amount_stroops, reason, status, notes)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'REFUND_PENDING', ?)`
+        ).run(
+          linkedRefundId,
+          String(rr.pay_id),
+          String(rr.order_id),
+          merchantId,
+          String(rr.buyer_user_id),
+          Number(rr.payment_amount_stroops || 0),
+          `Return ${returnId}: ${String(rr.reason_category)} — ${String(rr.description).slice(0, 200)}`,
+          refNote
+        );
+        db.prepare("UPDATE payments SET status = 'REFUND_PENDING', updated_at = datetime('now') WHERE id = ?").run(String(rr.pay_id));
+        db.prepare("UPDATE orders SET status = 'REFUND_PENDING', updated_at = datetime('now') WHERE id = ?").run(String(rr.order_id));
+      }
+
+      if (shouldLinkRefund) {
+        nextReturnStatus = 'REFUND_LINKED';
+        nextLifecycleStage = OrderLifecycleStage.REFUND_PENDING;
+      }
+
+      db.prepare(
+        `UPDATE return_requests
+         SET status = ?,
+             merchant_notes = COALESCE(?, merchant_notes),
+             return_carrier = COALESCE(?, return_carrier),
+             return_tracking_number = COALESCE(?, return_tracking_number),
+             refund_id = COALESCE(?, refund_id),
+             reviewed_by_user_id = ?,
+             reviewed_at = COALESCE(reviewed_at, datetime('now')),
+             returned_at = CASE WHEN ? IN ('RETURNED', 'REFUND_LINKED') THEN COALESCE(returned_at, datetime('now')) ELSE returned_at END,
+             updated_at = datetime('now')
+         WHERE id = ? AND merchant_id = ?`
+      ).run(
+        nextReturnStatus,
+        d.notes || null,
+        d.returnCarrier || null,
+        d.returnTrackingNumber || null,
+        linkedRefundId,
+        req.auth!.userId,
+        nextReturnStatus,
+        returnId,
+        merchantId
+      );
+
+      db.prepare("UPDATE orders SET lifecycle_stage = ?, updated_at = datetime('now') WHERE id = ?").run(
+        nextLifecycleStage,
+        String(rr.order_id)
+      );
+
+      db.prepare(
+        `INSERT INTO order_timeline_events (id, order_id, stage, actor_type, actor_user_id, title, description)
+         VALUES (?, ?, ?, 'MERCHANT', ?, ?, ?)`
+      ).run(
+        `ote_${crypto.randomUUID().replace(/-/g, '')}`,
+        String(rr.order_id),
+        nextLifecycleStage,
+        req.auth!.userId,
+        `Return ${nextReturnStatus.replace('_', ' ')}`,
+        d.notes || `Merchant updated return request (${d.decision})`
+      );
+
+      db.prepare("INSERT INTO notifications (id, user_id, category, title, body) VALUES (?, ?, 'RETURN', ?, ?)").run(
+        `ntf_${crypto.randomUUID().replace(/-/g, '')}`,
+        String(rr.buyer_user_id),
+        `Return Update (${String(rr.order_reference)})`,
+        `Return request ${returnId} updated to ${nextReturnStatus}${linkedRefundId ? ' and linked to Pi Refund Settlement ledger (REFUND_PENDING).' : '.'}`
+      );
+
+      writeAuditLog(db, {
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+        action: 'RETURN_REQUEST_DECIDED',
+        entityType: 'return_request',
+        entityId: returnId,
+        natureOfChange: `Merchant decision ${d.decision} on return ${returnId} (status -> ${nextReturnStatus})`,
+        metadata: { orderId: rr.order_id, decision: d.decision, nextReturnStatus, linkedRefundId },
+        ipAddress: req.ip,
+      });
+    });
+    tx();
+
+    return res.json({
+      returnId,
+      status: nextReturnStatus,
+      lifecycleStage: nextLifecycleStage,
+      refundId: linkedRefundId,
     });
   });
 

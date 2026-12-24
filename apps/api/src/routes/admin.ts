@@ -26,6 +26,11 @@ function parseSqliteUtcMs(ts: string | null | undefined): number {
   return new Date(`${ts.replace(' ', 'T')}Z`).getTime();
 }
 
+function isMissingSchemaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /no such table|no such column|has no column named/i.test(msg);
+}
+
 function requireSuperAdminGovernance(
   db: Database.Database,
   auth: AuthenticatedContext,
@@ -261,6 +266,37 @@ export function createAdminRouter(db: Database.Database, piClient?: PiNetworkCli
 
     const systemSettings = db.prepare('SELECT * FROM system_settings ORDER BY key ASC').all();
 
+    let syncJobs: Array<Record<string, unknown>> = [];
+    let returnRequests: Array<Record<string, unknown>> = [];
+    try {
+      syncJobs = db
+        .prepare(
+          `SELECT sj.*, m.business_name, ms.store_name
+           FROM synchronization_jobs sj
+           JOIN merchants m ON m.id = sj.merchant_id
+           LEFT JOIN merchant_stores ms ON ms.id = sj.store_id
+           ORDER BY sj.created_at DESC
+           LIMIT 25`
+        )
+        .all() as Array<Record<string, unknown>>;
+    } catch (err) {
+      if (!isMissingSchemaError(err)) throw err;
+    }
+    try {
+      returnRequests = db
+        .prepare(
+          `SELECT rr.*, m.business_name, o.order_reference, o.total_stroops
+           FROM return_requests rr
+           JOIN merchants m ON m.id = rr.merchant_id
+           JOIN orders o ON o.id = rr.order_id
+           ORDER BY rr.created_at DESC
+           LIMIT 25`
+        )
+        .all() as Array<Record<string, unknown>>;
+    } catch (err) {
+      if (!isMissingSchemaError(err)) throw err;
+    }
+
     return res.json({
       overview: {
         totalMerchants: merchantStats.total || 0,
@@ -280,6 +316,11 @@ export function createAdminRouter(db: Database.Database, piClient?: PiNetworkCli
       chainVerification,
       adminActions,
       systemSettings,
+      syncJobs,
+      returnRequests: returnRequests.map((r) => ({
+        ...r,
+        totalPi: stroopsToPi(Number(r.total_stroops || 0)),
+      })),
     });
   });
 

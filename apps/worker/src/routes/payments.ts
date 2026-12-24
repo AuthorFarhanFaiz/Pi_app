@@ -456,10 +456,28 @@ export function createPaymentsRoutes(
       throw new Error('MERCHANT_NOT_FOUND: Merchant account not found for payment.');
     }
 
+    let activeReservations: Array<{ product_id: string; quantity: number }> = [];
+    try {
+      const resRows = await db
+        .prepare("SELECT product_id, quantity FROM inventory_reservations WHERE order_id = ? AND status = 'RESERVED'")
+        .bind(String(payment.order_id))
+        .all<{ product_id: string; quantity: number }>();
+      activeReservations = resRows.results || [];
+    } catch (err) {
+      if (!isMissingSchemaError(err)) throw err;
+    }
+    const reservedByProduct = new Map<string, number>();
+    for (const r of activeReservations) {
+      reservedByProduct.set(r.product_id, (reservedByProduct.get(r.product_id) || 0) + Number(r.quantity || 0));
+    }
+
     if (!existingCaptureTx) {
       for (const item of itemsRes.results || []) {
-        if (item.item_id && Number(item.quantity_available ?? -1) < Number(item.quantity)) {
-          throw new Error('INSUFFICIENT_INVENTORY: Insufficient product inventory to complete this order.');
+        if (item.item_id) {
+          const heldQty = reservedByProduct.get(item.item_id) || 0;
+          if (Number(item.quantity_available ?? -1) + heldQty < Number(item.quantity)) {
+            throw new Error('INSUFFICIENT_INVENTORY: Insufficient product inventory to complete this order.');
+          }
         }
       }
     }
@@ -520,16 +538,33 @@ export function createPaymentsRoutes(
     if (!existingCaptureTx) {
       for (const item of itemsRes.results || []) {
         if (item.item_id) {
-          statements.push(
-            db
-              .prepare(
-                `UPDATE inventory
-                 SET quantity_available = CASE WHEN quantity_available >= ? THEN quantity_available - ? ELSE -1 END,
-                     updated_at = datetime('now')
-                 WHERE product_id = ? AND ${eligiblePaymentPredicate}`
-              )
-              .bind(item.quantity, item.quantity, item.item_id, paymentId)
-          );
+          const heldQty = reservedByProduct.get(item.item_id) || 0;
+          const unreservedQty = Math.max(0, Number(item.quantity) - heldQty);
+          const releaseReserved = Math.min(Number(item.quantity), heldQty);
+          if (heldQty > 0) {
+            statements.push(
+              db
+                .prepare(
+                  `UPDATE inventory
+                   SET quantity_available = CASE WHEN quantity_available >= ? THEN quantity_available - ? ELSE -1 END,
+                       reserved_quantity = MAX(0, reserved_quantity - ?),
+                       updated_at = datetime('now')
+                   WHERE product_id = ? AND ${eligiblePaymentPredicate}`
+                )
+                .bind(unreservedQty, unreservedQty, releaseReserved, item.item_id, paymentId)
+            );
+          } else {
+            statements.push(
+              db
+                .prepare(
+                  `UPDATE inventory
+                   SET quantity_available = CASE WHEN quantity_available >= ? THEN quantity_available - ? ELSE -1 END,
+                       updated_at = datetime('now')
+                   WHERE product_id = ? AND ${eligiblePaymentPredicate}`
+                )
+                .bind(item.quantity, item.quantity, item.item_id, paymentId)
+            );
+          }
         }
       }
 
@@ -629,6 +664,49 @@ export function createPaymentsRoutes(
         return { merchant, commission, settlementMode, alreadySettled: true };
       }
       throw new Error('Race condition prevented: payment status changed concurrently');
+    }
+
+    try {
+      const postStmts: D1PreparedStatement[] = [
+        db
+          .prepare(
+            `UPDATE orders
+             SET lifecycle_stage = CASE
+                   WHEN lifecycle_stage IN ('PROCESSING', 'PACKED', 'SHIPPED', 'OUT_FOR_DELIVERY', 'DELIVERED') THEN lifecycle_stage
+                   ELSE 'PAID'
+                 END,
+                 confirmed_at = COALESCE(confirmed_at, datetime('now')),
+                 updated_at = datetime('now')
+             WHERE id = ?`
+          )
+          .bind(orderId),
+        db
+          .prepare(
+            `INSERT INTO order_timeline_events (id, order_id, stage, title, description, actor_type)
+             SELECT ?, ?, 'PAID', 'Pi Payment Verified & Confirmed', ?, 'SYSTEM'
+             WHERE NOT EXISTS (SELECT 1 FROM order_timeline_events WHERE order_id = ? AND stage = 'PAID')`
+          )
+          .bind(
+            generateId('ote'),
+            orderId,
+            `Blockchain tx ${txid.slice(0, 16)} verified via Pi Platform`,
+            orderId
+          ),
+      ];
+      if (activeReservations.length > 0) {
+        postStmts.push(
+          db
+            .prepare(
+              `UPDATE inventory_reservations
+               SET status = 'COMMITTED', updated_at = datetime('now')
+               WHERE order_id = ? AND status = 'RESERVED'`
+            )
+            .bind(orderId)
+        );
+      }
+      await db.batch(postStmts);
+    } catch (err) {
+      if (!isMissingSchemaError(err)) throw err;
     }
 
     await ensureSellerPayoutLedgerRow({ db, merchant, payment, order, commission });
@@ -766,8 +844,23 @@ export function createPaymentsRoutes(
       )
       .bind(String(order.id))
       .all<{ item_id: string | null; quantity: number; quantity_available: number | null }>();
+
+    const reservedByItem = new Map<string, number>();
+    try {
+      const held = await db
+        .prepare("SELECT product_id, quantity FROM inventory_reservations WHERE order_id = ? AND status = 'RESERVED'")
+        .bind(String(order.id))
+        .all<{ product_id: string; quantity: number }>();
+      for (const r of held.results || []) {
+        reservedByItem.set(r.product_id, (reservedByItem.get(r.product_id) || 0) + Number(r.quantity || 0));
+      }
+    } catch (err) {
+      if (!isMissingSchemaError(err)) throw err;
+    }
+
     for (const item of orderProductItems.results || []) {
-      if (item.item_id && Number(item.quantity_available ?? -1) < Number(item.quantity)) {
+      const heldQty = item.item_id ? reservedByItem.get(item.item_id) || 0 : 0;
+      if (item.item_id && Number(item.quantity_available ?? -1) + heldQty < Number(item.quantity)) {
         return c.json(
           { error: 'INSUFFICIENT_INVENTORY', message: 'Requested quantity exceeds available inventory' },
           409
@@ -1117,8 +1210,22 @@ export function createPaymentsRoutes(
           return c.json({ error: 'MERCHANT_NOT_FOUND', message: 'Merchant account not found for payment.' }, 404);
         }
 
+        const heldByProduct = new Map<string, number>();
+        try {
+          const holdsRes = await db
+            .prepare("SELECT product_id, quantity FROM inventory_reservations WHERE order_id = ? AND status = 'RESERVED'")
+            .bind(String(payment.order_id))
+            .all<{ product_id: string; quantity: number }>();
+          for (const h of holdsRes.results || []) {
+            heldByProduct.set(h.product_id, (heldByProduct.get(h.product_id) || 0) + Number(h.quantity || 0));
+          }
+        } catch (err) {
+          if (!isMissingSchemaError(err)) throw err;
+        }
+
         for (const item of itemsRes.results || []) {
-          if (item.item_id && Number(item.quantity_available ?? -1) < Number(item.quantity)) {
+          const heldQty = item.item_id ? heldByProduct.get(item.item_id) || 0 : 0;
+          if (item.item_id && Number(item.quantity_available ?? -1) + heldQty < Number(item.quantity)) {
             return c.json(
               {
                 error: 'INSUFFICIENT_INVENTORY',
@@ -1347,6 +1454,43 @@ export function createPaymentsRoutes(
         auditStmt.statement,
       ]);
 
+      try {
+        const heldRows = await db
+          .prepare("SELECT id, product_id, quantity FROM inventory_reservations WHERE order_id = ? AND status = 'RESERVED'")
+          .bind(String(payment.order_id))
+          .all<{ id: string; product_id: string; quantity: number }>();
+        const releaseBatch: D1PreparedStatement[] = [
+          db
+            .prepare("UPDATE orders SET lifecycle_stage = 'CANCELLED', cancelled_reason = ?, updated_at = datetime('now') WHERE id = ?")
+            .bind(parsed.data.reason || 'Payment cancelled', String(payment.order_id)),
+          db
+            .prepare(
+              `INSERT INTO order_timeline_events (id, order_id, stage, title, description, actor_type)
+               VALUES (?, ?, 'CANCELLED', 'Order Cancelled', ?, 'BUYER')`
+            )
+            .bind(generateId('ote'), String(payment.order_id), parsed.data.reason || 'Pi payment cancelled'),
+        ];
+        for (const hr of heldRows.results || []) {
+          releaseBatch.push(
+            db
+              .prepare("UPDATE inventory_reservations SET status = 'RELEASED', updated_at = datetime('now') WHERE id = ? AND status = 'RESERVED'")
+              .bind(hr.id),
+            db
+              .prepare(
+                `UPDATE inventory
+                 SET quantity_available = quantity_available + ?,
+                     reserved_quantity = MAX(0, reserved_quantity - ?),
+                     updated_at = datetime('now')
+                 WHERE product_id = ?`
+              )
+              .bind(hr.quantity, hr.quantity, hr.product_id)
+          );
+        }
+        await db.batch(releaseBatch);
+      } catch (err) {
+        if (!isMissingSchemaError(err)) throw err;
+      }
+
       return c.json({ cancelled: true, status: PaymentStatus.CANCELLED });
     } catch (err) {
       return c.json({ error: 'CANCEL_FAILED', message: err instanceof Error ? err.message : 'Cannot cancel' }, 400);
@@ -1567,6 +1711,42 @@ export function createPaymentsRoutes(
             ),
           auditStmt.statement,
         ]);
+        try {
+          const heldRows = await db
+            .prepare("SELECT id, product_id, quantity FROM inventory_reservations WHERE order_id = ? AND status = 'RESERVED'")
+            .bind(String(payment.order_id))
+            .all<{ id: string; product_id: string; quantity: number }>();
+          const releaseBatch: D1PreparedStatement[] = [
+            db
+              .prepare("UPDATE orders SET lifecycle_stage = 'CANCELLED', cancelled_reason = 'Cancelled during Pi reconciliation', updated_at = datetime('now') WHERE id = ?")
+              .bind(String(payment.order_id)),
+            db
+              .prepare(
+                `INSERT INTO order_timeline_events (id, order_id, stage, title, description, actor_type)
+                 VALUES (?, ?, 'CANCELLED', 'Order Cancelled', 'Payment was cancelled in Pi Wallet and reconciled.', 'SYSTEM')`
+              )
+              .bind(generateId('ote'), String(payment.order_id)),
+          ];
+          for (const hr of heldRows.results || []) {
+            releaseBatch.push(
+              db
+                .prepare("UPDATE inventory_reservations SET status = 'RELEASED', updated_at = datetime('now') WHERE id = ? AND status = 'RESERVED'")
+                .bind(hr.id),
+              db
+                .prepare(
+                  `UPDATE inventory
+                   SET quantity_available = quantity_available + ?,
+                       reserved_quantity = MAX(0, reserved_quantity - ?),
+                       updated_at = datetime('now')
+                   WHERE product_id = ?`
+                )
+                .bind(hr.quantity, hr.quantity, hr.product_id)
+            );
+          }
+          await db.batch(releaseBatch);
+        } catch (err) {
+          if (!isMissingSchemaError(err)) throw err;
+        }
         reconciledStatus = PaymentStatus.CANCELLED;
         actionTaken = 'MARKED_CANCELLED';
       } else if (piDto.status.developer_approved && payment.status === PaymentStatus.PENDING) {
@@ -1624,7 +1804,10 @@ export function createPaymentsRoutes(
       try {
         return await db
           .prepare(
-            `SELECT p.*, o.order_reference, o.status as order_status, m.business_name,
+            `SELECT p.*, o.order_reference, o.status as order_status,
+                    o.lifecycle_stage as order_lifecycle_stage,
+                    o.estimated_delivery_at as order_estimated_delivery_at,
+                    m.business_name,
                     m.pi_app_wallet_public as recipient_address,
                     m.support_email as merchant_support_email,
                     (SELECT t.id FROM transactions t WHERE t.payment_id = p.id AND t.tx_type = 'PAYMENT_CAPTURE' LIMIT 1) as transaction_id,
@@ -1639,13 +1822,25 @@ export function createPaymentsRoutes(
                     d.updated_at as dispute_updated_at,
                     sp.status as seller_payout_status,
                     sp.payout_txid as seller_payout_txid,
-                    sp.verified_at as seller_payout_verified_at
+                    sp.verified_at as seller_payout_verified_at,
+                    os.carrier as shipment_carrier,
+                    os.tracking_number as shipment_tracking_number,
+                    os.tracking_url as shipment_tracking_url,
+                    os.estimated_delivery_at as shipment_eta,
+                    rr.id as return_id,
+                    rr.status as return_status,
+                    rr.eligibility_status as return_eligibility_status,
+                    ref.id as refund_id,
+                    ref.status as refund_status
              FROM payments p
              JOIN orders o ON o.id = p.order_id
              JOIN merchants m ON m.id = p.merchant_id
              LEFT JOIN transaction_notes tn ON tn.payment_id = p.id AND tn.user_id = ?
              LEFT JOIN disputes d ON d.payment_id = p.id
              LEFT JOIN seller_payouts sp ON sp.payment_id = p.id
+             LEFT JOIN order_shipments os ON os.order_id = o.id
+             LEFT JOIN return_requests rr ON rr.order_id = o.id
+             LEFT JOIN refunds ref ON ref.payment_id = p.id
              WHERE o.buyer_user_id = ? OR (? != '' AND LOWER(o.buyer_email) = LOWER(?))
              ORDER BY p.created_at DESC
              LIMIT 50`

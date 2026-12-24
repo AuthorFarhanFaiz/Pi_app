@@ -1,0 +1,12 @@
+# External Blockers & Dependencies — TRADE CONNECT PI
+
+All core software engineering work achievable safely inside the codebase has been implemented and verified locally. The following **external dependencies** require Pi Network platform approvals, third-party merchant credentials, or explicit founder operator actions before Mainnet go-live:
+
+| ID | Blocker | Impacted Capability | Owner / Unblock Path |
+| :--- | :--- | :--- | :--- |
+| **BLK-01** | **Pi Developer Portal Mainnet Listing Approval** | Live Mainnet deployment on `https://pi-trade-connect.site` | Founder must submit Mainnet production app URL (`https://pi-trade-connect.site`) and `/validation-key.txt` verification in Pi Developer Portal (`develop.pi`). |
+| **BLK-02** | **Production Mainnet `PI_API_KEY` & `PI_OAUTH_CLIENT_ID`** | Real Mainnet `/v2/me` OAuth & `/v2/payments/*` U2A server verification | After Mainnet app approval, founder provisions Mainnet `PI_API_KEY` and `PI_OAUTH_CLIENT_ID` via isolated `wrangler secret put` on Mainnet Worker (`wrangler.mainnet.example.toml`). |
+| **BLK-03** | **Pi Business KYB & App-to-User (A2U) Wallet Activation** | Automated merchant Pi settlement payouts & automated on-chain Pi refunds (`ENABLE_CUSTODIAL_A2U_PAYOUTS`) | Founder must complete Pi Network Business KYB and obtain funded A2U permissions; until then `seller_payouts` accrues transparently as `UNPAID_LEDGER_ACCRUED` and refunds stay `REFUND_PENDING` until verified TXID confirmation. |
+| **BLK-04** | **Live External Store Credentials (WooCommerce / Shopify)** | Live end-to-end sync against third-party production merchant stores | Real merchants must supply their own HTTPS store URL + consumer key/secret or Admin access token via Merchant Studio (`PUT /api/v1/merchants/stores/:id/connector`). |
+| **BLK-05** | **Remote Cloudflare D1 Migration `0013` & Worker Deploy** | Publishing `0013_commerce_cart_sync_lifecycle.sql` + updated Worker bundle to `testnet.pi-trade-connect.site` | Founder/operator must approve and run `npx wrangler d1 migrations apply pi-trade-connect-db --remote` (after backup) and `npx wrangler deploy`. |
+| **BLK-06** | **Optional Transactional Email Provider & Cloudflare R2 Bucket** | Automated password-reset email delivery & `/downloads/*.zip` edge object hosting | Optional configuration of SMTP/Resend secrets and `STORAGE_BUCKET` R2 upload (`R2_STORAGE_NOT_CONFIGURED` returned cleanly when unbound). |

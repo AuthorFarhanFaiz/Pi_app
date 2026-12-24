@@ -470,19 +470,55 @@ export function createPaymentsRouter(
       ).run(orderId);
 
       if (!existingCaptureTx) {
+        let activeReservations: Array<{ product_id: string; quantity: number }> = [];
+        try {
+          activeReservations = db
+            .prepare("SELECT product_id, quantity FROM inventory_reservations WHERE order_id = ? AND status = 'RESERVED'")
+            .all(orderId) as Array<{ product_id: string; quantity: number }>;
+        } catch (err) {
+          if (!isMissingSchemaError(err)) throw err;
+        }
+        const reservedByProduct = new Map<string, number>();
+        for (const r of activeReservations) {
+          reservedByProduct.set(r.product_id, (reservedByProduct.get(r.product_id) || 0) + Number(r.quantity || 0));
+        }
+
         const items = db
           .prepare("SELECT item_id, quantity FROM order_items WHERE order_id = ? AND item_type = 'PRODUCT'")
           .all(orderId) as Array<{ item_id: string | null; quantity: number }>;
         for (const item of items) {
           if (item.item_id) {
-            const invRes = db
-              .prepare(
-                "UPDATE inventory SET quantity_available = quantity_available - ?, updated_at = datetime('now') WHERE product_id = ? AND quantity_available >= ?"
-              )
-              .run(item.quantity, item.item_id, item.quantity);
-            if (invRes.changes === 0) {
-              throw new Error('INSUFFICIENT_INVENTORY: Insufficient product inventory to complete this order.');
+            const heldQty = reservedByProduct.get(item.item_id) || 0;
+            const unreservedQty = Math.max(0, Number(item.quantity) - heldQty);
+            const releaseReserved = Math.min(Number(item.quantity), heldQty);
+            if (heldQty > 0) {
+              const invRes = db
+                .prepare(
+                  "UPDATE inventory SET quantity_available = quantity_available - ?, reserved_quantity = MAX(0, reserved_quantity - ?), updated_at = datetime('now') WHERE product_id = ? AND quantity_available >= ?"
+                )
+                .run(unreservedQty, releaseReserved, item.item_id, unreservedQty);
+              if (invRes.changes === 0) {
+                throw new Error('INSUFFICIENT_INVENTORY: Insufficient product inventory to complete this order.');
+              }
+            } else {
+              const invRes = db
+                .prepare(
+                  "UPDATE inventory SET quantity_available = quantity_available - ?, updated_at = datetime('now') WHERE product_id = ? AND quantity_available >= ?"
+                )
+                .run(item.quantity, item.item_id, item.quantity);
+              if (invRes.changes === 0) {
+                throw new Error('INSUFFICIENT_INVENTORY: Insufficient product inventory to complete this order.');
+              }
             }
+          }
+        }
+        if (activeReservations.length > 0) {
+          try {
+            db.prepare(
+              "UPDATE inventory_reservations SET status = 'COMMITTED', updated_at = datetime('now') WHERE order_id = ? AND status = 'RESERVED'"
+            ).run(orderId);
+          } catch (err) {
+            if (!isMissingSchemaError(err)) throw err;
           }
         }
 
@@ -548,6 +584,31 @@ export function createPaymentsRouter(
         metadata: { orderId: order.id, txid, amountStroops: payment.amount_stroops, eventSource },
         ipAddress,
       });
+
+      try {
+        db.prepare(
+          `UPDATE orders
+           SET lifecycle_stage = CASE
+                 WHEN lifecycle_stage IN ('PROCESSING', 'PACKED', 'SHIPPED', 'OUT_FOR_DELIVERY', 'DELIVERED') THEN lifecycle_stage
+                 ELSE 'PAID'
+               END,
+               confirmed_at = COALESCE(confirmed_at, datetime('now')),
+               updated_at = datetime('now')
+           WHERE id = ?`
+        ).run(orderId);
+        db.prepare(
+          `INSERT INTO order_timeline_events (id, order_id, stage, title, description, actor_type)
+           SELECT ?, ?, 'PAID', 'Pi Payment Verified & Confirmed', ?, 'SYSTEM'
+           WHERE NOT EXISTS (SELECT 1 FROM order_timeline_events WHERE order_id = ? AND stage = 'PAID')`
+        ).run(
+          `ote_${crypto.randomUUID().replace(/-/g, '')}`,
+          orderId,
+          `Blockchain tx ${txid.slice(0, 16)} verified via Pi Platform`,
+          orderId
+        );
+      } catch (err) {
+        if (!isMissingSchemaError(err)) throw err;
+      }
 
       return { alreadySettled: false };
     });
@@ -684,8 +745,22 @@ export function createPaymentsRouter(
          WHERE oi.order_id = ? AND oi.item_type = 'PRODUCT'`
       )
       .all(String(order.id)) as Array<{ item_id: string | null; quantity: number; quantity_available: number | null }>;
+
+    const reservedByItem = new Map<string, number>();
+    try {
+      const held = db
+        .prepare("SELECT product_id, quantity FROM inventory_reservations WHERE order_id = ? AND status = 'RESERVED'")
+        .all(String(order.id)) as Array<{ product_id: string; quantity: number }>;
+      for (const r of held) {
+        reservedByItem.set(r.product_id, (reservedByItem.get(r.product_id) || 0) + Number(r.quantity || 0));
+      }
+    } catch (err) {
+      if (!isMissingSchemaError(err)) throw err;
+    }
+
     for (const item of orderProductItems) {
-      if (item.item_id && Number(item.quantity_available ?? -1) < Number(item.quantity)) {
+      const heldQty = item.item_id ? reservedByItem.get(item.item_id) || 0 : 0;
+      if (item.item_id && Number(item.quantity_available ?? -1) + heldQty < Number(item.quantity)) {
         return res.status(409).json({
           error: 'INSUFFICIENT_INVENTORY',
           message: 'Requested quantity exceeds available inventory',
@@ -1013,8 +1088,21 @@ export function createPaymentsRouter(
              WHERE oi.order_id = ? AND oi.item_type = 'PRODUCT'`
           )
           .all(String(order.id)) as Array<{ item_id: string | null; quantity: number; quantity_available: number | null }>;
+        const heldByProduct = new Map<string, number>();
+        try {
+          const holds = db
+            .prepare("SELECT product_id, quantity FROM inventory_reservations WHERE order_id = ? AND status = 'RESERVED'")
+            .all(String(order.id)) as Array<{ product_id: string; quantity: number }>;
+          for (const h of holds) {
+            heldByProduct.set(h.product_id, (heldByProduct.get(h.product_id) || 0) + Number(h.quantity || 0));
+          }
+        } catch (err) {
+          if (!isMissingSchemaError(err)) throw err;
+        }
+
         for (const item of productItems) {
-          if (item.item_id && Number(item.quantity_available ?? -1) < Number(item.quantity)) {
+          const heldQty = item.item_id ? heldByProduct.get(item.item_id) || 0 : 0;
+          if (item.item_id && Number(item.quantity_available ?? -1) + heldQty < Number(item.quantity)) {
             return res.status(409).json({
               error: 'INSUFFICIENT_INVENTORY',
               message: 'Insufficient product inventory to complete this order.',
@@ -1199,6 +1287,36 @@ export function createPaymentsRouter(
           metadata: { reason: parsed.data.reason || 'Cancelled' },
           ipAddress: req.ip,
         });
+
+        try {
+          const heldRows = db
+            .prepare("SELECT id, product_id, quantity FROM inventory_reservations WHERE order_id = ? AND status = 'RESERVED'")
+            .all(String(payment.order_id)) as Array<{ id: string; product_id: string; quantity: number }>;
+          for (const hr of heldRows) {
+            db.prepare("UPDATE inventory_reservations SET status = 'RELEASED', updated_at = datetime('now') WHERE id = ? AND status = 'RESERVED'").run(hr.id);
+            db.prepare(
+              `UPDATE inventory
+               SET quantity_available = quantity_available + ?,
+                   reserved_quantity = MAX(0, reserved_quantity - ?),
+                   updated_at = datetime('now')
+               WHERE product_id = ?`
+            ).run(hr.quantity, hr.quantity, hr.product_id);
+          }
+          db.prepare("UPDATE orders SET lifecycle_stage = 'CANCELLED', cancelled_reason = ?, updated_at = datetime('now') WHERE id = ?").run(
+            parsed.data.reason || 'Payment cancelled',
+            String(payment.order_id)
+          );
+          db.prepare(
+            `INSERT INTO order_timeline_events (id, order_id, stage, title, description, actor_type)
+             VALUES (?, ?, 'CANCELLED', 'Order Cancelled', ?, 'BUYER')`
+          ).run(
+            `ote_${crypto.randomUUID().replace(/-/g, '')}`,
+            String(payment.order_id),
+            parsed.data.reason || 'Pi payment cancelled'
+          );
+        } catch (err) {
+          if (!isMissingSchemaError(err)) throw err;
+        }
       })();
 
       return res.json({ cancelled: true, status: PaymentStatus.CANCELLED });
@@ -1381,6 +1499,30 @@ export function createPaymentsRouter(
             natureOfChange: `Reconciled payment ${String(payment.pi_payment_id)} as CANCELLED from Pi API`,
             ipAddress: req.ip,
           });
+          try {
+            const heldRows = db
+              .prepare("SELECT id, product_id, quantity FROM inventory_reservations WHERE order_id = ? AND status = 'RESERVED'")
+              .all(String(payment.order_id)) as Array<{ id: string; product_id: string; quantity: number }>;
+            for (const hr of heldRows) {
+              db.prepare("UPDATE inventory_reservations SET status = 'RELEASED', updated_at = datetime('now') WHERE id = ? AND status = 'RESERVED'").run(hr.id);
+              db.prepare(
+                `UPDATE inventory
+                 SET quantity_available = quantity_available + ?,
+                     reserved_quantity = MAX(0, reserved_quantity - ?),
+                     updated_at = datetime('now')
+                 WHERE product_id = ?`
+              ).run(hr.quantity, hr.quantity, hr.product_id);
+            }
+            db.prepare("UPDATE orders SET lifecycle_stage = 'CANCELLED', cancelled_reason = 'Cancelled during Pi reconciliation', updated_at = datetime('now') WHERE id = ?").run(
+              String(payment.order_id)
+            );
+            db.prepare(
+              `INSERT INTO order_timeline_events (id, order_id, stage, title, description, actor_type)
+               VALUES (?, ?, 'CANCELLED', 'Order Cancelled', 'Payment was cancelled in Pi Wallet and reconciled.', 'SYSTEM')`
+            ).run(`ote_${crypto.randomUUID().replace(/-/g, '')}`, String(payment.order_id));
+          } catch (err) {
+            if (!isMissingSchemaError(err)) throw err;
+          }
         })();
         reconciledStatus = PaymentStatus.CANCELLED;
         actionTaken = 'MARKED_CANCELLED';
@@ -1436,7 +1578,10 @@ export function createPaymentsRouter(
     try {
       rows = db
         .prepare(
-          `SELECT p.*, o.order_reference, o.status as order_status, m.business_name,
+          `SELECT p.*, o.order_reference, o.status as order_status,
+                  o.lifecycle_stage as order_lifecycle_stage,
+                  o.estimated_delivery_at as order_estimated_delivery_at,
+                  m.business_name,
                   m.pi_app_wallet_public as recipient_address,
                   m.support_email as merchant_support_email,
                   (SELECT t.id FROM transactions t WHERE t.payment_id = p.id AND t.tx_type = 'PAYMENT_CAPTURE' LIMIT 1) as transaction_id,
@@ -1451,13 +1596,25 @@ export function createPaymentsRouter(
                   d.updated_at as dispute_updated_at,
                   sp.status as seller_payout_status,
                   sp.payout_txid as seller_payout_txid,
-                  sp.verified_at as seller_payout_verified_at
+                  sp.verified_at as seller_payout_verified_at,
+                  os.carrier as shipment_carrier,
+                  os.tracking_number as shipment_tracking_number,
+                  os.tracking_url as shipment_tracking_url,
+                  os.estimated_delivery_at as shipment_eta,
+                  rr.id as return_id,
+                  rr.status as return_status,
+                  rr.eligibility_status as return_eligibility_status,
+                  ref.id as refund_id,
+                  ref.status as refund_status
            FROM payments p
            JOIN orders o ON o.id = p.order_id
            JOIN merchants m ON m.id = p.merchant_id
            LEFT JOIN transaction_notes tn ON tn.payment_id = p.id AND tn.user_id = ?
            LEFT JOIN disputes d ON d.payment_id = p.id
            LEFT JOIN seller_payouts sp ON sp.payment_id = p.id
+           LEFT JOIN order_shipments os ON os.order_id = o.id
+           LEFT JOIN return_requests rr ON rr.order_id = o.id
+           LEFT JOIN refunds ref ON ref.payment_id = p.id
            WHERE o.buyer_user_id = ? OR (? != '' AND LOWER(o.buyer_email) = LOWER(?))
            ORDER BY p.created_at DESC
            LIMIT 50`

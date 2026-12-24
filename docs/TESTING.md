@@ -1,35 +1,31 @@
-# Testing Guide
+# Testing & Verification Guide — TRADE CONNECT PI
 
-TRADE CONNECT PI uses Vitest (`14` test files, `81` automated tests) across four verification layers plus static/build checks:
+TRADE CONNECT PI uses Vitest (`17` test files, `91` automated tests) across four verification layers plus static TypeScript, secret scan, environment audit, Vite build, and Wrangler dry-run checks:
 
+## 1. Test Layers
 1. **Unit Tests (`tests/unit/`)**:
-   - Exact decimal-to-stroops math and microtransaction commission bounds
-   - Payment state machine transitions (`PENDING -> APPROVED -> COMPLETED`)
-   - Buyer–seller matching engine scoring & filters
-   - UX helpers, Pi Browser vs standard browser detection, pre-session incomplete payment queueing, and post-login queue flushing
+   - `payment-core.test.ts`: Exact decimal-to-stroops math and microtransaction commission bounds.
+   - `order-lifecycle.test.ts`: Validated 19-stage `OrderLifecycleStage` transition rules, terminal locks, legacy status mapping, and 30-day return eligibility window.
+   - `merchant-connector.test.ts`: CSV parser (`parseCsvCatalogItems`), availability derivation (`deriveAvailabilityStatus`), SSRF URL guard (`isAllowedConnectorTargetUrl`), WooCommerce/Shopify payload adapters, and connector sync status summaries.
+   - `router-and-api-guard.test.ts`: SPA route guards and API 404 boundaries.
+   - `ux-helpers.test.ts`: Pi Browser vs desktop browser detection, incomplete payment queue handling, and post-login queue flushing.
 2. **Integration Tests (`tests/integration/`)**:
-   - Full 3-phase Testnet payment lifecycle (`orders` -> `payments/create` -> `approve` -> `complete`) across Express and Cloudflare Worker + D1
-   - Live Pi payment DTO validation (`identifier`, `user_uid === payerPiUid`, `metadata.orderId`, exact amount tolerance, `txid`, `network`), linked `users.pi_uid` enforcement (`403 PAYER_PI_UID_MISMATCH`), cancellation, and reconciliation
-   - Concurrent last-item checkout race protection (`200` + `409 INSUFFICIENT_INVENTORY`)
-   - Idempotent duplicate callback handling, HMAC-SHA256 webhook signature verification, and Worker preview origin CORS scoping (`ENVIRONMENT=preview` vs `production`)
-3. **Security & Auth Recovery Tests (`tests/security/`)**:
-   - CSRF validation failure on cookie mutations without `X-CSRF-Token`
-   - Unauthorized merchant/admin RBAC blocking & SQL injection payload neutralization
-   - `txid` reuse & payment amount spoofing prevention
-   - Password confirmation mismatch, forgot/reset token flow (`confirmPassword` + `emailDeliveryConfigured`), TOTP 2FA replay protection & single-use recovery codes
-   - WebAuthn ES256 passkey assertion verification, UTC lockout timestamps, and `mfaChallengeToken` second-factor completion
-   - Official Pi OAuth (`https://accounts.pinet.com/oauth/authorize`, `username wallet_address`), Pi Browser `POST /api/v1/auth/pi-sdk-login` (`/v2/me` validation + UID matching), pre-`0012` D1 schema resilience, and production fail-closed secret checks
-   - Static secret scan (`npm run security:scan`)
+   - `commerce-sync-lifecycle.test.ts`: End-to-end **Worker D1 + Express SQLite parity** for CSV dry-run/bulk import (`UPDATE` & `SKIP`), HMAC-signed inbound webhook delta sync, bounded retries (`max_retries = 3` -> `409 RETRY_LIMIT_REACHED`), multi-merchant persistent cart (`cart.itemCount`), guest-to-user cart merging, oversell prevention (`409 INSUFFICIENT_INVENTORY`), atomic `inventory_reservations` holds & commit on `/payments/complete`, order lifecycle/shipment updates, chronological timeline events, return requests (`REQUESTED -> REFUND_LINKED / REFUND_PENDING`), and Admin overview monitoring.
+   - `payment-lifecycle.test.ts`: Full 3-phase Testnet payment lifecycle (`orders` -> `create` -> `approve` -> `complete`) + live Pi DTO validation + reconciliation.
+   - `worker-d1.test.ts`: Web Crypto / Node crypto parity, MFA, WooCommerce payment, audit chain, R2 handling, and Cron maintenance.
+   - `env-and-live-pi-config.test.ts`: Secret decoupling, sandbox/live mode guards, and Pi API host probing.
+   - `ai-assistant.test.ts`: TRADE CONNECT AI knowledge base, RBAC isolation, and prompt sanitization.
+3. **Security & Regression Suites (`tests/security/`)**:
+   - `security-controls.test.ts`, `phase1-4-remediation.test.ts`, `auth-recovery-and-passkey-regression.test.ts`, `testnet-completion-regression.test.ts`, `testnet-readiness-e2e.test.ts`, `master-finalization-regression.test.ts`: CSRF, RBAC, IDOR, `txid` reuse, SSRF, TOTP replay & recovery codes, WebAuthn passkeys, Pi OAuth / SDK login, non-destructive D1 migrations (`0001..0013`), `seller_payouts`, and fail-closed production secrets.
 4. **End-to-End Tests (`tests/e2e/`)**:
-   - Merchant registration -> email verification -> store connection -> product publish -> buyer purchase -> Pi Testnet completion -> merchant revenue & accrued payout ledger reporting
+   - `merchant-buyer-flow.test.ts`: Merchant onboarding -> verification -> store connection -> product publish -> buyer purchase -> Testnet settlement ledger.
 
-Run the full verification suite:
+## 2. Verification Commands
 ```bash
-npm run lint
-npm test
-npm run security:scan
-npm run env:check
-npm run build
-npm run worker:dry-run
-npm audit --omit=dev
+npm run lint          # TypeScript check (web tsconfig.json + worker tsconfig.worker.json)
+npm test              # Vitest full suite (17 files, 91 tests)
+npm run security:scan # Static secret & credential leak scan
+npm run env:check     # Secret-free runtime configuration audit
+npm run build         # Vite production SPA bundle
+npm run worker:dry-run # Cloudflare Wrangler bundle & binding verification
 ```

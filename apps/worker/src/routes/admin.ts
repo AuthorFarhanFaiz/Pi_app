@@ -27,6 +27,11 @@ function parseSqliteUtcMs(ts: string | null | undefined): number {
   return new Date(`${ts.replace(' ', 'T')}Z`).getTime();
 }
 
+function isMissingSchemaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /no such table|no such column|has no column named/i.test(msg);
+}
+
 async function requireSuperAdminGovernance(
   db: D1Database,
   auth: AuthenticatedContext,
@@ -272,6 +277,37 @@ export function createAdminRoutes(
       verifyAuditLogChain(db),
     ]);
 
+    const [syncJobsRes, returnRequestsRes] = await Promise.all([
+      db
+        .prepare(
+          `SELECT sj.*, m.business_name, ms.store_name
+           FROM synchronization_jobs sj
+           JOIN merchants m ON m.id = sj.merchant_id
+           LEFT JOIN merchant_stores ms ON ms.id = sj.store_id
+           ORDER BY sj.created_at DESC
+           LIMIT 25`
+        )
+        .all<Record<string, unknown>>()
+        .catch((err) => {
+          if (isMissingSchemaError(err)) return { results: [] as Array<Record<string, unknown>> };
+          throw err;
+        }),
+      db
+        .prepare(
+          `SELECT rr.*, m.business_name, o.order_reference, o.total_stroops
+           FROM return_requests rr
+           JOIN merchants m ON m.id = rr.merchant_id
+           JOIN orders o ON o.id = rr.order_id
+           ORDER BY rr.created_at DESC
+           LIMIT 25`
+        )
+        .all<Record<string, unknown>>()
+        .catch((err) => {
+          if (isMissingSchemaError(err)) return { results: [] as Array<Record<string, unknown>> };
+          throw err;
+        }),
+    ]);
+
     return c.json({
       overview: {
         totalMerchants: merchantStats?.total || 0,
@@ -291,6 +327,11 @@ export function createAdminRoutes(
       chainVerification,
       adminActions: adminActionsRes.results || [],
       systemSettings: systemSettingsRes.results || [],
+      syncJobs: syncJobsRes.results || [],
+      returnRequests: (returnRequestsRes.results || []).map((r) => ({
+        ...r,
+        totalPi: stroopsToPi(Number(r.total_stroops || 0)),
+      })),
     });
   });
 
