@@ -224,7 +224,7 @@ export function loadWorkerConfig(env: Partial<WorkerEnv>, requestUrl?: string): 
   return {
     environment,
     isProduction,
-    isPreview,
+    isPreview: rawEnvMode === 'preview',
     appUrl,
     sessionSecret,
     cookieSecret,

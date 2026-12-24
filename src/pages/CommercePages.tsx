@@ -1302,12 +1302,20 @@ export function CheckoutPage({
         let activePiPaymentId = '';
         const authResult = await pi.authenticate(
           ['username', 'payments'],
-          buildIncompletePaymentHandler(pushLog, { headers: checkoutHeaders })
+          (incompletePayment) => {
+            if (!incompletePayment?.identifier) return;
+            pushLog(`Found incomplete payment (${incompletePayment.identifier}); checking server status...`);
+            void apiRequest(`/api/v1/payments/${encodeURIComponent(incompletePayment.identifier)}/reconcile`, {
+              method: 'POST',
+              headers: { ...checkoutHeaders, 'X-Session-Passive': '1' },
+              body: JSON.stringify({ txid: incompletePayment.transaction?.txid || undefined }),
+            }).catch(() => {});
+          }
         );
         if (!authResult?.user?.uid) {
           throw new Error('Pi Network did not return a verified payer identity. Reopen Pi Browser and sign in before paying.');
         }
-        void flushPendingIncompletePayments({ headers: checkoutHeaders, onLog: pushLog });
+void flushPendingIncompletePayments({ headers: checkoutHeaders, onLog: pushLog });
         if (authResult?.accessToken) {
           pushLog(`Pi account verified as @${authResult.user?.username || 'pioneer'}.`);
           await apiRequest('/api/v1/auth/pi-verify', {
