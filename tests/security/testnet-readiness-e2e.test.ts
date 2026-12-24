@@ -1925,6 +1925,49 @@ describe('TRADE CONNECT PI — Testnet E2E Readiness & Parity Suite', () => {
       sqlite.close();
     }
   });
+
+  it('serves exact plain-text Mainnet domain verification key on pi-trade-connect.site without overwriting Testnet validation-key.txt', async () => {
+    const mainnetStaticKey = fs.readFileSync(
+      path.resolve(process.cwd(), 'infrastructure/cloudflare/mainnet-public/validation-key.txt'),
+      'utf8'
+    );
+    expect(mainnetStaticKey).toBe(
+      'cc75dc072a84b54da9866462b17663563cc2d6428089987cb163094d4c1a535f8908d1117c73813d5742a39d54d57b9927c9d4159e0acef36e189e5a4c9285d6'
+    );
+
+    const testnetStaticKey = fs
+      .readFileSync(path.resolve(process.cwd(), 'public/validation-key.txt'), 'utf8')
+      .trim();
+    expect(testnetStaticKey).toBe(
+      '0760aad7fd2839b0a2980df0e712d96b631da8bd3d100db938f04437cef7b85e97825b86426a0af96c93786c80f2f59ee7c9bd422cc8b7589108512cf866e255'
+    );
+
+    const { sqlite, d1 } = createWorkerD1();
+    try {
+      const env = {
+        ...makeWorkerEnv(d1),
+        ASSETS: {
+          fetch: async () =>
+            new Response(testnetStaticKey, {
+              status: 200,
+              headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+            }),
+        } as unknown as Fetcher,
+      };
+      const app = createWorkerApp();
+
+      const mainnetRes = await app.request('https://pi-trade-connect.site/validation-key.txt', {}, env);
+      expect(mainnetRes.status).toBe(200);
+      expect(mainnetRes.headers.get('content-type')).toContain('text/plain');
+      expect(await mainnetRes.text()).toBe(mainnetStaticKey);
+
+      const testnetRes = await app.request('https://testnet.pi-trade-connect.site/validation-key.txt', {}, env);
+      expect(testnetRes.status).toBe(200);
+      expect(await testnetRes.text()).toBe(testnetStaticKey);
+    } finally {
+      sqlite.close();
+    }
+  });
 });
 
 

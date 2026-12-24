@@ -326,6 +326,35 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
     );
   });
 
+  // Pi Network domain ownership verification (/validation-key.txt):
+  // Serves the dedicated Mainnet verification key on pi-trade-connect.site (or mainnet runtime)
+  // while preserving Testnet static ASSETS (public/validation-key.txt) untouched.
+  app.get('/validation-key.txt', async (c) => {
+    const reqHost = new URL(c.req.url).hostname.toLowerCase();
+    const cfg = c.get('runtimeConfig');
+    if (
+      reqHost === 'pi-trade-connect.site' ||
+      reqHost === 'www.pi-trade-connect.site' ||
+      cfg.piNetworkMode === 'mainnet'
+    ) {
+      return c.text(
+        'cc75dc072a84b54da9866462b17663563cc2d6428089987cb163094d4c1a535f8908d1117c73813d5742a39d54d57b9927c9d4159e0acef36e189e5a4c9285d6',
+        200,
+        {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        }
+      );
+    }
+
+    if (c.env.ASSETS) {
+      return c.env.ASSETS.fetch(c.req.raw);
+    }
+
+    return c.json({ error: 'ASSETS_BINDING_MISSING' }, 404);
+  });
+
   // Static Frontend SPA assets fallback via Workers [assets] binding.
   app.all('*', async (c) => {
     if (c.env.ASSETS) {

@@ -261,6 +261,30 @@ export function createApiApp(options?: AppBuildOptions): { app: Express; db: Dat
     return res.sendFile(htmlPath);
   });
 
+  // Pi Network domain verification (/validation-key.txt) parity handler
+  app.get('/validation-key.txt', (req, res) => {
+    const host = (req.hostname || '').toLowerCase();
+    const isMainnet =
+      host === 'pi-trade-connect.site' ||
+      host === 'www.pi-trade-connect.site' ||
+      loadRuntimeConfig().piNetworkMode === 'mainnet';
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (isMainnet) {
+      return res
+        .status(200)
+        .send(
+          'cc75dc072a84b54da9866462b17663563cc2d6428089987cb163094d4c1a535f8908d1117c73813d5742a39d54d57b9927c9d4159e0acef36e189e5a4c9285d6'
+        );
+    }
+    const testnetKeyPath = path.resolve(process.cwd(), 'public', 'validation-key.txt');
+    if (!fs.existsSync(testnetKeyPath)) {
+      return res.status(404).send('VALIDATION_KEY_NOT_FOUND');
+    }
+    return res.status(200).send(fs.readFileSync(testnetKeyPath, 'utf8'));
+  });
+
   // Direct verified ZIP archive downloads
   app.get('/downloads/:filename', (req, res) => {
     const allowedFiles = new Set([
