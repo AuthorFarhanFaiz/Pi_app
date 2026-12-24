@@ -29,10 +29,10 @@ jobs:
     if: ${{ github.event.inputs.confirm_mainnet_deploy == 'DEPLOY_MAINNET_PI_APP_MAINNET' && github.event.inputs.confirm_worker_secrets_provisioned == true }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: "22"
           cache: "npm"
