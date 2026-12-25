@@ -274,14 +274,31 @@ describe('Auth Confirmation, Password Reset, AES-GCM 2FA/Recovery, WebAuthn Pass
         }),
       });
       expect(regRes.status).toBe(201);
-      const regCookie = extractCookie(regRes, 'ptc_session');
-      const regJson = (await regRes.json()) as { user: { id: string }; csrfToken: string };
+      expect(regRes.headers.get('set-cookie')).toBeNull();
+      const regJson = (await regRes.json()) as { user: { id: string }; verificationRequired: boolean };
       const userId = regJson.user.id;
+      expect(regJson.verificationRequired).toBe(true);
+      const unverifiedLogin = await call('/api/v1/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'worker-auth-test@example.com', password: 'InitialPassword123!' }),
+      });
+      expect(unverifiedLogin.status).toBe(403);
+      expect(((await unverifiedLogin.json()) as { error: string }).error).toBe('EMAIL_NOT_VERIFIED');
+      sqlite.prepare('UPDATE users SET email_verified = 1 WHERE id = ?').run(userId);
+      const initialLogin = await call('/api/v1/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'worker-auth-test@example.com', password: 'InitialPassword123!' }),
+      });
+      expect(initialLogin.status).toBe(200);
+      const regCookie = extractCookie(initialLogin, 'ptc_session');
+      const regLoginJson = (await initialLogin.json()) as { csrfToken: string };
 
       // Confirm Password mismatch on /change-password
       const mismatchChange = await call('/api/v1/auth/change-password', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Cookie: regCookie, 'X-CSRF-Token': regJson.csrfToken },
+        headers: { 'Content-Type': 'application/json', Cookie: regCookie, 'X-CSRF-Token': regLoginJson.csrfToken },
         body: JSON.stringify({
           currentPassword: 'InitialPassword123!',
           newPassword: 'UpdatedPassword123!',
