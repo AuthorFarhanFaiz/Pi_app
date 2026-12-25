@@ -1056,6 +1056,8 @@ describe('Auth Confirmation, Password Reset, AES-GCM 2FA/Recovery, WebAuthn Pass
         body: JSON.stringify({ email: 'pre0011@example.com', password: 'PreMigration123!' }),
       });
       expect(loginRes.status).toBe(200);
+      const regCookie = extractCookie(loginRes, 'ptc_session');
+      const { csrfToken } = (await loginRes.json()) as { csrfToken: string };
 
       const passkeyFixture = createEs256PasskeyFixture();
       sqlite
