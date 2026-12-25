@@ -16,6 +16,8 @@ jobs:
           node-version: "22"
           cache: "npm"
       - run: npm ci
+      - name: Block known vulnerable dependencies
+        run: npm audit
       - run: npm run lint
       - run: npm test
       - run: npm run security:scan
