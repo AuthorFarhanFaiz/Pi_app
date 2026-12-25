@@ -15,13 +15,13 @@ export function resolveDisplayNetworkMode(
   if (
     host === 'pi-trade-connect.site' ||
     host === 'www.pi-trade-connect.site' ||
-    /^pi-app-mainnet\\.[a-z0-9-]+\\.workers\\.dev$/.test(host)
+    /^pi-app-mainnet\.[a-z0-9-]+\.workers\.dev$/.test(host)
   ) {
     return 'mainnet';
   }
   if (
     host === 'testnet.pi-trade-connect.site' ||
-    /^pi-app\\.[a-z0-9-]+\\.workers\\.dev$/.test(host)
+    /^pi-app\.[a-z0-9-]+\.workers\.dev$/.test(host)
   ) {
     return 'testnet_live';
   }
