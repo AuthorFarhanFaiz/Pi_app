@@ -11,7 +11,7 @@ export function resolveDisplayNetworkMode(
   configuredMode: PiNetworkMode | string | null | undefined,
   hostname: string
 ): PiNetworkMode | string | null | undefined {
-  const host = hostname.trim().toLowerCase().replace(/:\\d+$/, '');
+  const host = hostname.trim().toLowerCase().replace(/:\d+$/, '');
   if (
     host === 'pi-trade-connect.site' ||
     host === 'www.pi-trade-connect.site' ||
