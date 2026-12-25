@@ -80,7 +80,7 @@ const ERROR_GUIDANCE: Record<string, string> = {
   PRIVILEGED_AUTH_REQUIRED:
     'Merchant and Administrator accounts must sign in with Email, Password, and Two-Factor Authentication rather than one-tap Pi Sign-In.',
   DATABASE_MIGRATION_REQUIRED:
-    'The Testnet database requires pending schema migrations to be applied before this feature can run. Please retry once migrations are applied.',
+    'The active environment database requires pending schema migrations to be applied before this feature can run. Please retry once migrations are applied.',
   SECURITY_CONFIGURATION_INCOMPLETE:
     'Server security secrets are not fully configured in this environment yet. Contact the deployment administrator.',
   INVALID_OAUTH_STATE:

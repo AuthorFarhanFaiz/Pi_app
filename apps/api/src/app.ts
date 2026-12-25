@@ -403,7 +403,7 @@ export function createApiApp(options?: AppBuildOptions): { app: Express; db: Dat
         error: 'DATABASE_MIGRATION_REQUIRED',
         requestId: req.requestId,
         message:
-          'Database schema update (migration 0011) is pending on this environment. Run database migrations to restore full functionality.',
+          'Database schema migrations are pending on this environment. Run database migrations to restore full functionality.',
       });
     }
     if (err.message.includes('CREDENTIAL_ENCRYPTION_KEY_REQUIRED')) {

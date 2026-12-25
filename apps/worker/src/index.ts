@@ -382,7 +382,7 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
           error: 'DATABASE_MIGRATION_REQUIRED',
           requestId,
           message:
-            'Database schema update (migration 0011) is pending on this environment. Run Cloudflare D1 migrations to restore full functionality.',
+            'Database schema migrations are pending on this environment. Run Cloudflare D1 migrations to restore full functionality.',
         },
         503
       );
