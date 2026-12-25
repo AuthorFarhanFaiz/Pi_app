@@ -71,7 +71,7 @@ export async function sendTransactionalEmail(
 }
 
 export function buildVerificationEmail(env: WorkerEnv, token: string, name: string) {
-  const url = safeAppUrl(env, `/register?verifyEmail=${encodeURIComponent(token)}`);
+  const url = safeAppUrl(env, `/register#verifyEmail=${encodeURIComponent(token)}`);
   const safeName = escapeHtml(name);
   return {
     to: '',
@@ -82,7 +82,7 @@ export function buildVerificationEmail(env: WorkerEnv, token: string, name: stri
 }
 
 export function buildPasswordResetEmail(env: WorkerEnv, token: string, name: string) {
-  const url = safeAppUrl(env, `/register?resetPassword=${encodeURIComponent(token)}`);
+  const url = safeAppUrl(env, `/register#resetPassword=${encodeURIComponent(token)}`);
   const safeName = escapeHtml(name);
   return {
     to: '',
