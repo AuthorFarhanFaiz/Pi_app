@@ -234,7 +234,7 @@ describe('Auth Confirmation, Password Reset, AES-GCM 2FA/Recovery, WebAuthn Pass
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
       if (String(input) === 'https://api.resend.com/emails') {
         const payload = JSON.parse(String(init?.body)) as { text: string };
-        const resetLink = payload.text.match(/https:\/\/[^\\s]+/);
+        const resetLink = payload.text.match(/https:\/\/\S+/);
         if (resetLink) {
           resetTokenFromEmail = new URL(resetLink[0]).searchParams.get('resetPassword') || '';
         }
