@@ -238,8 +238,9 @@ describe('Auth Confirmation, Password Reset, AES-GCM 2FA/Recovery, WebAuthn Pass
         const resetLink = payload.text.match(/https:\/\/\S+/);
         if (resetLink) {
           const emailUrl = new URL(resetLink[0]);
-          resetTokenFromEmail = emailUrl.searchParams.get('resetPassword') || resetTokenFromEmail;
-          verificationTokenFromEmail = emailUrl.searchParams.get('verifyEmail') || verificationTokenFromEmail;
+          const emailParams = new URLSearchParams(emailUrl.hash.replace(/^#/, ''));
+          resetTokenFromEmail = emailParams.get('resetPassword') || emailUrl.searchParams.get('resetPassword') || resetTokenFromEmail;
+          verificationTokenFromEmail = emailParams.get('verifyEmail') || emailUrl.searchParams.get('verifyEmail') || verificationTokenFromEmail;
         }
         return new Response(JSON.stringify({ id: 'test_email_delivery' }), { status: 200 });
       }
