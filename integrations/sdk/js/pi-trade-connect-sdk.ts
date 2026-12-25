@@ -78,9 +78,17 @@ export class PiTradeConnectSDK {
       body: body ? JSON.stringify(body) : undefined,
     });
 
-    const data = await res.json();
+    const data: unknown = await res.json();
     if (!res.ok) {
-      throw new Error(data?.message || data?.error || `HTTP ${res.status}`);
+      const errorBody =
+        typeof data === 'object' && data !== null
+          ? (data as { message?: unknown; error?: unknown })
+          : {};
+      const message =
+        (typeof errorBody.message === 'string' && errorBody.message) ||
+        (typeof errorBody.error === 'string' && errorBody.error) ||
+        `HTTP ${res.status}`;
+      throw new Error(message);
     }
     return data;
   }
