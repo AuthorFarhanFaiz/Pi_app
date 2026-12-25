@@ -535,9 +535,10 @@ export function createAuthRoutes(
 
     const genericMessage =
       'If an active account exists for that email, a password reset link or code has been prepared.';
+    const deliveryConfigured = Boolean(c.env.RESEND_API_KEY?.trim() && c.env.EMAIL_FROM?.trim());
 
     if (isInternalPiOauthEmail(normalizedEmail)) {
-      return c.json({ requested: true, emailDeliveryConfigured: Boolean(c.env.RESEND_API_KEY && c.env.EMAIL_FROM), message: genericMessage });
+      return c.json({ requested: true, emailDeliveryConfigured: deliveryConfigured, message: genericMessage });
     }
 
     const user = await db
@@ -546,7 +547,7 @@ export function createAuthRoutes(
       .first<{ id: string; role: string; status: string; full_name: string }>();
 
     if (!user || user.status !== 'ACTIVE') {
-      return c.json({ requested: true, emailDeliveryConfigured: Boolean(c.env.RESEND_API_KEY && c.env.EMAIL_FROM), message: genericMessage });
+      return c.json({ requested: true, emailDeliveryConfigured: deliveryConfigured, message: genericMessage });
     }
 
     const rawResetToken = generateOpaqueToken(24);
@@ -604,7 +605,7 @@ export function createAuthRoutes(
     if (!emailDeliveryConfigured) {
       await db.prepare("UPDATE password_reset_tokens SET used_at = datetime('now') WHERE id = ? AND used_at IS NULL").bind(resetId).run();
     }
-    return c.json({ requested: true, emailDeliveryConfigured, message: genericMessage });
+    return c.json({ requested: true, emailDeliveryConfigured: deliveryConfigured, message: genericMessage });
   });
 
   app.post('/reset-password', authLimiter, async (c) => {
