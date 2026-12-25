@@ -22,8 +22,12 @@ function escapeHtml(value: string): string {
 function safeAppUrl(env: WorkerEnv, path: string): string {
   const configured = (env.APP_URL || 'https://testnet.pi-trade-connect.site').trim();
   const base = new URL(configured);
-  if (base.protocol !== 'https:' && base.hostname !== 'localhost') {
-    throw new Error('EMAIL_APP_URL_MUST_USE_HTTPS');
+  const allowedHost =
+    base.hostname === 'testnet.pi-trade-connect.site' ||
+    base.hostname.endsWith('.workers.dev') ||
+    base.hostname === 'localhost';
+  if (!allowedHost || (base.protocol !== 'https:' && base.hostname !== 'localhost')) {
+    throw new Error('EMAIL_APP_URL_MUST_USE_APPROVED_TESTNET_ORIGIN');
   }
   return new URL(path, base).toString();
 }
