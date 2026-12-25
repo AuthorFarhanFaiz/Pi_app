@@ -471,7 +471,6 @@ export function createAuthRoutes(
         ...(webviewSessionToken ? { webviewSessionToken } : {}),
         idlePolicy: await getIdleSessionPolicy(db),
         verificationEmailSent,
-        verificationTokenPreview: !cfg.isProduction ? verificationToken : undefined,
       },
       201
     );
