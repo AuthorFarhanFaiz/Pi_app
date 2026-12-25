@@ -26,6 +26,16 @@ describe('transactional email delivery', () => {
     expect(email.html).not.toContain('<p>Hello <Farhan>');
   });
 
+  it('refuses to generate authentication links for the Mainnet origin', () => {
+    expect(() =>
+      buildVerificationEmail(
+        { ...baseEnv, APP_URL: 'https://pi-trade-connect.site' } as never,
+        'opaque-token',
+        'Account owner'
+      )
+    ).toThrow('EMAIL_APP_URL_MUST_USE_APPROVED_TESTNET_ORIGIN');
+  });
+
   it('builds a password reset link without exposing a token outside the link', () => {
     const email = buildPasswordResetEmail(baseEnv, 'reset-token', 'Account owner');
     expect(email.text).toContain('https://testnet.pi-trade-connect.site/register?resetPassword=reset-token');
