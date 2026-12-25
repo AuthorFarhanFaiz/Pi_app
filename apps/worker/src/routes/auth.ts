@@ -812,6 +812,24 @@ export function createAuthRoutes(
         updatedRecoveryJson = recoveryRes.updatedJson;
         remainingRecoveryCodes = recoveryRes.remaining;
         recoveryCodeUsed = true;
+
+        // Consume the recovery code with compare-and-swap so two concurrent
+        // logins cannot both authenticate with the same single-use code.
+        const recoveryConsume = await db
+          .prepare(
+            "UPDATE users SET mfa_recovery_codes_json = ?, failed_login_attempts = 0, locked_until = NULL, updated_at = datetime('now') WHERE id = ? AND mfa_recovery_codes_json = ?"
+          )
+          .bind(updatedRecoveryJson, user.id, user.mfa_recovery_codes_json)
+          .run();
+        if ((recoveryConsume.meta?.changes || 0) !== 1) {
+          return c.json(
+            {
+              error: 'INVALID_RECOVERY_CODE',
+              message: 'Invalid or already used MFA recovery code.',
+            },
+            401
+          );
+        }
       } else {
         const plainSecret = await decryptMfaSecretAsync(user.mfa_secret, c.env);
         const stepCheck =
@@ -835,6 +853,25 @@ export function createAuthRoutes(
           );
         }
         nextMfaLastStep = stepCheck.matchedStep;
+
+        // Atomically reserve the TOTP time-step before issuing a session.
+        // This closes the race where parallel requests could both pass the
+        // read-time replay check before either request persisted the step.
+        const stepConsume = await db
+          .prepare(
+            "UPDATE users SET mfa_last_used_step = ?, failed_login_attempts = 0, locked_until = NULL, updated_at = datetime('now') WHERE id = ? AND (mfa_last_used_step IS NULL OR mfa_last_used_step < ?)"
+          )
+          .bind(nextMfaLastStep, user.id, nextMfaLastStep)
+          .run();
+        if ((stepConsume.meta?.changes || 0) !== 1) {
+          return c.json(
+            {
+              error: 'MFA_CODE_REPLAYED',
+              message: 'This 6-digit authenticator code has already been used. Wait for the next code and try again.',
+            },
+            401
+          );
+        }
       }
     }
 
@@ -862,15 +899,12 @@ export function createAuthRoutes(
       ipAddress: ip,
     });
 
-    const batchStatements: D1PreparedStatement[] = [];
+    const batchStatements: D1PreparedStatement[] = [
+      db
+        .prepare("UPDATE users SET failed_login_attempts = 0, locked_until = NULL, updated_at = datetime('now') WHERE id = ?")
+        .bind(user.id),
+    ];
     if (updatedRecoveryJson !== null) {
-      batchStatements.push(
-        db
-          .prepare(
-            "UPDATE users SET failed_login_attempts = 0, locked_until = NULL, mfa_recovery_codes_json = ?, updated_at = datetime('now') WHERE id = ?"
-          )
-          .bind(updatedRecoveryJson, user.id)
-      );
       const recoveryAudit = await buildAuditInsertStatement(db, {
         actorUserId: user.id,
         actorRole: user.role,
@@ -881,20 +915,6 @@ export function createAuthRoutes(
         ipAddress: ip,
       });
       batchStatements.push(recoveryAudit.statement);
-    } else if (nextMfaLastStep !== (user.mfa_last_used_step ?? null) && nextMfaLastStep !== null) {
-      batchStatements.push(
-        db
-          .prepare(
-            "UPDATE users SET failed_login_attempts = 0, locked_until = NULL, mfa_last_used_step = ?, updated_at = datetime('now') WHERE id = ?"
-          )
-          .bind(nextMfaLastStep, user.id)
-      );
-    } else {
-      batchStatements.push(
-        db
-          .prepare("UPDATE users SET failed_login_attempts = 0, locked_until = NULL, updated_at = datetime('now') WHERE id = ?")
-          .bind(user.id)
-      );
     }
     batchStatements.push(sessionInsertStmt, auditStmt.statement);
 
