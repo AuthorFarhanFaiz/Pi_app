@@ -112,6 +112,8 @@ export function AuthRegisterPage({
   const [country, setCountry] = useState('US');
   const [websiteUrl, setWebsiteUrl] = useState('');
   const [supportEmail, setSupportEmail] = useState('');
+  const [verificationPendingEmail, setVerificationPendingEmail] = useState('');
+  const [verificationResendBusy, setVerificationResendBusy] = useState(false);
 
   // Login state
   const [loginEmail, setLoginEmail] = useState('');
@@ -224,7 +226,8 @@ export function AuthRegisterPage({
         method: 'POST',
         body: JSON.stringify({ token: verificationToken }),
       }).then(() => {
-        setMessage('Your email address has been verified. You can continue using your account.');
+        setTab('login');
+        setMessage('Your email address has been verified. Sign in to continue.');
       }).catch((err) => {
         setError(formatUserError(err));
       });
@@ -278,9 +281,7 @@ export function AuthRegisterPage({
     try {
       const res = await apiRequest<{
         user: AuthUser;
-        csrfToken: string;
-        webviewSessionToken?: string;
-        nextStep?: string;
+        verificationRequired: boolean;
         verificationEmailSent?: boolean;
       }>('/api/v1/auth/register', {
         method: 'POST',
@@ -297,15 +298,16 @@ export function AuthRegisterPage({
           supportEmail: accountType === 'MERCHANT' ? supportEmail : undefined,
         }),
       });
-      if (res.webviewSessionToken) setWebViewSessionToken(res.webviewSessionToken);
-      setCsrfToken(res.csrfToken);
-      onAuthChange(res.user);
-      setMessage(res.verificationEmailSent ? 'Account created. Check your inbox for the verification link.' : 'Account created. Verification email could not be sent yet; please contact support.');
-      if (res.user.role === 'MERCHANT') {
-        onNavigate('merchant-dashboard');
-      } else {
-        onNavigate('listings');
-      }
+      setVerificationPendingEmail(email.trim().toLowerCase());
+      setLoginEmail(email.trim());
+      setTab('login');
+      setPassword('');
+      setConfirmPassword('');
+      setMessage(
+        res.verificationEmailSent
+          ? 'Account created. Check your inbox and verify your email before signing in.'
+          : 'Account created, but the verification email could not be sent. Use Resend verification below when email delivery is available.'
+      );
     } catch (err) {
       setError(formatUserError(err));
     } finally {
@@ -359,9 +361,34 @@ export function AuthRegisterPage({
       ) {
         setMfaPromptNeeded(true);
       }
+      if (err instanceof ApiError && err.code === 'EMAIL_NOT_VERIFIED') {
+        setVerificationPendingEmail(loginEmail.trim().toLowerCase());
+      }
       setError(formatUserError(err));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleResendVerification = async () => {
+    const targetEmail = (verificationPendingEmail || loginEmail || email).trim().toLowerCase();
+    if (!targetEmail) {
+      setError('Enter your email address first.');
+      return;
+    }
+    setError('');
+    setVerificationResendBusy(true);
+    try {
+      const res = await apiRequest<{ requested: boolean; message: string }>('/api/v1/auth/resend-verification', {
+        method: 'POST',
+        body: JSON.stringify({ email: targetEmail }),
+      });
+      setVerificationPendingEmail(targetEmail);
+      setMessage(res.message);
+    } catch (err) {
+      setError(formatUserError(err));
+    } finally {
+      setVerificationResendBusy(false);
     }
   };
 
@@ -1725,6 +1752,17 @@ export function AuthRegisterPage({
 
       {error && <AlertBanner variant="error" message={error} onDismiss={() => setError('')} />}
       {message && <AlertBanner variant="success" message={message} onDismiss={() => setMessage('')} />}
+      {verificationPendingEmail && (
+        <Card className="space-y-3">
+          <div className="font-display text-sm font-semibold text-ink">Email verification required</div>
+          <p className="text-sm text-ink-2">
+            Verify {verificationPendingEmail} before signing in. Check your inbox and spam folder.
+          </p>
+          <Button type="button" variant="secondary" disabled={verificationResendBusy} onClick={() => void handleResendVerification()}>
+            {verificationResendBusy ? 'Sending...' : 'Resend verification email'}
+          </Button>
+        </Card>
+      )}
 
       <SegmentedTabs
         ariaLabel="Authentication mode"
