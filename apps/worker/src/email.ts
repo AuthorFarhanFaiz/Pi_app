@@ -21,21 +21,34 @@ function escapeHtml(value: string): string {
 
 function safeAppUrl(env: WorkerEnv, path: string): string {
   const configured = (env.APP_URL || 'https://testnet.pi-trade-connect.site').trim();
-  const base = new URL(configured);
-  const allowedHost =
-    base.hostname === 'testnet.pi-trade-connect.site' ||
-    base.hostname === 'localhost' ||
-    base.hostname === '127.0.0.1';
-  const localOrigin = base.hostname === 'localhost' || base.hostname === '127.0.0.1';
-  if (
-    !allowedHost ||
-    (base.protocol !== 'https:' && !(localOrigin && base.protocol === 'http:')) ||
-    base.username ||
-    base.password
-  ) {
-    throw new Error('EMAIL_APP_URL_MUST_USE_APPROVED_TESTNET_ORIGIN');
+  let base: URL;
+  try {
+    base = new URL(configured);
+  } catch {
+    throw new Error('EMAIL_APP_URL_MUST_USE_APPROVED_APPLICATION_ORIGIN');
   }
-  return new URL(path, base).toString();
+
+  const isTestnet = base.hostname === 'testnet.pi-trade-connect.site';
+  const isMainnet = base.hostname === 'pi-trade-connect.site';
+  const isLocal = base.hostname === 'localhost' || base.hostname === '127.0.0.1';
+  const isAllowedHost = isTestnet || isMainnet || isLocal;
+  const isAllowedProtocol = base.protocol === 'https:' || (isLocal && base.protocol === 'http:');
+
+  // APP_URL must be a bare approved origin. Reject paths, credentials, query,
+  // fragments, and arbitrary preview hosts so links cannot be redirected.
+  if (
+    !isAllowedHost ||
+    !isAllowedProtocol ||
+    base.username ||
+    base.password ||
+    (base.pathname !== '/' && base.pathname !== '') ||
+    base.search ||
+    base.hash
+  ) {
+    throw new Error('EMAIL_APP_URL_MUST_USE_APPROVED_APPLICATION_ORIGIN');
+  }
+
+  return new URL(path, base.origin).toString();
 }
 
 export async function sendTransactionalEmail(
@@ -77,7 +90,7 @@ export function buildVerificationEmail(env: WorkerEnv, token: string, name: stri
     to: '',
     subject: 'Verify your TRADE CONNECT PI email',
     html: `<!doctype html><html><body style="font-family:Arial,sans-serif;color:#172033"><h2>Verify your email</h2><p>Hello ${safeName},</p><p>Confirm your email address to activate your TRADE CONNECT PI account.</p><p><a href="${escapeHtml(url)}">Verify email address</a></p><p>This link expires in 30 minutes and can be used once.</p><p>If you did not create this account, ignore this email.</p></body></html>`,
-    text: `Hello ${name}, verify your TRADE CONNECT PI email: ${url}\nThis link expires in 30 minutes and can be used once. If you did not create this account, ignore this email.`,
+    text: `Hello ${name}, verify your TRADE CONNECT PI email: ${url}\\nThis link expires in 30 minutes and can be used once. If you did not create this account, ignore this email.`,
   };
 }
 
@@ -88,6 +101,6 @@ export function buildPasswordResetEmail(env: WorkerEnv, token: string, name: str
     to: '',
     subject: 'Reset your TRADE CONNECT PI password',
     html: `<!doctype html><html><body style="font-family:Arial,sans-serif;color:#172033"><h2>Password reset</h2><p>Hello ${safeName},</p><p>A password reset was requested for your account.</p><p><a href="${escapeHtml(url)}">Reset password</a></p><p>This link expires in 30 minutes and can be used once. If you did not request this, ignore this email.</p></body></html>`,
-    text: `Hello ${name}, reset your TRADE CONNECT PI password: ${url}\nThis link expires in 30 minutes and can be used once. If you did not request this, ignore this email.`,
+    text: `Hello ${name}, reset your TRADE CONNECT PI password: ${url}\\nThis link expires in 30 minutes and can be used once. If you did not request this, ignore this email.`,
   };
 }
