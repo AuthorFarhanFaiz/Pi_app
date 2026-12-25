@@ -325,6 +325,7 @@ export function createAuthRoutes(
       );
     }
 
+    const requiresEmailVerification = cfg.isProduction;
     const db = c.env.DB;
     const normalizedEmail = data.email.trim().toLowerCase();
     if (isInternalPiOauthEmail(normalizedEmail)) {
@@ -366,9 +367,9 @@ export function createAuthRoutes(
       db
         .prepare(
           `INSERT INTO users (id, email, password_hash, role, full_name, email_verified, email_verification_token)
-           VALUES (?, ?, ?, ?, ?, 0, NULL)`
+           VALUES (?, ?, ?, ?, ?, ?, NULL)`
         )
-        .bind(userId, normalizedEmail, passwordHash, role, data.fullName.trim()),
+        .bind(userId, normalizedEmail, passwordHash, role, data.fullName.trim(), requiresEmailVerification ? 0 : 1),
       db.prepare(
         `INSERT INTO email_verification_tokens (id, user_id, token_hash, expires_at)
          VALUES (?, ?, ?, datetime('now', '+30 minutes'))`
@@ -409,6 +410,21 @@ export function createAuthRoutes(
       );
     }
 
+    let devSessionToken: string | null = null;
+    let devCsrfToken: string | null = null;
+    if (!requiresEmailVerification) {
+      devSessionToken = generateOpaqueToken(32);
+      const devSessionId = generateId('ses');
+      devCsrfToken = await generateSessionCsrfTokenAsync(devSessionId, cfg.sessionSecret);
+      const devSessionHash = await sha256HexAsync(devSessionToken);
+      statements.push(
+        db.prepare(
+          `INSERT INTO sessions (id, user_id, token_hash, csrf_token, ip_address, user_agent, last_activity_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now', '+7 days'))`
+        ).bind(devSessionId, userId, devSessionHash, devCsrfToken, ip, c.req.header('user-agent') || null)
+      );
+    }
+
     const auditStmt = await buildAuditInsertStatement(db, {
       actorUserId: userId,
       actorRole: role,
@@ -432,23 +448,25 @@ export function createAuthRoutes(
       legacyStatements[0] = db
         .prepare(
           `INSERT INTO users (id, email, password_hash, role, full_name, email_verified, email_verification_token)
-           VALUES (?, ?, ?, ?, ?, 0, ?)`
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
         )
-        .bind(userId, normalizedEmail, passwordHash, role, data.fullName.trim(), verificationToken);
+        .bind(userId, normalizedEmail, passwordHash, role, data.fullName.trim(), requiresEmailVerification ? 0 : 1, requiresEmailVerification ? verificationToken : null);
       await db.batch(legacyStatements);
     }
-    let verificationEmailSent = false;
-    try {
-      const verificationEmail = buildVerificationEmail(c.env, verificationToken, data.fullName.trim());
-      verificationEmail.to = normalizedEmail;
-      verificationEmailSent = await sendTransactionalEmail(c.env, verificationEmail);
-    } catch (err) {
-      logStructured('error', 'registration_verification_email_failed', {
-        userId,
-        message: err instanceof Error ? err.message.slice(0, 200) : 'unknown',
-      });
+    let verificationEmailSent = !requiresEmailVerification;
+    if (requiresEmailVerification) {
+      try {
+        const verificationEmail = buildVerificationEmail(c.env, verificationToken, data.fullName.trim());
+        verificationEmail.to = normalizedEmail;
+        verificationEmailSent = await sendTransactionalEmail(c.env, verificationEmail);
+      } catch (err) {
+        logStructured('error', 'registration_verification_email_failed', {
+          userId,
+          message: err instanceof Error ? err.message.slice(0, 200) : 'unknown',
+        });
+      }
     }
-    if (!verificationEmailSent) {
+    if (requiresEmailVerification && !verificationEmailSent) {
       try {
         await db.prepare(
           "UPDATE email_verification_tokens SET used_at = datetime('now') WHERE id = ? AND used_at IS NULL"
@@ -460,6 +478,9 @@ export function createAuthRoutes(
         ).bind(userId, verificationToken).run();
       }
     }
+    if (devSessionToken) setSessionCookie(c, devSessionToken, cfg.isProduction);
+    const devWebviewSessionToken =
+      devSessionToken && isEmbeddedWebViewRequest(c.req.raw) ? devSessionToken : undefined;
     return c.json(
       {
         user: {
@@ -467,7 +488,7 @@ export function createAuthRoutes(
           email: normalizedEmail,
           fullName: data.fullName.trim(),
           role,
-          emailVerified: false,
+          emailVerified: !requiresEmailVerification,
           mfaEnabled: false,
           mfaSetupRequired: role === UserRole.MERCHANT,
           recoveryCodesRemaining: 0,
@@ -478,8 +499,11 @@ export function createAuthRoutes(
           piLinkedAt: null,
           merchantId,
         },
-        verificationRequired: true,
+        verificationRequired: requiresEmailVerification,
         verificationEmailSent,
+        ...(devCsrfToken ? { csrfToken: devCsrfToken } : {}),
+        ...(devWebviewSessionToken ? { webviewSessionToken: devWebviewSessionToken } : {}),
+        ...(!requiresEmailVerification ? { idlePolicy: await getIdleSessionPolicy(db) } : {}),
       },
       201
     );
@@ -915,7 +939,7 @@ export function createAuthRoutes(
       return c.json({ error: 'INVALID_CREDENTIALS', message: 'Invalid email or password' }, 401);
     }
 
-    if (!user.email_verified) {
+    if (cfg.isProduction && !user.email_verified) {
       return c.json({
         error: 'EMAIL_NOT_VERIFIED',
         message: 'Verify your email address before signing in. Request a new verification link if needed.',
