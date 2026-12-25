@@ -284,6 +284,8 @@ export function AuthRegisterPage({
         user: AuthUser;
         verificationRequired: boolean;
         verificationEmailSent?: boolean;
+        csrfToken?: string;
+        webviewSessionToken?: string;
       }>('/api/v1/auth/register', {
         method: 'POST',
         body: JSON.stringify({
@@ -299,6 +301,16 @@ export function AuthRegisterPage({
           supportEmail: accountType === 'MERCHANT' ? supportEmail : undefined,
         }),
       });
+      if (!res.verificationRequired && res.csrfToken) {
+        if (res.webviewSessionToken) setWebViewSessionToken(res.webviewSessionToken);
+        setCsrfToken(res.csrfToken);
+        onAuthChange(res.user);
+        setVerificationPendingEmail('');
+        setMessage('Account created successfully.');
+        if (res.user.role === 'MERCHANT') onNavigate('merchant-dashboard');
+        else onNavigate('listings');
+        return;
+      }
       setVerificationPendingEmail(email.trim().toLowerCase());
       setLoginEmail(email.trim());
       setTab('login');
