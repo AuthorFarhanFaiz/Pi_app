@@ -23,6 +23,9 @@ export interface WorkerRuntimeConfig {
   piAppId: string;
   piOauthClientId: string;
   enableCustodialA2uPayouts: boolean;
+  enableTestnetA2uEligibility: boolean;
+  piA2uNodeServiceUrl: string;
+  piA2uNodeServiceSecret: string;
   enableHighValuePayments: boolean;
   highValueThresholdStroops: number;
   singleTxMaxStroops: number;
@@ -77,10 +80,12 @@ export interface ConfigDiagnosticsReport {
     appId: string;
     serverApiKeyConfigured: boolean;
     apiBaseUrl: string;
+    testnetA2uExecutorConfigured: boolean;
   };
   complianceGates: {
     highValuePaymentsEnabled: boolean;
     custodialA2uPayoutsEnabled: boolean;
+    testnetA2uEligibilityEnabled: boolean;
     mainnetCommercialReady: boolean;
   };
   errors: string[];
@@ -221,6 +226,13 @@ export function loadWorkerConfig(env: Partial<WorkerEnv>, requestUrl?: string): 
   const securitySecretsReady =
     !isProduction || (rawSecretSet.every(hasValidSecret) && new Set(rawSecretSet).size === 4);
 
+  const piNetworkMode = normalizePiNetworkMode(strVal(env.PI_NETWORK_MODE));
+  const rawNodeUrl = strVal(env.PI_A2U_NODE_SERVICE_URL).replace(/\/+$/, '');
+  const parsedNodeUrl = parseValidUrlOrigin(rawNodeUrl);
+  const rawNodeSecret = strVal(env.PI_A2U_NODE_SERVICE_SECRET);
+  const piA2uNodeServiceSecret =
+    rawNodeSecret && !isPlaceholderSecretValue(rawNodeSecret) ? rawNodeSecret : '';
+
   return {
     environment,
     isProduction,
@@ -234,12 +246,15 @@ export function loadWorkerConfig(env: Partial<WorkerEnv>, requestUrl?: string): 
     allowedOrigins: Array.from(originSet),
     webauthnOrigin,
     webauthnRpId,
-    piNetworkMode: normalizePiNetworkMode(strVal(env.PI_NETWORK_MODE)),
+    piNetworkMode,
     piApiBaseUrl,
     piApiKey,
     piAppId,
     piOauthClientId,
     enableCustodialA2uPayouts: strVal(env.ENABLE_CUSTODIAL_A2U_PAYOUTS) === 'true',
+    enableTestnetA2uEligibility: piNetworkMode !== 'mainnet' && strVal(env.ENABLE_TESTNET_A2U_ELIGIBILITY) === 'true',
+    piA2uNodeServiceUrl: piNetworkMode !== 'mainnet' && parsedNodeUrl ? parsedNodeUrl.origin : '',
+    piA2uNodeServiceSecret: piNetworkMode !== 'mainnet' ? piA2uNodeServiceSecret : '',
     enableHighValuePayments: strVal(env.ENABLE_HIGH_VALUE_PAYMENTS) === 'true',
     highValueThresholdStroops: parsePositiveInt(env.HIGH_VALUE_THRESHOLD_STROOPS, 10_000_000_000),
     singleTxMaxStroops: parsePositiveInt(env.SINGLE_TX_MAX_STROOPS, 50_000_000_000),
@@ -733,11 +748,33 @@ export async function buildConfigDiagnostics(
     note: `Permitted credentialed CORS origins: ${config.allowedOrigins.join(', ')}.`,
   });
 
+  let testnetA2uEligibilityEnabled = config.enableTestnetA2uEligibility;
+  if (publicCfg.piNetworkMode === 'mainnet') {
+    testnetA2uEligibilityEnabled = false;
+  } else if (db) {
+    try {
+      const row = await db
+        .prepare("SELECT value FROM system_settings WHERE key = 'testnet_a2u_eligibility_enabled'")
+        .first<{ value: string }>();
+      if (row) {
+        testnetA2uEligibilityEnabled = row.value === 'true';
+      }
+    } catch {
+      // fallback to env flag
+    }
+  }
+
+  const testnetA2uExecutorConfigured = Boolean(config.piA2uNodeServiceUrl && config.piA2uNodeServiceSecret);
+  if (publicCfg.piNetworkMode === 'mainnet' && (strVal(env.PI_A2U_NODE_SERVICE_URL) || strVal(env.PI_A2U_NODE_SERVICE_SECRET))) {
+    errors.push('ISOLATION BREACH: Testnet A2U Node executor settings must never be set in Mainnet.');
+  }
+
   const mainnetCommercialReady =
     publicCfg.piNetworkMode === 'mainnet' &&
     piKeyConfigured &&
     piAppConfigured &&
     !publicCfg.custodialA2uPayoutsEnabled &&
+    !testnetA2uEligibilityEnabled &&
     errors.length === 0;
 
   return {
@@ -766,10 +803,12 @@ export async function buildConfigDiagnostics(
       appId: config.piAppId,
       serverApiKeyConfigured: piKeyConfigured,
       apiBaseUrl: config.piApiBaseUrl,
+      testnetA2uExecutorConfigured,
     },
     complianceGates: {
       highValuePaymentsEnabled: publicCfg.highValuePaymentsEnabled,
       custodialA2uPayoutsEnabled: publicCfg.custodialA2uPayoutsEnabled,
+      testnetA2uEligibilityEnabled,
       mainnetCommercialReady,
     },
     errors,

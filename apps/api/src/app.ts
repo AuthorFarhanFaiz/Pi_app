@@ -23,6 +23,8 @@ import { createCommerceRouter } from './routes/commerce.ts';
 import { createPaymentsRouter } from './routes/payments.ts';
 import { createAdminRouter } from './routes/admin.ts';
 import { createAiRouter } from './routes/ai.ts';
+import { createInternalA2uRouter } from './routes/internal-a2u.ts';
+import type { PiA2uSdkFactory } from '../../../packages/payment-core/src/pi-a2u-service.ts';
 import type { AiProviderAdapter } from '../../../packages/ai-core/src/providers.ts';
 import { buildConfigDiagnostics, buildPublicClientConfig, loadRuntimeConfig } from './config/env.ts';
 
@@ -30,6 +32,7 @@ export interface AppBuildOptions {
   db?: Database.Database;
   piClient?: PiNetworkClient;
   aiAdapter?: AiProviderAdapter;
+  piA2uSdkFactory?: PiA2uSdkFactory;
   apiRateLimitMax?: number;
   aiChatRateLimitMax?: number;
 }
@@ -228,11 +231,12 @@ export function createApiApp(options?: AppBuildOptions): { app: Express; db: Dat
   });
 
   app.use('/api/v1/auth', createAuthRouter(db, piClient));
-  app.use('/api/v1/merchants', createMerchantsRouter(db, piClient));
+  app.use('/api/v1/merchants', createMerchantsRouter(db, piClient, options?.piA2uSdkFactory));
   app.use('/api/v1/commerce', createCommerceRouter(db));
   app.use('/api/v1/payments', createPaymentsRouter(db, piClient));
-  app.use('/api/v1/admin', createAdminRouter(db, piClient));
+  app.use('/api/v1/admin', createAdminRouter(db, piClient, options?.piA2uSdkFactory));
   app.use('/api/v1/ai', createAiRouter(db, options?.aiAdapter));
+  app.use('/api/v1/internal/a2u', createInternalA2uRouter(db, options?.piA2uSdkFactory));
 
   // Dedicated direct download & streaming endpoint for the Official Final Submission MP4 (<24 MiB Cloud Run-safe)
   app.get('/downloads/official-submission-video.mp4', (req, res) => {

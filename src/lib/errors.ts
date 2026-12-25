@@ -155,6 +155,30 @@ const ERROR_GUIDANCE: Record<string, string> = {
     'This blockchain transaction ID has already been recorded for another payment or refund.',
   CONVERSATION_NOT_FOUND:
     'That saved conversation could not be found or belongs to another account.',
+  MAINNET_A2U_FORBIDDEN:
+    'Automated App-to-User (A2U) payouts and Testnet eligibility controls are strictly disabled on Mainnet.',
+  TESTNET_A2U_DISABLED:
+    'Testnet A2U 5-wallet eligibility payouts are locked off. Enable testnet_a2u_eligibility_enabled under Safety & Risk first.',
+  PI_A2U_WALLET_PROVISIONING_REQUIRED:
+    'Configure server-side PI_API_KEY and the Testnet App Wallet Stellar seed (PI_TESTNET_WALLET_PRIVATE_SEED) on the Node.js backend before executing A2U payouts.',
+  PI_A2U_WALLET_SEED_INVALID:
+    'The configured Testnet App Wallet seed could not be initialized by the Pi SDK. Verify PI_TESTNET_WALLET_PRIVATE_SEED server-side.',
+  NODE_A2U_EXECUTOR_REQUIRED:
+    'Cloudflare Workers isolates delegate Stellar Testnet A2U signing to the Node.js backend. Configure PI_A2U_NODE_SERVICE_URL and PI_A2U_NODE_SERVICE_SECRET.',
+  RECIPIENT_PI_AUTH_REQUIRED:
+    'The selected user must authenticate with Pi Network (/v2/me) so their verified Pi UID is bound before receiving an A2U payout.',
+  INVALID_TESTNET_RECIPIENT:
+    'Synthetic or sandbox-only Pi UIDs cannot receive real Testnet A2U payouts in live Testnet mode.',
+  DUPLICATE_ELIGIBILITY_RECIPIENT:
+    'This verified Testnet Pi user already has an eligibility payout. Choose another unique verified user toward the 5-wallet requirement.',
+  ACTIVE_PAYOUT_EXISTS_FOR_RECIPIENT:
+    'An in-flight A2U payout already exists for this Pi UID. Use Recover / Sync instead of starting a duplicate payout.',
+  DUPLICATE_PAYOUT_IN_FLIGHT:
+    'An A2U payout with this idempotency key is already in progress. Use Recover / Sync instead of resubmitting.',
+  CANNOT_CANCEL_SUBMITTED_PAYOUT:
+    'A blockchain transaction ID has already been submitted for this payout. Use Recover & Complete rather than cancelling.',
+  CANNOT_CANCEL_COMPLETED_PAYOUT:
+    'Completed A2U payouts have finalized on the Testnet ledger and cannot be cancelled.',
 };
 
 export function formatWebAuthnBrowserError(err: unknown): string {

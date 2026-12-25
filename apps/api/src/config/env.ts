@@ -24,6 +24,9 @@ export interface RuntimeConfig {
   piAppId: string;
   piOauthClientId: string;
   enableCustodialA2uPayouts: boolean;
+  enableTestnetA2uEligibility: boolean;
+  piTestnetWalletSeedConfigured: boolean;
+  piA2uNodeServiceSecret: string;
   enableHighValuePayments: boolean;
   highValueThresholdStroops: number;
   singleTxMaxStroops: number;
@@ -75,10 +78,12 @@ export interface ConfigDiagnosticsReport {
     appId: string;
     serverApiKeyConfigured: boolean;
     apiBaseUrl: string;
+    testnetWalletSeedConfigured: boolean;
   };
   complianceGates: {
     highValuePaymentsEnabled: boolean;
     custodialA2uPayoutsEnabled: boolean;
+    testnetA2uEligibilityEnabled: boolean;
     mainnetCommercialReady: boolean;
   };
   errors: string[];
@@ -208,6 +213,15 @@ export function loadRuntimeConfig(env: Record<string, string | undefined> = proc
   const securitySecretsReady =
     !isProduction || (rawSecretSet.every(hasValidSecret) && new Set(rawSecretSet).size === 4);
 
+  const rawTestnetSeed = env.PI_TESTNET_WALLET_PRIVATE_SEED?.trim() || '';
+  const piTestnetWalletSeedConfigured =
+    Boolean(rawTestnetSeed) && !isPlaceholderSecretValue(rawTestnetSeed) && /^S[A-Z2-7]{55}$/.test(rawTestnetSeed);
+  const rawA2uNodeSecret = env.PI_A2U_NODE_SERVICE_SECRET?.trim() || '';
+  const piA2uNodeServiceSecret =
+    rawA2uNodeSecret && !isPlaceholderSecretValue(rawA2uNodeSecret) ? rawA2uNodeSecret : '';
+
+  const piNetworkMode = normalizePiNetworkMode(env.PI_NETWORK_MODE?.trim());
+
   return {
     nodeEnv,
     isProduction,
@@ -222,12 +236,15 @@ export function loadRuntimeConfig(env: Record<string, string | undefined> = proc
     allowedOrigins: Array.from(originSet),
     webauthnOrigin,
     webauthnRpId,
-    piNetworkMode: normalizePiNetworkMode(env.PI_NETWORK_MODE?.trim()),
+    piNetworkMode,
     piApiBaseUrl,
     piApiKey,
     piAppId,
     piOauthClientId,
     enableCustodialA2uPayouts: env.ENABLE_CUSTODIAL_A2U_PAYOUTS === 'true',
+    enableTestnetA2uEligibility: piNetworkMode !== 'mainnet' && env.ENABLE_TESTNET_A2U_ELIGIBILITY === 'true',
+    piTestnetWalletSeedConfigured,
+    piA2uNodeServiceSecret,
     enableHighValuePayments: env.ENABLE_HIGH_VALUE_PAYMENTS === 'true',
     highValueThresholdStroops: parsePositiveInt(env.HIGH_VALUE_THRESHOLD_STROOPS, 10_000_000_000),
     singleTxMaxStroops: parsePositiveInt(env.SINGLE_TX_MAX_STROOPS, 50_000_000_000),
@@ -682,6 +699,11 @@ export function buildConfigDiagnostics(
       val: env.REQUIRE_MANUAL_REVIEW_ABOVE_STROOPS,
       note: `Manual risk review threshold (${config.requireManualReviewAboveStroops} stroops).`,
     },
+    {
+      name: 'ENABLE_TESTNET_A2U_ELIGIBILITY',
+      val: env.ENABLE_TESTNET_A2U_ELIGIBILITY,
+      note: 'Enables Testnet-only 5-wallet A2U eligibility disbursements on the isolated Node.js backend (blocked on Mainnet).',
+    },
   ];
   for (const cv of complianceVars) {
     variables.push({
@@ -696,6 +718,30 @@ export function buildConfigDiagnostics(
       note: cv.note,
     });
   }
+
+  const rawTestnetSeed = env.PI_TESTNET_WALLET_PRIVATE_SEED?.trim() || '';
+  const seedPlaceholder = isPlaceholderSecretValue(rawTestnetSeed);
+  const seedConfigured = Boolean(rawTestnetSeed) && !seedPlaceholder && /^S[A-Z2-7]{55}$/.test(rawTestnetSeed);
+  if (publicCfg.piNetworkMode === 'mainnet' && rawTestnetSeed) {
+    errors.push('ISOLATION BREACH: PI_TESTNET_WALLET_PRIVATE_SEED must never be set in a Mainnet runtime.');
+  }
+  variables.push({
+    name: 'PI_TESTNET_WALLET_PRIVATE_SEED',
+    category: 'Pi Network',
+    scope: 'BACKEND_SECRET',
+    requiredInProduction: false,
+    configured: seedConfigured,
+    valid: publicCfg.piNetworkMode === 'mainnet' ? !rawTestnetSeed : !rawTestnetSeed || seedConfigured,
+    status: seedPlaceholder
+      ? 'PLACEHOLDER'
+      : seedConfigured
+        ? 'CONFIGURED'
+        : rawTestnetSeed
+          ? 'WARNING'
+          : 'DEFAULT',
+    source: seedPlaceholder ? 'placeholder' : rawTestnetSeed ? 'env' : 'default',
+    note: 'Server-only Testnet App Wallet Stellar S... seed used exclusively by Node.js pi-backend for A2U signing.',
+  });
 
   // 21-22. CORS & Frontend split API URL
   const hasExplicitCors = Boolean(env.ALLOWED_ORIGINS?.trim());
@@ -732,11 +778,28 @@ export function buildConfigDiagnostics(
     note: 'Frontend build-time API origin when SPA is deployed on Cloudflare Workers Static Assets separately from Express API.',
   });
 
+  let testnetA2uEligibilityEnabled = config.enableTestnetA2uEligibility;
+  if (publicCfg.piNetworkMode === 'mainnet') {
+    testnetA2uEligibilityEnabled = false;
+  } else if (db) {
+    try {
+      const row = db
+        .prepare("SELECT value FROM system_settings WHERE key = 'testnet_a2u_eligibility_enabled'")
+        .get() as { value: string } | undefined;
+      if (row) {
+        testnetA2uEligibilityEnabled = row.value === 'true';
+      }
+    } catch {
+      // fallback to env flag
+    }
+  }
+
   const mainnetCommercialReady =
     publicCfg.piNetworkMode === 'mainnet' &&
     piKeyConfigured &&
     piAppConfigured &&
     !publicCfg.custodialA2uPayoutsEnabled &&
+    !testnetA2uEligibilityEnabled &&
     errors.length === 0;
 
   return {
@@ -746,7 +809,7 @@ export function buildConfigDiagnostics(
     runtime: {
       architecture: 'node-express-sqlite',
       cloudflareWorkersNote:
-        'Cloudflare Workers V8 isolates serve static SPA assets (dist/) cleanly via VITE_API_BASE_URL, while Express + native better-sqlite3 WAL storage must run on a persistent Node.js container/host with attached disk volume.',
+        'Cloudflare Workers V8 isolates serve static SPA assets (dist/) cleanly via VITE_API_BASE_URL, while Express + native better-sqlite3 WAL storage and pi-backend A2U Stellar signing run on a persistent Node.js server.',
     },
     piNetwork: {
       effectiveMode: publicCfg.piNetworkMode,
@@ -758,10 +821,12 @@ export function buildConfigDiagnostics(
       appId: config.piAppId,
       serverApiKeyConfigured: piKeyConfigured,
       apiBaseUrl: config.piApiBaseUrl,
+      testnetWalletSeedConfigured: config.piTestnetWalletSeedConfigured,
     },
     complianceGates: {
       highValuePaymentsEnabled: publicCfg.highValuePaymentsEnabled,
       custodialA2uPayoutsEnabled: publicCfg.custodialA2uPayoutsEnabled,
+      testnetA2uEligibilityEnabled,
       mainnetCommercialReady,
     },
     errors,

@@ -457,6 +457,18 @@ export function validateMainnetWranglerConfig(
   if (vars.ENABLE_HIGH_VALUE_PAYMENTS !== 'false') {
     errors.push('Mainnet ENABLE_HIGH_VALUE_PAYMENTS must remain "false" until risk sign-off.');
   }
+  if ('ENABLE_TESTNET_A2U_ELIGIBILITY' in vars && vars.ENABLE_TESTNET_A2U_ELIGIBILITY !== 'false') {
+    errors.push('ISOLATION BREACH: Mainnet config must never enable ENABLE_TESTNET_A2U_ELIGIBILITY.');
+  }
+  for (const forbiddenA2uKey of [
+    'PI_TESTNET_WALLET_PRIVATE_SEED',
+    'PI_A2U_NODE_SERVICE_URL',
+    'PI_A2U_NODE_SERVICE_SECRET',
+  ]) {
+    if (forbiddenA2uKey in vars || forbiddenA2uKey in parsed) {
+      errors.push(`ISOLATION BREACH: Mainnet config must never declare Testnet A2U variable "${forbiddenA2uKey}".`);
+    }
+  }
 
   const runWorkerFirst = Array.isArray(assets.run_worker_first) ? assets.run_worker_first : [];
   if (!runWorkerFirst.includes('/validation-key.txt')) {

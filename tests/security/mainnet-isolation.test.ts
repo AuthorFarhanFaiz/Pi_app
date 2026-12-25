@@ -306,6 +306,16 @@ describe('Isolated Mainnet Production Configuration & Safeguards', () => {
     );
     expect(validateMainnetWranglerConfig(unsafeHighValMainnet, { dryRun: true }).valid).toBe(false);
 
+    // 6b. Enabling Testnet A2U eligibility or referencing Testnet A2U wallet/service vars in Mainnet MUST fail closed
+    const unsafeTestnetA2uMainnet = `${mainnetToml}\nENABLE_TESTNET_A2U_ELIGIBILITY = "true"\n`;
+    expect(validateMainnetWranglerConfig(unsafeTestnetA2uMainnet, { dryRun: true }).valid).toBe(false);
+
+    const unsafeSeedVarMainnet = `${mainnetToml}\nPI_TESTNET_WALLET_PRIVATE_SEED = "dummy"\n`;
+    expect(validateMainnetWranglerConfig(unsafeSeedVarMainnet, { dryRun: true }).valid).toBe(false);
+
+    const unsafeNodeUrlMainnet = `${mainnetToml}\nPI_A2U_NODE_SERVICE_URL = "https://a2u.example.com"\n`;
+    expect(validateMainnetWranglerConfig(unsafeNodeUrlMainnet, { dryRun: true }).valid).toBe(false);
+
     // 7. Provisioned valid Mainnet TOML with explicit approval, secrets attestation, and CF credentials succeeds
     const approvedValid = validateMainnetWranglerConfig(validLiveMainnetToml, {
       dryRun: false,
@@ -324,9 +334,10 @@ describe('Isolated Mainnet Production Configuration & Safeguards', () => {
     const inventory = inspectVersionedD1Migrations(ROOT);
     expect(inventory.valid).toBe(true);
     expect(inventory.errors).toEqual([]);
-    expect(inventory.files.length).toBeGreaterThanOrEqual(13);
+    expect(inventory.files.length).toBeGreaterThanOrEqual(14);
     expect(inventory.files[0]).toBe('0001_initial_schema.sql');
-    expect(inventory.files[inventory.files.length - 1]).toBe('0013_commerce_cart_sync_lifecycle.sql');
+    expect(inventory.files).toContain('0013_commerce_cart_sync_lifecycle.sql');
+    expect(inventory.files[inventory.files.length - 1]).toBe('0014_testnet_a2u_eligibility.sql');
 
     // Valid isolated Mainnet check-only guard
     const validLocalCheck = validateMainnetMigrationGuard({

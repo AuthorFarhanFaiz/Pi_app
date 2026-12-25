@@ -1,8 +1,17 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { stroopsToPi } from '../../../../packages/payment-core/src/decimal-money.ts';
+import { piToStroops, stroopsToPi } from '../../../../packages/payment-core/src/decimal-money.ts';
 import { normalizePublicEmail, UserRole } from '../../../../packages/shared/src/types.ts';
-import { buildConfigDiagnostics } from '../config.ts';
+import {
+  cancelWorkerTestnetA2uPayout,
+  executeWorkerTestnetA2uPayout,
+  getWorkerTestnetA2uStatus,
+  inspectWorkerIncompleteA2uPayments,
+  recoverWorkerTestnetA2uPayout,
+  sanitizeWorkerA2uError,
+  WorkerA2uError,
+} from '../a2u-delegation.ts';
+import { buildConfigDiagnostics, resolveEffectivePiMode } from '../config.ts';
 import {
   AUTHORIZED_SUPER_ADMIN_EMAIL,
   decryptMfaSecretAsync,
@@ -138,8 +147,100 @@ async function requireSuperAdminGovernance(
   };
 }
 
+async function requireAdminStepUp(
+  db: D1Database,
+  auth: AuthenticatedContext,
+  env: WorkerEnv,
+  options: { mfaCode?: string; reauthPassword?: string }
+): Promise<{ ok: true } | { ok: false; status: 401 | 403; error: string; message: string }> {
+  const user = await db
+    .prepare(
+      'SELECT id, role, status, password_hash, mfa_enabled, mfa_secret FROM users WHERE id = ?'
+    )
+    .bind(auth.userId)
+    .first<{
+      id: string;
+      role: string;
+      status: string;
+      password_hash: string | null;
+      mfa_enabled: number;
+      mfa_secret: string | null;
+    }>();
+
+  if (
+    !user ||
+    user.status !== 'ACTIVE' ||
+    (user.role !== UserRole.ADMIN && user.role !== UserRole.SUPER_ADMIN)
+  ) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'FORBIDDEN',
+      message: 'Active administrator role required for Testnet A2U disbursement operations.',
+    };
+  }
+
+  const mfaCode = options.mfaCode?.trim();
+  if (mfaCode) {
+    if (Number(user.mfa_enabled) !== 1 || !user.mfa_secret) {
+      return {
+        ok: false,
+        status: 401,
+        error: 'INVALID_STEP_UP_CREDENTIALS',
+        message: 'TOTP MFA is not enabled on this administrator account.',
+      };
+    }
+    const plainSecret = await decryptMfaSecretAsync(user.mfa_secret, env);
+    const validTotp = plainSecret ? await verifyTotpCodeAsync(plainSecret, mfaCode) : false;
+    if (!validTotp) {
+      return {
+        ok: false,
+        status: 401,
+        error: 'INVALID_STEP_UP_CREDENTIALS',
+        message: 'Invalid 6-digit MFA verification code for administrator step-up.',
+      };
+    }
+    return { ok: true };
+  }
+
+  if (options.reauthPassword) {
+    const validPw = user.password_hash
+      ? await verifyPasswordAsync(options.reauthPassword, user.password_hash)
+      : false;
+    if (!validPw) {
+      return {
+        ok: false,
+        status: 401,
+        error: 'INVALID_STEP_UP_CREDENTIALS',
+        message: 'Password re-authentication failed for administrator step-up.',
+      };
+    }
+    return { ok: true };
+  }
+
+  if (auth.sessionId) {
+    const sess = await db
+      .prepare('SELECT webauthn_verified_at FROM sessions WHERE id = ?')
+      .bind(auth.sessionId)
+      .first<{ webauthn_verified_at: string | null }>();
+    const verifiedMs = parseSqliteUtcMs(sess?.webauthn_verified_at);
+    if (Number.isFinite(verifiedMs) && Date.now() - verifiedMs <= 15 * 60 * 1000) {
+      return { ok: true };
+    }
+  }
+
+  return {
+    ok: false,
+    status: 403,
+    error: 'STEP_UP_VERIFICATION_REQUIRED',
+    message:
+      'Step-up verification required: provide mfaCode, reauthPassword, or recent WebAuthn biometric verification.',
+  };
+}
+
 export function createAdminRoutes(
-  getPiClient: (c: { env: WorkerEnv; get: (k: 'runtimeConfig') => import('../config.ts').WorkerRuntimeConfig }) => WorkerPiNetworkClient
+  getPiClient: (c: { env: WorkerEnv; get: (k: 'runtimeConfig') => import('../config.ts').WorkerRuntimeConfig }) => WorkerPiNetworkClient,
+  a2uFetch: typeof fetch = globalThis.fetch
 ) {
   const app = new Hono<{ Bindings: WorkerEnv; Variables: WorkerVariables }>();
 
@@ -680,6 +781,7 @@ export function createAdminRoutes(
           'high_value_payments_enabled',
           'high_value_threshold_stroops',
           'custodial_a2u_payouts_enabled',
+          'testnet_a2u_eligibility_enabled',
           'pi_network_mode',
           'idle_session_timeout_seconds',
           'idle_warning_seconds',
@@ -697,11 +799,25 @@ export function createAdminRoutes(
     const piClient = getPiClient(c);
 
     if (
-      (key === 'high_value_payments_enabled' || key === 'custodial_a2u_payouts_enabled') &&
+      (key === 'high_value_payments_enabled' ||
+        key === 'custodial_a2u_payouts_enabled' ||
+        key === 'testnet_a2u_eligibility_enabled') &&
       value !== 'true' &&
       value !== 'false'
     ) {
       return c.json({ error: 'INVALID_SETTING_VALUE', message: `${key} must be "true" or "false".` }, 400);
+    }
+    if (key === 'testnet_a2u_eligibility_enabled' && value === 'true') {
+      const { effectiveMode } = await resolveEffectivePiMode(cfg, db);
+      if (effectiveMode === 'mainnet') {
+        return c.json(
+          {
+            error: 'MAINNET_A2U_FORBIDDEN',
+            message: 'Testnet A2U eligibility cannot be enabled in a Mainnet deployment.',
+          },
+          403
+        );
+      }
     }
     if (key === 'pi_network_mode') {
       if (!['testnet_sandbox', 'testnet_live', 'mainnet'].includes(value)) {
@@ -801,6 +917,342 @@ export function createAdminRoutes(
     ]);
 
     return c.json({ updated: true, key, value });
+  });
+
+  // =========================================================================
+  // TESTNET APP-TO-USER (A2U) 5-UNIQUE-WALLET ELIGIBILITY CONTROLS (NEVER MAINNET)
+  // =========================================================================
+
+  app.get('/a2u/testnet/status', async (c) => {
+    const cfg = c.get('runtimeConfig');
+    try {
+      const summary = await getWorkerTestnetA2uStatus(c.env.DB, cfg);
+      return c.json(summary);
+    } catch (err) {
+      if (isMissingSchemaError(err)) {
+        return c.json(
+          {
+            error: 'DATABASE_MIGRATION_REQUIRED',
+            message: 'Testnet A2U ledger migration (0014) must be applied before viewing A2U eligibility status.',
+          },
+          503
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/a2u/testnet/payouts', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const rawBody = body && typeof body === 'object' ? (body as Record<string, unknown>) : {};
+    const db = c.env.DB;
+    const auth = c.get('auth')!;
+    const cfg = c.get('runtimeConfig');
+
+    const stepUp = await requireAdminStepUp(db, auth, c.env, {
+      mfaCode: typeof rawBody.mfaCode === 'string' ? rawBody.mfaCode : undefined,
+      reauthPassword: typeof rawBody.reauthPassword === 'string' ? rawBody.reauthPassword : undefined,
+    });
+    if (!stepUp.ok) {
+      return c.json({ error: stepUp.error, message: stepUp.message }, stepUp.status);
+    }
+
+    const parsed = z
+      .object({
+        recipientUserId: z.string().trim().min(1).max(120),
+        expectedPiUid: z.string().trim().min(4).max(128).optional(),
+        amountStroops: z.number().int().positive().optional(),
+        amountPi: z.union([z.number().positive(), z.string().trim().min(1).max(32)]).optional(),
+        memo: z.string().trim().min(3).max(120),
+        purpose: z
+          .enum(['ELIGIBILITY_FIVE_WALLETS', 'TESTNET_TEST_PAYOUT'])
+          .default('ELIGIBILITY_FIVE_WALLETS'),
+        idempotencyKey: z.string().trim().min(8).max(160).optional(),
+        mfaCode: z.string().trim().min(6).max(12).optional(),
+        reauthPassword: z.string().min(1).max(128).optional(),
+      })
+      .safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+    }
+
+    let amountStroops = parsed.data.amountStroops ?? 0;
+    if (!amountStroops && parsed.data.amountPi !== undefined) {
+      try {
+        amountStroops = piToStroops(String(parsed.data.amountPi));
+      } catch {
+        return c.json({ error: 'VALIDATION_ERROR', message: 'Invalid Pi decimal amount provided.' }, 400);
+      }
+    }
+    if (!Number.isSafeInteger(amountStroops) || amountStroops <= 0) {
+      return c.json({ error: 'VALIDATION_ERROR', message: 'Provide a positive amountPi or amountStroops value.' }, 400);
+    }
+
+    try {
+      const result = await executeWorkerTestnetA2uPayout(
+        db,
+        cfg,
+        {
+          recipientUserId: parsed.data.recipientUserId,
+          expectedPiUid: parsed.data.expectedPiUid,
+          amountStroops,
+          memo: parsed.data.memo,
+          purpose: parsed.data.purpose,
+          idempotencyKey: parsed.data.idempotencyKey,
+          initiatedByUserId: auth.userId,
+        },
+        a2uFetch
+      );
+
+      if (!result.idempotent) {
+        const auditStmt = await buildAuditInsertStatement(db, {
+          actorUserId: auth.userId,
+          actorRole: auth.role,
+          action: 'ADMIN_TESTNET_A2U_EXECUTED',
+          entityType: 'testnet_a2u_payout',
+          entityId: result.payout.id,
+          natureOfChange: `Completed Testnet A2U payout of ${result.payout.amountPi} Pi to ${result.payout.recipient_pi_uid}`,
+          metadata: {
+            purpose: result.payout.purpose,
+            recipientUserId: result.payout.recipient_user_id,
+            recipientPiUid: result.payout.recipient_pi_uid,
+            amountStroops: result.payout.amount_stroops,
+            piPaymentId: result.payout.pi_a2u_payment_id,
+            txid: result.payout.txid,
+            status: result.payout.status,
+          },
+          ipAddress: getClientIp(c.req.raw.headers),
+        });
+
+        await db.batch([
+          db
+            .prepare(
+              `INSERT INTO admin_actions (id, admin_user_id, action_type, target_type, target_id, reason, previous_state_json, new_state_json)
+               VALUES (?, ?, 'TESTNET_A2U_PAYOUT', 'testnet_a2u_payout', ?, ?, ?, ?)`
+            )
+            .bind(
+              generateId('adm'),
+              auth.userId,
+              result.payout.id,
+              parsed.data.memo,
+              JSON.stringify({ status: 'PENDING_CREATE' }),
+              JSON.stringify({
+                status: result.payout.status,
+                piPaymentId: result.payout.pi_a2u_payment_id,
+                txid: result.payout.txid,
+              })
+            ),
+          auditStmt.statement,
+        ]);
+      }
+
+      const summary = await getWorkerTestnetA2uStatus(db, cfg);
+      return c.json(
+        {
+          ...result,
+          eligibilityProgress: summary.eligibilityProgress,
+        },
+        result.idempotent ? 200 : 201
+      );
+    } catch (err) {
+      if (err instanceof WorkerA2uError) {
+        await writeAuditLog(db, {
+          actorUserId: auth.userId,
+          actorRole: auth.role,
+          action: 'ADMIN_TESTNET_A2U_FAILED',
+          entityType: 'testnet_a2u_payout',
+          entityId: err.payoutId || parsed.data.recipientUserId,
+          natureOfChange: `Testnet A2U payout blocked/failed (${err.code}): ${sanitizeWorkerA2uError(err.message)}`,
+          metadata: {
+            code: err.code,
+            httpStatus: err.httpStatus,
+            recipientUserId: parsed.data.recipientUserId,
+            piPaymentId: err.piPaymentId ?? null,
+            txid: err.txid ?? null,
+          },
+          ipAddress: getClientIp(c.req.raw.headers),
+        });
+        return c.json(
+          {
+            error: err.code,
+            message: err.message,
+            payoutId: err.payoutId ?? null,
+            piPaymentId: err.piPaymentId ?? null,
+            txid: err.txid ?? null,
+          },
+          err.httpStatus as 400
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/a2u/testnet/payouts/:id/recover', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const rawBody = body && typeof body === 'object' ? (body as Record<string, unknown>) : {};
+    const db = c.env.DB;
+    const auth = c.get('auth')!;
+    const cfg = c.get('runtimeConfig');
+    const payoutId = c.req.param('id');
+
+    const stepUp = await requireAdminStepUp(db, auth, c.env, {
+      mfaCode: typeof rawBody.mfaCode === 'string' ? rawBody.mfaCode : undefined,
+      reauthPassword: typeof rawBody.reauthPassword === 'string' ? rawBody.reauthPassword : undefined,
+    });
+    if (!stepUp.ok) {
+      return c.json({ error: stepUp.error, message: stepUp.message }, stepUp.status);
+    }
+
+    try {
+      const result = await recoverWorkerTestnetA2uPayout(db, cfg, payoutId, a2uFetch);
+      if (!result.idempotent) {
+        const auditStmt = await buildAuditInsertStatement(db, {
+          actorUserId: auth.userId,
+          actorRole: auth.role,
+          action: 'ADMIN_TESTNET_A2U_RECOVERED',
+          entityType: 'testnet_a2u_payout',
+          entityId: result.payout.id,
+          natureOfChange: `Recovered Testnet A2U payout ${result.payout.id} -> ${result.payout.status}`,
+          metadata: {
+            piPaymentId: result.payout.pi_a2u_payment_id,
+            txid: result.payout.txid,
+            status: result.payout.status,
+          },
+          ipAddress: getClientIp(c.req.raw.headers),
+        });
+        await db.batch([
+          db
+            .prepare(
+              `INSERT INTO admin_actions (id, admin_user_id, action_type, target_type, target_id, reason, previous_state_json, new_state_json)
+               VALUES (?, ?, 'TESTNET_A2U_RECOVER', 'testnet_a2u_payout', ?, ?, ?, ?)`
+            )
+            .bind(
+              generateId('adm'),
+              auth.userId,
+              result.payout.id,
+              'Admin recovery & completion sync',
+              JSON.stringify({ piPaymentId: result.payout.pi_a2u_payment_id }),
+              JSON.stringify({ status: result.payout.status, txid: result.payout.txid })
+            ),
+          auditStmt.statement,
+        ]);
+      }
+      const summary = await getWorkerTestnetA2uStatus(db, cfg);
+      return c.json({
+        ...result,
+        eligibilityProgress: summary.eligibilityProgress,
+      });
+    } catch (err) {
+      if (err instanceof WorkerA2uError) {
+        return c.json(
+          {
+            error: err.code,
+            message: err.message,
+            payoutId: err.payoutId ?? payoutId,
+            piPaymentId: err.piPaymentId ?? null,
+            txid: err.txid ?? null,
+          },
+          err.httpStatus as 400
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/a2u/testnet/payouts/:id/cancel', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const rawBody = body && typeof body === 'object' ? (body as Record<string, unknown>) : {};
+    const db = c.env.DB;
+    const auth = c.get('auth')!;
+    const cfg = c.get('runtimeConfig');
+    const payoutId = c.req.param('id');
+
+    const stepUp = await requireAdminStepUp(db, auth, c.env, {
+      mfaCode: typeof rawBody.mfaCode === 'string' ? rawBody.mfaCode : undefined,
+      reauthPassword: typeof rawBody.reauthPassword === 'string' ? rawBody.reauthPassword : undefined,
+    });
+    if (!stepUp.ok) {
+      return c.json({ error: stepUp.error, message: stepUp.message }, stepUp.status);
+    }
+
+    const parsed = z
+      .object({
+        reason: z.string().trim().min(5).max(300).default('Cancelled incomplete Testnet A2U payout by admin'),
+        mfaCode: z.string().trim().min(6).max(12).optional(),
+        reauthPassword: z.string().min(1).max(128).optional(),
+      })
+      .safeParse(body ?? {});
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
+
+    try {
+      const payout = await cancelWorkerTestnetA2uPayout(db, cfg, payoutId, parsed.data.reason, a2uFetch);
+      const auditStmt = await buildAuditInsertStatement(db, {
+        actorUserId: auth.userId,
+        actorRole: auth.role,
+        action: 'ADMIN_TESTNET_A2U_CANCELLED',
+        entityType: 'testnet_a2u_payout',
+        entityId: payout.id,
+        natureOfChange: `Cancelled unsubmitted Testnet A2U payout ${payout.id}: ${parsed.data.reason}`,
+        metadata: { piPaymentId: payout.pi_a2u_payment_id, reason: parsed.data.reason },
+        ipAddress: getClientIp(c.req.raw.headers),
+      });
+      await db.batch([
+        db
+          .prepare(
+            `INSERT INTO admin_actions (id, admin_user_id, action_type, target_type, target_id, reason, previous_state_json, new_state_json)
+             VALUES (?, ?, 'TESTNET_A2U_CANCEL', 'testnet_a2u_payout', ?, ?, ?, ?)`
+          )
+          .bind(
+            generateId('adm'),
+            auth.userId,
+            payout.id,
+            parsed.data.reason,
+            JSON.stringify({ piPaymentId: payout.pi_a2u_payment_id }),
+            JSON.stringify({ status: payout.status })
+          ),
+        auditStmt.statement,
+      ]);
+      return c.json({ cancelled: true, payout });
+    } catch (err) {
+      if (err instanceof WorkerA2uError) {
+        return c.json(
+          {
+            error: err.code,
+            message: err.message,
+            payoutId: err.payoutId ?? payoutId,
+            piPaymentId: err.piPaymentId ?? null,
+            txid: err.txid ?? null,
+          },
+          err.httpStatus as 400
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/a2u/testnet/reconcile-incomplete', async (c) => {
+    const db = c.env.DB;
+    const auth = c.get('auth')!;
+    const cfg = c.get('runtimeConfig');
+    try {
+      const result = await inspectWorkerIncompleteA2uPayments(db, cfg, a2uFetch);
+      await writeAuditLog(db, {
+        actorUserId: auth.userId,
+        actorRole: auth.role,
+        action: 'ADMIN_TESTNET_A2U_RECONCILED',
+        entityType: 'testnet_a2u_payout',
+        entityId: 'incomplete_server_payments',
+        natureOfChange: `Inspected ${result.incompletePayments.length} incomplete Testnet server A2U payment(s)`,
+        metadata: { count: result.incompletePayments.length },
+        ipAddress: getClientIp(c.req.raw.headers),
+      });
+      return c.json(result);
+    } catch (err) {
+      if (err instanceof WorkerA2uError) {
+        return c.json({ error: err.code, message: err.message }, err.httpStatus as 400);
+      }
+      throw err;
+    }
   });
 
   return app;

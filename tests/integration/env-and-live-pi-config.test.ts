@@ -44,7 +44,7 @@ describe('Real Environment Configuration, Secret Decoupling & Strict Pi Mode Sep
 
     const badDiag = buildConfigDiagnostics(badCfg, undefined, placeholderEnv);
     expect(badDiag.overallReady).toBe(false);
-    expect(badDiag.variables.length).toBe(23);
+    expect(badDiag.variables.length).toBe(25);
     expect(badDiag.errors.some((e) => e.includes('SESSION_SECRET'))).toBe(true);
     expect(badDiag.errors.some((e) => e.includes('CREDENTIAL_ENCRYPTION_KEY'))).toBe(true);
     expect(badDiag.errors.some((e) => e.includes('Security secret reuse detected'))).toBe(true);
@@ -71,7 +71,7 @@ describe('Real Environment Configuration, Secret Decoupling & Strict Pi Mode Sep
     const goodDiag = buildConfigDiagnostics(goodCfg, undefined, validEnv);
     expect(goodDiag.overallReady).toBe(true);
     expect(goodDiag.errors).toEqual([]);
-    expect(goodDiag.variables.length).toBe(23);
+    expect(goodDiag.variables.length).toBe(25);
     const oauthItem = goodDiag.variables.find((v) => v.name === 'PI_OAUTH_CLIENT_ID');
     expect(oauthItem).toMatchObject({ configured: true, valid: true, status: 'CONFIGURED' });
     const pubValid = buildPublicClientConfig(goodCfg);
@@ -339,7 +339,7 @@ describe('Real Environment Configuration, Secret Decoupling & Strict Pi Mode Sep
       });
       expect(diagRes.status).toBe(200);
       const diagJson = (await diagRes.json()) as { variables: Array<{ name: string }> };
-      expect(diagJson.variables.length).toBe(23);
+      expect(diagJson.variables.length).toBe(25);
 
       // Cannot switch to mainnet or testnet_live without server credentials
       const guardMainnet = await fetch(`${baseUrl}/api/v1/admin/settings`, {

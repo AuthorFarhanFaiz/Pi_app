@@ -32,6 +32,7 @@ import { deliverSingleWebhook } from './webhook-dispatcher.ts';
 export interface CreateWorkerAppOptions {
   piClient?: WorkerPiNetworkClient;
   aiAdapter?: AiProviderAdapter;
+  a2uFetch?: typeof fetch;
 }
 
 export function createWorkerApp(options?: CreateWorkerAppOptions) {
@@ -265,10 +266,10 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
   });
 
   app.route('/api/v1/auth', createAuthRoutes(resolvePiClient));
-  app.route('/api/v1/merchants', createMerchantsRoutes(resolvePiClient));
+  app.route('/api/v1/merchants', createMerchantsRoutes(resolvePiClient, options?.a2uFetch));
   app.route('/api/v1/commerce', createCommerceRoutes());
   app.route('/api/v1/payments', createPaymentsRoutes(resolvePiClient));
-  app.route('/api/v1/admin', createAdminRoutes(resolvePiClient));
+  app.route('/api/v1/admin', createAdminRoutes(resolvePiClient, options?.a2uFetch));
   app.route('/api/v1/ai', createAiRoutes(options?.aiAdapter));
 
   // Cloudflare R2 archive download handler

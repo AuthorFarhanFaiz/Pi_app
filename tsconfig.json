@@ -37,6 +37,7 @@
     "tests/security/testnet-readiness-e2e.test.ts",
     "tests/security/master-finalization-regression.test.ts",
     "tests/integration/commerce-sync-lifecycle.test.ts",
-    "tests/security/mainnet-isolation.test.ts"
+    "tests/security/mainnet-isolation.test.ts",
+    "tests/security/testnet-a2u.test.ts"
   ]
 }

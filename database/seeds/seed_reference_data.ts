@@ -14,6 +14,14 @@ const DEFAULT_SYSTEM_SETTINGS = [
   { key: 'high_value_payments_enabled', value: process.env.ENABLE_HIGH_VALUE_PAYMENTS || 'false', description: 'Requires verified KYB, liquidity, and compliance before enabling' },
   { key: 'high_value_threshold_stroops', value: process.env.HIGH_VALUE_THRESHOLD_STROOPS || '10000000000', description: '1,000 Pi default high-value threshold until Mainnet compliance signoff' },
   { key: 'custodial_a2u_payouts_enabled', value: process.env.ENABLE_CUSTODIAL_A2U_PAYOUTS || 'false', description: 'Must remain false unless approved payment facilitator license and KYB exist' },
+  {
+    key: 'testnet_a2u_eligibility_enabled',
+    value:
+      process.env.ENABLE_TESTNET_A2U_ELIGIBILITY === 'true' && process.env.PI_NETWORK_MODE !== 'mainnet'
+        ? 'true'
+        : 'false',
+    description: 'Allows Super Admin / Admin to execute isolated Testnet-only A2U payouts for 5-wallet eligibility (strictly blocked on Mainnet)',
+  },
   { key: 'default_settlement_mode', value: 'DIRECT_MERCHANT_APP', description: 'Non-custodial connector mode where merchants use their own Pi App credentials' },
 ];
 

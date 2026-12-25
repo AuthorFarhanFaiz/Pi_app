@@ -16,6 +16,7 @@ const SECRET_PATTERNS: Array<{ name: string; regex: RegExp }> = [
   { name: 'AWS Secret Access Key', regex: /AKIA[0-9A-Z]{16}/ },
   { name: 'Hardcoded Live API Key', regex: /ptc_live_[0-9a-f]{32,}/ },
   { name: 'Pi Wallet Seed Phrase Pattern', regex: /"passphrase"\s*:\s*"[a-z]+\s+[a-z]+\s+[a-z]+/i },
+  { name: 'Stellar/Pi Private Wallet Seed', regex: /\bS[A-Z2-7]{55}\b/ },
 ];
 
 const findings: string[] = [];

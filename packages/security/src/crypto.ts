@@ -280,6 +280,13 @@ export function decryptMfaSecret(stored: string | null | undefined): string | nu
   return null;
 }
 
+export function redactSensitiveText(input: string): string {
+  return input
+    .replace(/\bS[A-Z2-7]{55}\b/g, '[REDACTED_WALLET_SEED]')
+    .replace(/\bptc_live_[0-9a-f]{24,}\b/gi, '[REDACTED_API_KEY]')
+    .replace(/\b(Bearer|Key)\s+[A-Za-z0-9._-]{16,}\b/gi, '$1 [REDACTED_CREDENTIAL]');
+}
+
 export function redactSecrets<T extends Record<string, unknown>>(obj: T): Record<string, unknown> {
   const sensitiveKeys = [
     'password',
@@ -289,6 +296,11 @@ export function redactSecrets<T extends Record<string, unknown>>(obj: T): Record
     'secret',
     'webhook_secret',
     'passphrase',
+    'wallet_seed',
+    'walletSeed',
+    'private_seed',
+    'privateSeed',
+    'signing_seed',
     'token',
     'authorization',
     'mfa_secret',
@@ -302,6 +314,8 @@ export function redactSecrets<T extends Record<string, unknown>>(obj: T): Record
   for (const [k, v] of Object.entries(obj)) {
     if (sensitiveKeys.some((s) => k.toLowerCase().includes(s.toLowerCase()))) {
       out[k] = '[REDACTED]';
+    } else if (typeof v === 'string') {
+      out[k] = redactSensitiveText(v);
     } else if (v && typeof v === 'object' && !Array.isArray(v)) {
       out[k] = redactSecrets(v as Record<string, unknown>);
     } else {

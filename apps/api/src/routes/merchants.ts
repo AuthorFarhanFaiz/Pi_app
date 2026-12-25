@@ -15,6 +15,13 @@ import {
 import { piToStroops, stroopsToPi } from '../../../../packages/payment-core/src/decimal-money.ts';
 import { calculateCommission } from '../../../../packages/payment-core/src/commission-engine.ts';
 import { PiNetworkClient } from '../../../../packages/payment-core/src/pi-network-client.ts';
+import {
+  PiA2uError,
+  PiA2uService,
+  resolveEffectivePiNetworkMode,
+  sanitizeA2uErrorMessage,
+  type PiA2uSdkFactory,
+} from '../../../../packages/payment-core/src/pi-a2u-service.ts';
 import { assertValidPaymentTransition } from '../../../../packages/payment-core/src/state-machine.ts';
 import { SUBSCRIPTION_PLANS } from '../../../../packages/shared/src/pi-constants.ts';
 import {
@@ -53,7 +60,8 @@ function isMissingSchemaError(err: unknown): boolean {
 
 export function createMerchantsRouter(
   db: Database.Database,
-  piClient: PiNetworkClient = new PiNetworkClient()
+  piClient: PiNetworkClient = new PiNetworkClient(),
+  sdkFactory?: PiA2uSdkFactory
 ): Router {
   const router = Router();
 
@@ -2661,7 +2669,7 @@ export function createMerchantsRouter(
     }
   });
 
-  router.post('/payouts/:payoutId/request', (req, res) => {
+  router.post('/payouts/:payoutId/request', async (req, res) => {
     const merchantId = resolveMerchantId(req);
     if (!merchantId) return res.status(404).json({ error: 'MERCHANT_NOT_FOUND' });
 
@@ -2681,7 +2689,15 @@ export function createMerchantsRouter(
     const custodialA2uEnabled =
       (custodialSetting?.value || process.env.ENABLE_CUSTODIAL_A2U_PAYOUTS) === 'true';
 
+    const payoutId = req.params.payoutId;
+
     if (parsed.data.mode === 'AUTO_A2U') {
+      if (resolveEffectivePiNetworkMode(db, process.env) === 'mainnet') {
+        return res.status(403).json({
+          error: 'MAINNET_A2U_FORBIDDEN',
+          message: 'Automated Pi App-to-User (A2U) payouts are strictly disabled on Mainnet.',
+        });
+      }
       if (!custodialA2uEnabled) {
         return res.status(403).json({
           error: 'CUSTODIAL_A2U_PAYOUTS_DISABLED',
@@ -2689,14 +2705,148 @@ export function createMerchantsRouter(
             'Automated Pi App-to-User (A2U) seller payouts are disabled by default until official Pi KYB, A2U eligibility, and owner approval are confirmed.',
         });
       }
-      return res.status(501).json({
-        error: 'PI_A2U_WALLET_PROVISIONING_REQUIRED',
-        message:
-          'Official Pi Outgoing A2U wallet credentials must be provisioned and authorized before automated disbursement.',
-      });
+
+      let autoPayout: Record<string, unknown> | undefined;
+      try {
+        autoPayout = db
+          .prepare(
+            `SELECT sp.*, o.status as order_status, o.order_reference,
+                    m.user_id as merchant_user_id, m.pi_app_wallet_public,
+                    u.pi_uid as merchant_pi_uid, u.pi_username as merchant_pi_username
+             FROM seller_payouts sp
+             JOIN orders o ON o.id = sp.order_id
+             JOIN merchants m ON m.id = sp.merchant_id
+             JOIN users u ON u.id = m.user_id
+             WHERE sp.id = ? AND sp.merchant_id = ?`
+          )
+          .get(payoutId, merchantId) as Record<string, unknown> | undefined;
+      } catch (err) {
+        if (isMissingSchemaError(err)) {
+          return res.status(503).json({
+            error: 'DATABASE_MIGRATION_REQUIRED',
+            message: 'Seller payout & Testnet A2U ledger migrations (0012, 0014) are required.',
+          });
+        }
+        throw err;
+      }
+
+      if (!autoPayout) {
+        return res.status(404).json({ error: 'PAYOUT_NOT_FOUND', message: 'Seller payout ledger record not found.' });
+      }
+      const orderStatus = String(autoPayout.order_status || '');
+      if (['REFUNDED', 'REFUND_PENDING', 'DISPUTED', 'CANCELLED'].includes(orderStatus)) {
+        return res.status(409).json({
+          error: 'PAYOUT_BLOCKED_BY_ORDER_STATE',
+          message: `Cannot disburse seller payout while order status is "${orderStatus}".`,
+        });
+      }
+      const currentStatus = String(autoPayout.status || '');
+      if (currentStatus === 'SETTLED' || currentStatus === 'REVERSED_REFUND') {
+        return res.status(409).json({
+          error: 'PAYOUT_ALREADY_FINALIZED',
+          message: `Seller payout is already finalized with status "${currentStatus}".`,
+        });
+      }
+
+      const netStroops = Number(autoPayout.net_payout_stroops || 0);
+      const a2uService = new PiA2uService(db, { sdkFactory });
+      try {
+        const result = await a2uService.executeTestnetA2uPayout({
+          recipientUserId: String(autoPayout.merchant_user_id),
+          amountStroops: netStroops,
+          memo: (
+            parsed.data.notes ||
+            `TRADE CONNECT PI Testnet settlement for order ${String(autoPayout.order_reference)}`
+          ).slice(0, 120),
+          purpose: 'TESTNET_SELLER_PAYOUT',
+          metadata: {
+            sellerPayoutId: payoutId,
+            orderId: autoPayout.order_id,
+            orderReference: autoPayout.order_reference,
+          },
+          idempotencyKey: `seller_a2u_${payoutId}`,
+          sellerPayoutId: payoutId,
+          initiatedByUserId: req.auth!.userId,
+        });
+
+        const settledWallet =
+          result.payout.to_address ||
+          String(autoPayout.pi_app_wallet_public || '').trim() ||
+          result.payout.recipient_wallet_address ||
+          '';
+
+        db.transaction(() => {
+          db.prepare(
+            `UPDATE seller_payouts
+             SET status = 'SETTLED',
+                 payout_method = 'PI_A2U_OFFICIAL',
+                 destination_wallet = ?,
+                 pi_a2u_payment_id = ?,
+                 payout_txid = ?,
+                 last_error = NULL,
+                 notes = ?,
+                 verified_at = datetime('now'),
+                 updated_at = datetime('now')
+             WHERE id = ? AND merchant_id = ? AND status != 'SETTLED'`
+          ).run(
+            settledWallet || null,
+            result.payout.pi_a2u_payment_id,
+            result.payout.txid,
+            `Verified Pi Testnet A2U settlement (${result.payout.pi_a2u_payment_id})`,
+            payoutId,
+            merchantId
+          );
+
+          writeAuditLog(db, {
+            actorUserId: req.auth!.userId,
+            actorRole: req.auth!.role,
+            action: 'SELLER_PAYOUT_AUTO_A2U_SETTLED',
+            entityType: 'seller_payout',
+            entityId: payoutId,
+            natureOfChange: `Settled Testnet seller payout of ${result.payout.amountPi} Pi via official Pi A2U SDK`,
+            metadata: {
+              a2uPayoutId: result.payout.id,
+              piPaymentId: result.payout.pi_a2u_payment_id,
+              txid: result.payout.txid,
+            },
+            ipAddress: req.ip,
+          });
+        })();
+
+        return res.json({
+          payoutId,
+          status: 'SETTLED',
+          payoutMethod: 'PI_A2U_OFFICIAL',
+          destinationWallet: settledWallet || null,
+          piA2uPaymentId: result.payout.pi_a2u_payment_id,
+          payoutTxid: result.payout.txid,
+          idempotent: result.idempotent,
+        });
+      } catch (err) {
+        if (err instanceof PiA2uError) {
+          if (err.code !== 'PI_A2U_WALLET_PROVISIONING_REQUIRED' && err.payoutId) {
+            db.prepare(
+              `UPDATE seller_payouts
+               SET status = 'FAILED',
+                   pi_a2u_payment_id = COALESCE(?, pi_a2u_payment_id),
+                   payout_txid = NULL,
+                   last_error = ?,
+                   retry_count = retry_count + 1,
+                   updated_at = datetime('now')
+               WHERE id = ? AND merchant_id = ? AND status != 'SETTLED'`
+            ).run(err.piPaymentId ?? null, sanitizeA2uErrorMessage(err.message), payoutId, merchantId);
+          }
+          return res.status(err.httpStatus).json({
+            error: err.code,
+            message: err.message,
+            piPaymentId: err.piPaymentId ?? null,
+            txid: err.txid ?? null,
+          });
+        }
+        throw err;
+      }
     }
 
-    const payoutId = req.params.payoutId;
     let payout: Record<string, unknown> | undefined;
     try {
       payout = db

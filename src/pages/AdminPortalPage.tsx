@@ -40,7 +40,60 @@ import {
   type ChainVerificationResult,
 } from '../lib/portal-types';
 
-type AdminTab = 'kyb' | 'disputes' | 'compliance' | 'users' | 'environment' | 'audit';
+type AdminTab = 'kyb' | 'disputes' | 'compliance' | 'a2u' | 'users' | 'environment' | 'audit';
+
+interface TestnetA2uStatus {
+  piNetworkMode: string;
+  mainnetBlocked: boolean;
+  testnetA2uEligibilityEnabled: boolean;
+  custodialA2uPayoutsEnabled: boolean;
+  piApiKeyConfigured: boolean;
+  testnetWalletSeedConfigured: boolean;
+  testnetA2uExecutorConfigured: boolean;
+  nodeSdkRuntimeAvailable: boolean;
+  readyForExecution: boolean;
+  eligibilityProgress: {
+    completedUniquePiUids: number;
+    completedUniqueWallets: number;
+    targetUniqueWallets: number;
+    eligibleForMainnetWalletApplication: boolean;
+    totalCompletedPayouts: number;
+    totalCompletedStroops: number;
+    totalCompletedPi: string;
+  };
+  payouts: Array<{
+    id: string;
+    purpose: string;
+    recipient_user_id: string;
+    recipient_pi_uid: string;
+    recipient_pi_username: string | null;
+    recipient_wallet_address: string | null;
+    amount_stroops: number;
+    amountPi: string;
+    memo: string;
+    pi_a2u_payment_id: string | null;
+    txid: string | null;
+    to_address: string | null;
+    status: string;
+    error_code: string | null;
+    error_message: string | null;
+    retry_count: number;
+    created_at: string;
+    completed_at: string | null;
+  }>;
+  verifiedTestnetUsers: Array<{
+    id: string;
+    fullName: string;
+    piUid: string;
+    piUsername: string | null;
+    piWalletAddress: string | null;
+    piLinkedAt: string | null;
+    role: string;
+    alreadyPaidForEligibility: boolean;
+    inFlightPayoutId: string | null;
+    eligibleInCurrentMode: boolean;
+  }>;
+}
 
 interface GovernanceUserRow {
   id: string;
@@ -127,6 +180,7 @@ export function AdminDashboardPage({
   const normalizedInitialTab: AdminTab =
     initialTab === 'disputes' ||
     initialTab === 'compliance' ||
+    initialTab === 'a2u' ||
     initialTab === 'users' ||
     initialTab === 'environment' ||
     initialTab === 'audit'
@@ -152,6 +206,21 @@ export function AdminDashboardPage({
   const [configDiag, setConfigDiag] = useState<ConfigDiagnostics | null>(null);
   const [connectivityResult, setConnectivityResult] = useState<ConnectivityResult | null>(null);
   const [probingPi, setProbingPi] = useState(false);
+  const [a2uStatus, setA2uStatus] = useState<TestnetA2uStatus | null>(null);
+  const [a2uRecipientId, setA2uRecipientId] = useState('');
+  const [a2uAmountPi, setA2uAmountPi] = useState('0.1');
+  const [a2uMemo, setA2uMemo] = useState('TRADE CONNECT PI Testnet eligibility payout');
+  const [a2uBusy, setA2uBusy] = useState(false);
+  const [a2uIncompleteList, setA2uIncompleteList] = useState<
+    Array<{
+      identifier: string;
+      user_uid: string;
+      amount: number;
+      txid: string | null;
+      localPayoutId: string | null;
+      localStatus: string | null;
+    }> | null
+  >(null);
   const [confirmState, setConfirmState] = useState<{
     open: boolean;
     title: string;
@@ -168,12 +237,13 @@ export function AdminDashboardPage({
     setErr('');
     setLoading(true);
     try {
-      const [r, diagRes, usersRes] = await Promise.all([
+      const [r, diagRes, usersRes, a2uRes] = await Promise.all([
         apiRequest<Record<string, unknown>>('/api/v1/admin/overview'),
         apiRequest<ConfigDiagnostics>('/api/v1/admin/config-status').catch(() => null),
         user?.role === 'SUPER_ADMIN'
           ? apiRequest<{ users?: GovernanceUserRow[] }>('/api/v1/admin/users').catch(() => null)
           : Promise.resolve(null),
+        apiRequest<TestnetA2uStatus>('/api/v1/admin/a2u/testnet/status').catch(() => null),
       ]);
       setData(r);
       setAuditLogsState(asArray<AuditLogEntry>(r.auditLogs));
@@ -185,6 +255,15 @@ export function AdminDashboardPage({
       }
       if (usersRes?.users) {
         setGovernanceUsers(asArray<GovernanceUserRow>(usersRes.users));
+      }
+      if (a2uRes) {
+        setA2uStatus(a2uRes);
+        if (!a2uRecipientId) {
+          const nextCandidate = a2uRes.verifiedTestnetUsers.find(
+            (u) => u.eligibleInCurrentMode && !u.alreadyPaidForEligibility && !u.inFlightPayoutId
+          );
+          if (nextCandidate) setA2uRecipientId(nextCandidate.id);
+        }
       }
     } catch (e) {
       setErr(formatUserError(e, 'Unable to load the administration overview right now.'));
@@ -240,6 +319,7 @@ export function AdminDashboardPage({
       initialTab === 'kyb' ||
       initialTab === 'disputes' ||
       initialTab === 'compliance' ||
+      initialTab === 'a2u' ||
       initialTab === 'users' ||
       initialTab === 'environment' ||
       initialTab === 'audit'
@@ -412,6 +492,111 @@ export function AdminDashboardPage({
     }
   };
 
+  const handleExecuteTestnetA2u = async () => {
+    setErr('');
+    setMsg('');
+    setA2uBusy(true);
+    try {
+      const res = await apiRequest<{
+        idempotent?: boolean;
+        payout: { id: string; recipient_pi_uid: string; amountPi: string; txid: string | null };
+        eligibilityProgress: TestnetA2uStatus['eligibilityProgress'];
+      }>('/api/v1/admin/a2u/testnet/payouts', {
+        method: 'POST',
+        body: JSON.stringify({
+          recipientUserId: a2uRecipientId,
+          amountPi: a2uAmountPi.trim(),
+          memo: a2uMemo.trim(),
+          purpose: 'ELIGIBILITY_FIVE_WALLETS',
+          ...(stepUpMfaCode.trim() ? { mfaCode: stepUpMfaCode.trim() } : {}),
+          ...(stepUpPassword ? { reauthPassword: stepUpPassword } : {}),
+        }),
+      });
+      setStepUpMfaCode('');
+      setStepUpPassword('');
+      setMsg(
+        `Testnet A2U completed (${res.payout.amountPi} Pi to ${res.payout.recipient_pi_uid}). Unique wallets: ${res.eligibilityProgress.completedUniquePiUids}/${res.eligibilityProgress.targetUniqueWallets}.`
+      );
+      await loadOverview();
+    } catch (e) {
+      setErr(formatUserError(e));
+      await loadOverview().catch(() => null);
+    } finally {
+      setA2uBusy(false);
+    }
+  };
+
+  const handleRecoverTestnetA2u = async (payoutId: string) => {
+    setErr('');
+    setMsg('');
+    setA2uBusy(true);
+    try {
+      const res = await apiRequest<{
+        payout: { id: string; status: string; txid: string | null };
+      }>(`/api/v1/admin/a2u/testnet/payouts/${encodeURIComponent(payoutId)}/recover`, {
+        method: 'POST',
+        body: JSON.stringify({
+          ...(stepUpMfaCode.trim() ? { mfaCode: stepUpMfaCode.trim() } : {}),
+          ...(stepUpPassword ? { reauthPassword: stepUpPassword } : {}),
+        }),
+      });
+      setMsg(`Synced A2U payout ${res.payout.id} -> ${res.payout.status}.`);
+      await loadOverview();
+    } catch (e) {
+      setErr(formatUserError(e));
+    } finally {
+      setA2uBusy(false);
+    }
+  };
+
+  const handleCancelTestnetA2u = async (payoutId: string) => {
+    setErr('');
+    setMsg('');
+    setA2uBusy(true);
+    try {
+      await apiRequest(`/api/v1/admin/a2u/testnet/payouts/${encodeURIComponent(payoutId)}/cancel`, {
+        method: 'POST',
+        body: JSON.stringify({
+          reason: 'Cancelled unsubmitted Testnet A2U payout via Admin Console',
+          ...(stepUpMfaCode.trim() ? { mfaCode: stepUpMfaCode.trim() } : {}),
+          ...(stepUpPassword ? { reauthPassword: stepUpPassword } : {}),
+        }),
+      });
+      setMsg(`Cancelled unsubmitted A2U payout ${payoutId}.`);
+      await loadOverview();
+    } catch (e) {
+      setErr(formatUserError(e));
+    } finally {
+      setA2uBusy(false);
+    }
+  };
+
+  const handleCheckIncompleteA2u = async () => {
+    setErr('');
+    setMsg('');
+    setA2uBusy(true);
+    try {
+      const res = await apiRequest<{
+        incompletePayments: Array<{
+          identifier: string;
+          user_uid: string;
+          amount: number;
+          txid: string | null;
+          localPayoutId: string | null;
+          localStatus: string | null;
+        }>;
+      }>('/api/v1/admin/a2u/testnet/reconcile-incomplete', { method: 'POST' });
+      setA2uIncompleteList(res.incompletePayments || []);
+      setMsg(
+        `Checked Pi Testnet server A2U payments: ${res.incompletePayments.length} incomplete payment(s) found.`
+      );
+    } catch (e) {
+      setErr(formatUserError(e));
+    } finally {
+      setA2uBusy(false);
+    }
+  };
+
   return (
     <div className="mx-auto max-w-7xl space-y-6 px-4 sm:px-6 py-8 sm:py-12">
       <PageHeader
@@ -490,6 +675,11 @@ export function AdminDashboardPage({
           },
           { id: 'disputes', label: 'Disputes', count: openDisputesCount },
           { id: 'compliance', label: 'Safety & Risk', count: openRiskCount },
+          {
+            id: 'a2u',
+            label: 'Testnet A2U (5-Wallet)',
+            count: a2uStatus ? a2uStatus.eligibilityProgress.completedUniquePiUids : undefined,
+          },
           ...(isSuperAdmin
             ? [{ id: 'users', label: 'User Governance', count: governanceUsers.length }]
             : []),
@@ -1021,6 +1211,334 @@ export function AdminDashboardPage({
                         </StatusText>
                       </div>
                     ))}
+                  </div>
+                )}
+              </Card>
+            </div>
+          )}
+
+          {activeTab === 'a2u' && (
+            <div className="space-y-6">
+              {a2uStatus?.mainnetBlocked ? (
+                <AlertBanner
+                  variant="warning"
+                  message="Mainnet Isolation Active: App-to-User (A2U) Testnet eligibility disbursements are strictly disabled in Mainnet mode."
+                />
+              ) : null}
+
+              <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+                <Card className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h2 className="font-display text-lg font-semibold text-ink">
+                        5-Unique-Wallet Testnet Eligibility Progress
+                      </h2>
+                      <p className="text-xs text-ink-2">
+                        Pi Developer Portal requires 5 completed Testnet A2U transactions to 5 unique verified Testnet Pioneer UIDs before requesting the Mainnet App Wallet.
+                      </p>
+                    </div>
+                    <StatusText
+                      tone={
+                        a2uStatus?.eligibilityProgress.eligibleForMainnetWalletApplication
+                          ? 'good'
+                          : 'gold'
+                      }
+                    >
+                      {a2uStatus?.eligibilityProgress.eligibleForMainnetWalletApplication
+                        ? '5/5 Eligible'
+                        : `${a2uStatus?.eligibilityProgress.completedUniquePiUids ?? 0} / ${a2uStatus?.eligibilityProgress.targetUniqueWallets ?? 5} Wallets`}
+                    </StatusText>
+                  </div>
+
+                  <div className="space-y-2">
+                    <div className="h-2.5 w-full overflow-hidden rounded-full bg-surface-alt border border-subtle">
+                      <div
+                        className="h-full bg-accent transition-all duration-300"
+                        style={{
+                          width: `${Math.min(
+                            100,
+                            Math.round(
+                              ((a2uStatus?.eligibilityProgress.completedUniquePiUids ?? 0) /
+                                Math.max(
+                                  1,
+                                  a2uStatus?.eligibilityProgress.targetUniqueWallets ?? 5
+                                )) *
+                                100
+                            )
+                          )}%`,
+                        }}
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-ink-2">
+                      <span>
+                        Completed transactions:{' '}
+                        <strong className="text-ink">
+                          {formatInteger(a2uStatus?.eligibilityProgress.totalCompletedPayouts ?? 0)}
+                        </strong>
+                      </span>
+                      <span>
+                        Total disbursed:{' '}
+                        <strong className="font-mono text-ink">
+                          {formatPi(a2uStatus?.eligibilityProgress.totalCompletedPi ?? 0)}
+                        </strong>
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 text-xs pt-1">
+                    <div className="rounded-md border border-subtle bg-surface-alt p-3 flex items-center justify-between">
+                      <span className="text-ink-2">Governance Gate</span>
+                      <StatusText tone={a2uStatus?.testnetA2uEligibilityEnabled ? 'good' : 'warn'}>
+                        {a2uStatus?.testnetA2uEligibilityEnabled ? 'Enabled (Testnet)' : 'Locked Off'}
+                      </StatusText>
+                    </div>
+                    <div className="rounded-md border border-subtle bg-surface-alt p-3 flex items-center justify-between">
+                      <span className="text-ink-2">Pi Server API Key</span>
+                      <StatusText tone={a2uStatus?.piApiKeyConfigured ? 'good' : 'bad'}>
+                        {a2uStatus?.piApiKeyConfigured ? 'Configured' : 'Missing'}
+                      </StatusText>
+                    </div>
+                    <div className="rounded-md border border-subtle bg-surface-alt p-3 flex items-center justify-between">
+                      <span className="text-ink-2">Signing Backend</span>
+                      <StatusText
+                        tone={
+                          a2uStatus?.testnetA2uExecutorConfigured ||
+                          (a2uStatus?.nodeSdkRuntimeAvailable && a2uStatus?.testnetWalletSeedConfigured)
+                            ? 'good'
+                            : 'warn'
+                        }
+                      >
+                        {a2uStatus?.nodeSdkRuntimeAvailable
+                          ? a2uStatus?.testnetWalletSeedConfigured
+                            ? 'Node Seed Ready'
+                            : 'Seed Missing'
+                          : a2uStatus?.testnetA2uExecutorConfigured
+                            ? 'Node Delegator Ready'
+                            : 'Node URL Needed'}
+                      </StatusText>
+                    </div>
+                    <div className="rounded-md border border-subtle bg-surface-alt p-3 flex items-center justify-between">
+                      <span className="text-ink-2">Network Mode</span>
+                      <StatusText tone={a2uStatus?.mainnetBlocked ? 'bad' : 'good'}>
+                        {humanizeNetworkMode(a2uStatus?.piNetworkMode || 'testnet_sandbox')}
+                      </StatusText>
+                    </div>
+                  </div>
+                </Card>
+
+                <Card className="space-y-4">
+                  <div>
+                    <h2 className="font-display text-lg font-semibold text-ink">
+                      Execute Verified Testnet A2U Payout
+                    </h2>
+                    <p className="text-xs text-ink-2">
+                      Select an authenticated Pioneer account, confirm step-up authorization, and execute create → blockchain submit → server complete via official Pi SDK.
+                    </p>
+                  </div>
+
+                  <SelectField
+                    label="Verified Testnet Recipient (Authenticated Pi UID)"
+                    value={a2uRecipientId}
+                    onChange={(e) => setA2uRecipientId(e.target.value)}
+                  >
+                    <option value="">Select verified Testnet Pioneer...</option>
+                    {(a2uStatus?.verifiedTestnetUsers || []).map((u) => (
+                      <option
+                        key={u.id}
+                        value={u.id}
+                        disabled={!u.eligibleInCurrentMode || u.alreadyPaidForEligibility}
+                      >
+                        @{u.piUsername || 'pioneer'} ({u.piUid.slice(0, 12)}…)
+                        {u.alreadyPaidForEligibility
+                          ? ' — Already Paid'
+                          : !u.eligibleInCurrentMode
+                            ? ' — Sandbox UID Blocked'
+                            : ''}
+                      </option>
+                    ))}
+                  </SelectField>
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <InputField
+                      label="Amount (Testnet Pi, max 10)"
+                      value={a2uAmountPi}
+                      onChange={(e) => setA2uAmountPi(e.target.value)}
+                      placeholder="0.1"
+                      className="font-mono"
+                    />
+                    <InputField
+                      label="Payment Memo"
+                      value={a2uMemo}
+                      onChange={(e) => setA2uMemo(e.target.value)}
+                      placeholder="Testnet A2U eligibility transfer"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 rounded-md border border-accent/30 bg-surface-alt p-3">
+                    <InputField
+                      label="Step-Up 6-Digit 2FA Code"
+                      placeholder="Required unless passkey active"
+                      value={stepUpMfaCode}
+                      onChange={(e) => setStepUpMfaCode(e.target.value)}
+                      className="font-mono"
+                    />
+                    <PasswordInput
+                      label="Or Re-enter Admin Password"
+                      placeholder="Alternative step-up confirmation"
+                      value={stepUpPassword}
+                      onChange={(e) => setStepUpPassword(e.target.value)}
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      disabled={a2uBusy || Boolean(a2uStatus?.mainnetBlocked)}
+                      onClick={() => void handleCheckIncompleteA2u()}
+                    >
+                      Check Incomplete Server Payments
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={
+                        a2uBusy ||
+                        !a2uRecipientId ||
+                        Boolean(a2uStatus?.mainnetBlocked)
+                      }
+                      onClick={() =>
+                        setConfirmState({
+                          open: true,
+                          title: 'Execute Testnet A2U Eligibility Payout',
+                          message: `Create, sign on Pi Testnet blockchain, and complete an A2U payout of ${a2uAmountPi} Pi to selected user (${a2uRecipientId})? This action submits a Testnet blockchain transaction.`,
+                          confirmLabel: 'Execute Testnet A2U',
+                          action: () => handleExecuteTestnetA2u(),
+                        })
+                      }
+                    >
+                      {a2uBusy ? 'Processing…' : 'Send Testnet A2U Payout'}
+                    </Button>
+                  </div>
+
+                  {a2uIncompleteList && (
+                    <div className="rounded-md border border-subtle bg-surface-alt p-3 text-xs space-y-1.5">
+                      <div className="font-semibold text-ink">
+                        Incomplete Pi Server A2U Payments ({a2uIncompleteList.length})
+                      </div>
+                      {a2uIncompleteList.length === 0 ? (
+                        <div className="text-ink-muted">No incomplete Testnet A2U payments on Pi Platform.</div>
+                      ) : (
+                        a2uIncompleteList.map((inc) => (
+                          <div key={inc.identifier} className="font-mono text-[11px] text-ink-2">
+                            {inc.identifier} · UID {inc.user_uid} · {inc.amount} Pi ·{' '}
+                            {inc.txid ? `TXID ${inc.txid.slice(0, 12)}…` : 'No TXID'} (Local:{' '}
+                            {inc.localStatus || 'Unmatched'})
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  )}
+                </Card>
+              </div>
+
+              <Card className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="font-display text-lg font-semibold text-ink">
+                      Testnet A2U Disbursement Ledger &amp; Recovery
+                    </h2>
+                    <p className="text-xs text-ink-2">
+                      Persistent payment IDs, Testnet blockchain TXIDs, and safe recovery controls for interrupted payouts.
+                    </p>
+                  </div>
+                  <StatusText tone="neutral">
+                    {formatInteger(a2uStatus?.payouts.length ?? 0)} records
+                  </StatusText>
+                </div>
+
+                {!a2uStatus || a2uStatus.payouts.length === 0 ? (
+                  <EmptyState
+                    title="No Testnet A2U payouts recorded yet"
+                    description="Enable testnet_a2u_eligibility_enabled under Safety & Risk and submit a verified Testnet Pioneer transfer above."
+                  />
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="border-b border-subtle text-ink-muted">
+                        <tr>
+                          <th className="py-2.5 pr-3">Recipient</th>
+                          <th className="py-2.5 pr-3">Amount</th>
+                          <th className="py-2.5 pr-3">Status</th>
+                          <th className="py-2.5 pr-3">Pi Payment ID &amp; TXID</th>
+                          <th className="py-2.5 text-right">Recovery</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-subtle">
+                        {a2uStatus.payouts.map((p) => {
+                          const canRecover =
+                            Boolean(p.pi_a2u_payment_id) &&
+                            ['PAYMENT_CREATED', 'TX_SUBMITTED', 'FAILED'].includes(p.status);
+                          const canCancel =
+                            !p.txid &&
+                            ['PENDING_CREATE', 'PAYMENT_CREATED', 'FAILED'].includes(p.status);
+                          return (
+                            <tr key={p.id}>
+                              <td className="py-3 pr-3">
+                                <div className="font-medium text-ink">
+                                  @{p.recipient_pi_username || 'pioneer'}
+                                </div>
+                                <div className="font-mono text-[10px] text-ink-muted">
+                                  {p.recipient_pi_uid}
+                                </div>
+                              </td>
+                              <td className="py-3 pr-3 font-mono text-ink whitespace-nowrap">
+                                {formatPi(p.amountPi)}
+                              </td>
+                              <td className="py-3 pr-3 whitespace-nowrap">
+                                <StatusText tone={statusTone(p.status)}>
+                                  {humanizeStatus(p.status)}
+                                </StatusText>
+                                {p.error_message && (
+                                  <div className="mt-0.5 max-w-xs truncate text-[10px] text-bad">
+                                    {p.error_message}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-3 pr-3 font-mono text-[11px] text-ink-2">
+                                <div>Pi ID: {p.pi_a2u_payment_id || '—'}</div>
+                                <div>TXID: {p.txid || '—'}</div>
+                              </td>
+                              <td className="py-3 text-right space-x-2 whitespace-nowrap">
+                                {canRecover && (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="secondary"
+                                    disabled={a2uBusy}
+                                    onClick={() => void handleRecoverTestnetA2u(p.id)}
+                                  >
+                                    Recover
+                                  </Button>
+                                )}
+                                {canCancel && (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="danger"
+                                    disabled={a2uBusy}
+                                    onClick={() => void handleCancelTestnetA2u(p.id)}
+                                  >
+                                    Cancel
+                                  </Button>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
                   </div>
                 )}
               </Card>

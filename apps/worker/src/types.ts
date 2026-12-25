@@ -20,11 +20,13 @@ export interface WorkerEnv {
   PI_API_BASE_URL?: string;
   PI_APP_ID?: string;
   ENABLE_CUSTODIAL_A2U_PAYOUTS?: string;
+  ENABLE_TESTNET_A2U_ELIGIBILITY?: string;
   ENABLE_HIGH_VALUE_PAYMENTS?: string;
   HIGH_VALUE_THRESHOLD_STROOPS?: string;
   SINGLE_TX_MAX_STROOPS?: string;
   REQUIRE_MANUAL_REVIEW_ABOVE_STROOPS?: string;
   VITE_API_BASE_URL?: string;
+  PI_A2U_NODE_SERVICE_URL?: string;
 
   // AI Intelligence Gateway Configuration
   AI_PROVIDER?: string;
@@ -39,6 +41,7 @@ export interface WorkerEnv {
   CREDENTIAL_ENCRYPTION_LEGACY_KEYS?: string;
   PI_API_KEY?: string;
   PI_OAUTH_CLIENT_ID?: string;
+  PI_A2U_NODE_SERVICE_SECRET?: string;
   GEMINI_API_KEY?: string;
   AI_API_KEY?: string;
 
