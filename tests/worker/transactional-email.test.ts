@@ -86,17 +86,13 @@ describe('transactional email delivery', () => {
 
   it('rejects unsuccessful Resend responses without exposing provider response bodies', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('sensitive provider metadata', { status: 500 })));
-    await expect(sendTransactionalEmail(baseEnv, {
+    const error = await sendTransactionalEmail(baseEnv, {
       to: 'user@example.com',
       subject: 'Test',
       html: '<p>Test</p>',
       text: 'Test',
-    })).rejects.toThrow('RESEND_DELIVERY_FAILED:500');
-    await expect(sendTransactionalEmail(baseEnv, {
-      to: 'user@example.com',
-      subject: 'Test',
-      html: '<p>Test</p>',
-      text: 'Test',
-    })).rejects.not.toThrow('sensitive provider metadata');
+    }).catch((err: unknown) => String(err));
+    expect(error).toContain('RESEND_DELIVERY_FAILED:500');
+    expect(error).not.toContain('sensitive provider metadata');
   });
 });
