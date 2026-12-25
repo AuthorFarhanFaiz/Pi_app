@@ -4,7 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
 
 jobs:
   verify:
@@ -16,6 +15,10 @@ jobs:
           node-version: "22"
           cache: "npm"
       - run: npm ci
+      - name: Report dependency advisories
+        run: |
+          npm audit --json > npm-audit.json || true
+          node --input-type=commonjs -e 'const a=require("./npm-audit.json"); for (const [name,v] of Object.entries(a.vulnerabilities || {})) console.log(JSON.stringify({name,severity:v.severity,isDirect:v.isDirect,range:v.range,via:v.via,fixAvailable:v.fixAvailable,nodes:v.nodes})); console.log("Audit totals:", JSON.stringify(a.metadata?.vulnerabilities || {}));'
       - name: Block known vulnerable dependencies
         run: npm audit
       - run: npm run lint
