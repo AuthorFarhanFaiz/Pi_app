@@ -448,6 +448,18 @@ export function createAuthRoutes(
         message: err instanceof Error ? err.message.slice(0, 200) : 'unknown',
       });
     }
+    if (!verificationEmailSent) {
+      try {
+        await db.prepare(
+          "UPDATE email_verification_tokens SET used_at = datetime('now') WHERE id = ? AND used_at IS NULL"
+        ).bind(verificationTokenId).run();
+      } catch (err) {
+        if (!isMissingSchemaError(err)) throw err;
+        await db.prepare(
+          "UPDATE users SET email_verification_token = NULL WHERE id = ? AND email_verification_token = ?"
+        ).bind(userId, verificationToken).run();
+      }
+    }
     return c.json(
       {
         user: {
