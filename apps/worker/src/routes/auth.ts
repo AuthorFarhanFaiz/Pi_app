@@ -434,7 +434,22 @@ export function createAuthRoutes(
     });
     statements.push(auditStmt.statement);
 
-    await db.batch(statements);
+    try {
+      await db.batch(statements);
+    } catch (err) {
+      if (!isMissingSchemaError(err)) throw err;
+      // Older D1 databases do not have migration 0015 yet. Preserve the
+      // legacy verification-token column until the additive migration lands.
+      const legacyStatements = [...statements];
+      legacyStatements.splice(1, 1);
+      legacyStatements[0] = db
+        .prepare(
+          `INSERT INTO users (id, email, password_hash, role, full_name, email_verified, email_verification_token)
+           VALUES (?, ?, ?, ?, ?, 0, ?)`
+        )
+        .bind(userId, normalizedEmail, passwordHash, role, data.fullName.trim(), verificationToken);
+      await db.batch(legacyStatements);
+    }
     let verificationEmailSent = false;
     try {
       const verificationEmail = buildVerificationEmail(c.env, verificationToken, data.fullName.trim());
@@ -483,15 +498,25 @@ export function createAuthRoutes(
 
     const db = c.env.DB;
     const tokenHash = await sha256HexAsync(parsed.data.token.trim());
-    const user = await db
-      .prepare(
-        `SELECT u.id, u.role, evt.id AS token_id
-         FROM email_verification_tokens evt
-         JOIN users u ON u.id = evt.user_id
-         WHERE evt.token_hash = ? AND evt.used_at IS NULL AND evt.expires_at > datetime('now')`
-      )
-      .bind(tokenHash)
-      .first<{ id: string; role: string; token_id: string }>();
+    let user: { id: string; role: string; token_id: string | null } | null = null;
+    try {
+      user = await db
+        .prepare(
+          `SELECT u.id, u.role, evt.id AS token_id
+           FROM email_verification_tokens evt
+           JOIN users u ON u.id = evt.user_id
+           WHERE evt.token_hash = ? AND evt.used_at IS NULL AND evt.expires_at > datetime('now')`
+        )
+        .bind(tokenHash)
+        .first<{ id: string; role: string; token_id: string }>();
+    } catch (err) {
+      if (!isMissingSchemaError(err)) throw err;
+      const legacyUser = await db
+        .prepare('SELECT id, role FROM users WHERE email_verification_token = ?')
+        .bind(parsed.data.token.trim())
+        .first<{ id: string; role: string }>();
+      if (legacyUser) user = { ...legacyUser, token_id: null };
+    }
 
     if (!user) {
       return c.json({ error: 'INVALID_TOKEN', message: 'Invalid or expired verification token' }, 400);
@@ -506,11 +531,13 @@ export function createAuthRoutes(
       ipAddress: getClientIp(c.req.raw.headers),
     });
 
-    const consumed = await db.prepare(
-      "UPDATE email_verification_tokens SET used_at = datetime('now') WHERE id = ? AND used_at IS NULL AND expires_at > datetime('now')"
-    ).bind(user.token_id).run();
-    if ((consumed.meta.changes || 0) !== 1) {
-      return c.json({ error: 'INVALID_TOKEN', message: 'Invalid or expired verification token' }, 400);
+    if (user.token_id) {
+      const consumed = await db.prepare(
+        "UPDATE email_verification_tokens SET used_at = datetime('now') WHERE id = ? AND used_at IS NULL AND expires_at > datetime('now')"
+      ).bind(user.token_id).run();
+      if ((consumed.meta.changes || 0) !== 1) {
+        return c.json({ error: 'INVALID_TOKEN', message: 'Invalid or expired verification token' }, 400);
+      }
     }
     await db.batch([
       db.prepare("UPDATE users SET email_verified = 1, email_verification_token = NULL, updated_at = datetime('now') WHERE id = ?").bind(user.id),
@@ -604,7 +631,7 @@ export function createAuthRoutes(
     if (!emailDeliveryConfigured) {
       await db.prepare("UPDATE password_reset_tokens SET used_at = datetime('now') WHERE id = ? AND used_at IS NULL").bind(resetId).run();
     }
-    return c.json({ requested: true, emailDeliveryConfigured: deliveryConfigured, message: genericMessage });
+    return c.json({ requested: true, emailDeliveryConfigured, message: genericMessage });
   });
 
   app.post('/reset-password', authLimiter, async (c) => {
