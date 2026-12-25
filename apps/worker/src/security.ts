@@ -489,7 +489,6 @@ export const attachAuthMiddleware: AppMiddleware = async (c, next) => {
       ) {
         await db.prepare('DELETE FROM sessions WHERE id = ?').bind(sessionRow.session_id).run();
         clearSessionCookie(c);
-        c.set('sessionAuthError', 'EMAIL_NOT_VERIFIED');
         await next();
         return;
       }
