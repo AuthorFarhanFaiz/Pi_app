@@ -216,8 +216,9 @@ export function AuthRegisterPage({
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const params = new URLSearchParams(window.location.search);
-    const verificationToken = params.get('verifyEmail');
-    const resetToken = params.get('resetPassword');
+    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+    const verificationToken = hashParams.get('verifyEmail') || params.get('verifyEmail');
+    const resetToken = hashParams.get('resetPassword') || params.get('resetPassword');
     if (!verificationToken && !resetToken) return;
 
     window.history.replaceState(null, '', window.location.pathname);
