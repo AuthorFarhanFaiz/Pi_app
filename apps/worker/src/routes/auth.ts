@@ -290,6 +290,7 @@ export function createAuthRoutes(
 ) {
   const app = new Hono<{ Bindings: WorkerEnv; Variables: WorkerVariables }>();
   const authLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, maxRequests: 40, keyPrefix: 'auth' });
+  const verificationResendLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, maxRequests: 3, keyPrefix: 'email-verification-resend' });
 
   app.route('/webauthn', createWebAuthnRoutes());
 
@@ -408,20 +409,6 @@ export function createAuthRoutes(
       );
     }
 
-    const sessionToken = generateOpaqueToken(32);
-    const sessionId = generateId('ses');
-    const csrfToken = await generateSessionCsrfTokenAsync(sessionId, cfg.sessionSecret);
-    const tokenHash = await sha256HexAsync(sessionToken);
-
-    statements.push(
-      db
-        .prepare(
-          `INSERT INTO sessions (id, user_id, token_hash, csrf_token, ip_address, user_agent, last_activity_at, expires_at)
-           VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now', '+7 days'))`
-        )
-        .bind(sessionId, userId, tokenHash, csrfToken, ip, c.req.header('user-agent') || null)
-    );
-
     const auditStmt = await buildAuditInsertStatement(db, {
       actorUserId: userId,
       actorRole: role,
@@ -461,9 +448,6 @@ export function createAuthRoutes(
         message: err instanceof Error ? err.message.slice(0, 200) : 'unknown',
       });
     }
-    setSessionCookie(c, sessionToken, cfg.isProduction);
-
-    const webviewSessionToken = isEmbeddedWebViewRequest(c.req.raw) ? sessionToken : undefined;
     return c.json(
       {
         user: {
@@ -482,13 +466,78 @@ export function createAuthRoutes(
           piLinkedAt: null,
           merchantId,
         },
-        csrfToken,
-        ...(webviewSessionToken ? { webviewSessionToken } : {}),
-        idlePolicy: await getIdleSessionPolicy(db),
+        verificationRequired: true,
         verificationEmailSent,
       },
       201
     );
+  });
+
+  app.post('/resend-verification', verificationResendLimiter, async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = z.object({ email: z.string().email().max(254) }).safeParse(body);
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
+
+    const db = c.env.DB;
+    const normalizedEmail = parsed.data.email.trim().toLowerCase();
+    const genericMessage = 'If an unverified account exists for that email, a new verification link will be sent.';
+    if (isInternalPiOauthEmail(normalizedEmail)) {
+      return c.json({ requested: true, message: genericMessage });
+    }
+
+    let user: { id: string; role: string; full_name: string; email_verified: number } | null = null;
+    try {
+      user = await db.prepare(
+        'SELECT id, role, full_name, email_verified FROM users WHERE email = ?'
+      ).bind(normalizedEmail).first<{ id: string; role: string; full_name: string; email_verified: number }>();
+    } catch (err) {
+      throw err;
+    }
+    if (!user || user.email_verified) return c.json({ requested: true, message: genericMessage });
+
+    const rawToken = generateOpaqueToken(24);
+    const tokenHash = await sha256HexAsync(rawToken);
+    const tokenId = generateId('evt');
+    try {
+      await db.batch([
+        db.prepare(
+          "UPDATE email_verification_tokens SET used_at = datetime('now') WHERE user_id = ? AND used_at IS NULL"
+        ).bind(user.id),
+        db.prepare(
+          "INSERT INTO email_verification_tokens (id, user_id, token_hash, expires_at) VALUES (?, ?, ?, datetime('now', '+30 minutes'))"
+        ).bind(tokenId, user.id, tokenHash),
+      ]);
+    } catch (err) {
+      if (!isMissingSchemaError(err)) throw err;
+      await db.prepare(
+        "UPDATE users SET email_verification_token = ? WHERE id = ? AND email_verified = 0"
+      ).bind(rawToken, user.id).run();
+    }
+
+    let sent = false;
+    try {
+      const email = buildVerificationEmail(c.env, rawToken, user.full_name || 'there');
+      email.to = normalizedEmail;
+      sent = await sendTransactionalEmail(c.env, email);
+    } catch (err) {
+      logStructured('error', 'verification_resend_email_failed', {
+        userId: user.id,
+        message: err instanceof Error ? err.message.slice(0, 160) : 'unknown',
+      });
+    }
+    if (!sent) {
+      try {
+        await db.prepare(
+          "UPDATE email_verification_tokens SET used_at = datetime('now') WHERE id = ? AND used_at IS NULL"
+        ).bind(tokenId).run();
+      } catch (err) {
+        if (!isMissingSchemaError(err)) throw err;
+        await db.prepare(
+          "UPDATE users SET email_verification_token = NULL WHERE id = ? AND email_verification_token = ?"
+        ).bind(user.id, rawToken).run();
+      }
+    }
+    return c.json({ requested: true, message: genericMessage });
   });
 
   app.post('/verify-email', authLimiter, async (c) => {
@@ -532,17 +581,27 @@ export function createAuthRoutes(
     });
 
     if (user.token_id) {
-      const consumed = await db.prepare(
-        "UPDATE email_verification_tokens SET used_at = datetime('now') WHERE id = ? AND used_at IS NULL AND expires_at > datetime('now')"
-      ).bind(user.token_id).run();
-      if ((consumed.meta.changes || 0) !== 1) {
+      const consumeMarker = `${new Date().toISOString()}#${generateId('consume')}`;
+      const results = await db.batch([
+        db.prepare(
+          "UPDATE email_verification_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL AND expires_at > datetime('now')"
+        ).bind(consumeMarker, user.token_id),
+        db.prepare(
+          "UPDATE users SET email_verified = 1, email_verification_token = NULL, updated_at = datetime('now') WHERE id = ? AND email_verified = 0 AND EXISTS (SELECT 1 FROM email_verification_tokens WHERE id = ? AND used_at = ?)"
+        ).bind(user.id, user.token_id, consumeMarker),
+      ]);
+      if ((results[0]?.meta.changes || 0) !== 1 || (results[1]?.meta.changes || 0) !== 1) {
+        return c.json({ error: 'INVALID_TOKEN', message: 'Invalid or expired verification token' }, 400);
+      }
+    } else {
+      const legacyResult = await db.prepare(
+        "UPDATE users SET email_verified = 1, email_verification_token = NULL, updated_at = datetime('now') WHERE id = ? AND email_verified = 0 AND email_verification_token = ?"
+      ).bind(user.id, parsed.data.token.trim()).run();
+      if ((legacyResult.meta.changes || 0) !== 1) {
         return c.json({ error: 'INVALID_TOKEN', message: 'Invalid or expired verification token' }, 400);
       }
     }
-    await db.batch([
-      db.prepare("UPDATE users SET email_verified = 1, email_verification_token = NULL, updated_at = datetime('now') WHERE id = ?").bind(user.id),
-      auditStmt.statement,
-    ]);
+    await db.batch([auditStmt.statement]);
 
     return c.json({ verified: true });
   });
@@ -713,18 +772,21 @@ export function createAuthRoutes(
     const newHash = await hashPasswordAsync(parsed.data.newPassword);
     const ip = getClientIp(c.req.raw.headers);
 
-    const consumeRes = await db
-      .prepare(
-        "UPDATE password_reset_tokens SET used_at = datetime('now') WHERE id = ? AND used_at IS NULL AND expires_at > datetime('now')"
-      )
-      .bind(resetRow.id)
-      .run();
-    if ((consumeRes.meta.changes || 0) === 0) {
+    const consumeMarker = `${new Date().toISOString()}#${generateId('consume')}`;
+    const resetResults = await db.batch([
+      db.prepare(
+        "UPDATE password_reset_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL AND expires_at > datetime('now')"
+      ).bind(consumeMarker, resetRow.id),
+      db.prepare(
+        "UPDATE users SET password_hash = ?, failed_login_attempts = 0, locked_until = NULL, updated_at = datetime('now') WHERE id = ? AND EXISTS (SELECT 1 FROM password_reset_tokens WHERE id = ? AND used_at = ?)"
+      ).bind(newHash, resetRow.user_id, resetRow.id, consumeMarker),
+      db.prepare(
+        "DELETE FROM sessions WHERE user_id = ? AND EXISTS (SELECT 1 FROM password_reset_tokens WHERE id = ? AND used_at = ?)"
+      ).bind(resetRow.user_id, resetRow.id, consumeMarker),
+    ]);
+    if ((resetResults[0]?.meta.changes || 0) !== 1 || (resetResults[1]?.meta.changes || 0) !== 1) {
       return c.json(
-        {
-          error: 'INVALID_OR_EXPIRED_RESET_TOKEN',
-          message: 'This password reset token has already been used.',
-        },
+        { error: 'INVALID_OR_EXPIRED_RESET_TOKEN', message: 'This password reset token is invalid, expired, or has already been used.' },
         400
       );
     }
@@ -738,16 +800,7 @@ export function createAuthRoutes(
       natureOfChange: 'Reset account password and revoked all existing sessions',
       ipAddress: ip,
     });
-
-    await db.batch([
-      db
-        .prepare(
-          "UPDATE users SET password_hash = ?, failed_login_attempts = 0, locked_until = NULL, updated_at = datetime('now') WHERE id = ?"
-        )
-        .bind(newHash, resetRow.user_id),
-      db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(resetRow.user_id),
-      auditStmt.statement,
-    ]);
+    await db.batch([auditStmt.statement]);
 
     clearSessionCookie(c);
     return c.json({
@@ -848,6 +901,13 @@ export function createAuthRoutes(
       ]);
 
       return c.json({ error: 'INVALID_CREDENTIALS', message: 'Invalid email or password' }, 401);
+    }
+
+    if (!user.email_verified) {
+      return c.json({
+        error: 'EMAIL_NOT_VERIFIED',
+        message: 'Verify your email address before signing in. Request a new verification link if needed.',
+      }, 403);
     }
 
     let nextMfaLastStep = user.mfa_last_used_step;
