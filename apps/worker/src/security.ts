@@ -406,7 +406,8 @@ export const attachAuthMiddleware: AppMiddleware = async (c, next) => {
       const keyHash = await sha256HexAsync(rawKey);
       const row = await db
         .prepare(
-          `SELECT ac.id as cred_id, ac.merchant_id, m.user_id, u.email, u.pi_username, u.full_name, u.role, u.status
+          `SELECT ac.id as cred_id, ac.merchant_id, m.user_id, u.email, u.pi_username, u.full_name, u.role, u.status,
+                  u.email_verified, (u.password_hash IS NOT NULL AND u.password_hash != '') as has_password
            FROM api_credentials ac
            JOIN merchants m ON m.id = ac.merchant_id
            JOIN users u ON u.id = m.user_id
@@ -422,9 +423,11 @@ export const attachAuthMiddleware: AppMiddleware = async (c, next) => {
           full_name: string;
           role: UserRole;
           status: string;
+          email_verified: number;
+          has_password: number;
         }>();
 
-      if (row && row.status === 'ACTIVE') {
+      if (row && row.status === 'ACTIVE' && (!row.has_password || row.email_verified)) {
         await db
           .prepare("UPDATE api_credentials SET last_used_at = datetime('now') WHERE id = ?")
           .bind(row.cred_id)
@@ -453,6 +456,7 @@ export const attachAuthMiddleware: AppMiddleware = async (c, next) => {
           `SELECT s.id as session_id, s.csrf_token, s.expires_at,
                   COALESCE(s.last_activity_at, s.created_at) as last_activity_at,
                   u.id as user_id, u.email, u.pi_username, u.full_name, u.role, u.status,
+                  u.email_verified, (u.password_hash IS NOT NULL AND u.password_hash != '') as has_password,
                   m.id as merchant_id
            FROM sessions s
            JOIN users u ON u.id = s.user_id
@@ -471,8 +475,23 @@ export const attachAuthMiddleware: AppMiddleware = async (c, next) => {
           full_name: string;
           role: UserRole;
           status: string;
+          email_verified: number;
+          has_password: number;
           merchant_id: string | null;
         }>();
+
+      if (
+        sessionRow &&
+        sessionRow.status === 'ACTIVE' &&
+        sessionRow.has_password &&
+        !sessionRow.email_verified
+      ) {
+        await db.prepare('DELETE FROM sessions WHERE id = ?').bind(sessionRow.session_id).run();
+        clearSessionCookie(c);
+        c.set('sessionAuthError', 'EMAIL_NOT_VERIFIED');
+        await next();
+        return;
+      }
 
       if (
         sessionRow &&
