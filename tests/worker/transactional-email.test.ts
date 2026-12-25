@@ -27,14 +27,13 @@ describe('transactional email delivery', () => {
     expect(email.html).not.toContain('<p>Hello <Farhan>');
   });
 
-  it('refuses to generate authentication links for the Mainnet origin', () => {
-    expect(() =>
-      buildVerificationEmail(
-        { ...baseEnv, APP_URL: 'https://pi-trade-connect.site' } as WorkerEnv,
-        'opaque-token',
-        'Account owner'
-      )
-    ).toThrow('EMAIL_APP_URL_MUST_USE_APPROVED_TESTNET_ORIGIN');
+  it('builds verification and password reset links on the exact Mainnet application origin', () => {
+    const mainnetEnv = { ...baseEnv, APP_URL: 'https://pi-trade-connect.site' } as WorkerEnv;
+    const verification = buildVerificationEmail(mainnetEnv, 'opaque-token', 'Account owner');
+    const reset = buildPasswordResetEmail(mainnetEnv, 'reset-token', 'Account owner');
+
+    expect(verification.text).toContain('https://pi-trade-connect.site/register#verifyEmail=opaque-token');
+    expect(reset.text).toContain('https://pi-trade-connect.site/register#resetPassword=reset-token');
   });
 
   it('rejects arbitrary Workers preview hosts for authentication links', () => {
@@ -44,7 +43,18 @@ describe('transactional email delivery', () => {
         'opaque-token',
         'Account owner'
       )
-    ).toThrow('EMAIL_APP_URL_MUST_USE_APPROVED_TESTNET_ORIGIN');
+    ).toThrow('EMAIL_APP_URL_MUST_USE_APPROVED_APPLICATION_ORIGIN');
+  });
+
+  it('rejects approved hostnames when APP_URL contains a path or query', () => {
+    for (const APP_URL of [
+      'https://pi-trade-connect.site/untrusted-path',
+      'https://testnet.pi-trade-connect.site/?next=https://attacker.example',
+    ]) {
+      expect(() =>
+        buildVerificationEmail({ ...baseEnv, APP_URL } as WorkerEnv, 'opaque-token', 'Account owner')
+      ).toThrow('EMAIL_APP_URL_MUST_USE_APPROVED_APPLICATION_ORIGIN');
+    }
   });
 
   it('builds a password reset link without exposing a token outside the link', () => {
