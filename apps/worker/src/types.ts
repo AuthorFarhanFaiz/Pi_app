@@ -26,6 +26,8 @@ export interface WorkerEnv {
   SINGLE_TX_MAX_STROOPS?: string;
   REQUIRE_MANUAL_REVIEW_ABOVE_STROOPS?: string;
   VITE_API_BASE_URL?: string;
+  EMAIL_FROM?: string;
+  SUPPORT_EMAIL?: string;
   PI_A2U_NODE_SERVICE_URL?: string;
 
   // AI Intelligence Gateway Configuration
@@ -44,6 +46,7 @@ export interface WorkerEnv {
   PI_A2U_NODE_SERVICE_SECRET?: string;
   GEMINI_API_KEY?: string;
   AI_API_KEY?: string;
+  RESEND_API_KEY?: string;
 
   [key: string]: unknown;
 }
