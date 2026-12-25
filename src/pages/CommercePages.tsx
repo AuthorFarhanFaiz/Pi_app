@@ -42,16 +42,17 @@ import { ApiError, apiRequest, asArray, type AuthUser, type PageRoute } from '..
 import { useCart } from '../lib/cart';
 import { formatUserError, formatWebAuthnBrowserError } from '../lib/errors';
 import { formatDateTime, formatInteger, formatPi, humanizeNetworkMode, humanizeStatus } from '../lib/format';
+import { usePublicPiConfig } from '../lib/network';
 import {
   buildIncompletePaymentHandler,
   detectWebAuthnCapabilities,
   ensurePiSdkInitialized,
   fetchPublicPiConfig,
   flushPendingIncompletePayments,
+  getNetworkCopy,
   getWindowPi,
   isPiBrowserEnvironment,
   waitForWindowPi,
-  type PublicPiConfig,
   type WebAuthnCapabilities,
 } from '../lib/pi-sdk';
 import { PrivacyMask, PrivacyModeToggle } from '../lib/privacy';
@@ -1235,11 +1236,10 @@ export function CheckoutPage({
   const [stepUpBusy, setStepUpBusy] = useState(false);
   const [hasWebAuthnCreds, setHasWebAuthnCreds] = useState(false);
   const [webAuthnCaps, setWebAuthnCaps] = useState<WebAuthnCapabilities | null>(null);
-  const [publicConfig, setPublicConfig] = useState<PublicPiConfig | null>(null);
+  const { publicConfig } = usePublicPiConfig();
   const [hasPiBrowser, setHasPiBrowser] = useState(false);
 
   useEffect(() => {
-    void fetchPublicPiConfig().then(setPublicConfig);
     void detectWebAuthnCapabilities().then(setWebAuthnCaps);
     setHasPiBrowser(isPiBrowserEnvironment());
   }, []);
@@ -1651,8 +1651,16 @@ void flushPendingIncompletePayments({ headers: checkoutHeaders, onLog: pushLog }
           {!hasPiBrowser && !(publicConfig?.sandboxHarnessActive ?? false) && (
             <AlertBanner
               variant="info"
-              title="Open inside Pi Browser to Sign Test-Pi Payments"
-              message="Your order is locked server-side. Live Test-Pi payment authorization requires opening this site inside the official Pi Browser app so Pi Wallet can sign the transaction."
+              title={
+                publicConfig?.piNetworkMode === 'mainnet'
+                  ? 'Open inside Pi Browser to Sign Pi Mainnet Payments'
+                  : 'Open inside Pi Browser to Sign Test-Pi Payments'
+              }
+              message={
+                publicConfig?.piNetworkMode === 'mainnet'
+                  ? 'Your order is locked server-side. Live Mainnet Pi payment authorization requires opening this site inside the official Pi Browser app so Pi Wallet can sign the transaction.'
+                  : 'Your order is locked server-side. Live Test-Pi payment authorization requires opening this site inside the official Pi Browser app so Pi Wallet can sign the transaction.'
+              }
             />
           )}
 
@@ -1896,6 +1904,8 @@ export function TransactionHistoryPage({
   onStartCheckout?: (order: ActiveOrderState) => void;
   initialSubTab?: string;
 }) {
+  const { publicConfig } = usePublicPiConfig();
+  const networkCopy = getNetworkCopy(publicConfig?.piNetworkMode);
   const activeView: 'all' | 'disputes' | 'invoices' | 'favorites' =
     initialSubTab === 'disputes'
       ? 'disputes'
@@ -4062,7 +4072,7 @@ export function TransactionHistoryPage({
         {detailsModalPayment && (() => {
           const p = detailsModalPayment;
           const buyerTxid = p.pi_txid ? String(p.pi_txid) : '';
-          const networkEnv = String(p.network_environment || 'TESTNET');
+          const networkEnv = String(p.network_environment || networkCopy.storeEnvironment);
           const buyerExplorerUrl = buildPiBlockExplorerTxUrl(buyerTxid || null, networkEnv);
           const sellerPayoutTxid = p.seller_payout_txid ? String(p.seller_payout_txid) : '';
           const sellerPayoutExplorerUrl = buildPiBlockExplorerTxUrl(sellerPayoutTxid || null, networkEnv);

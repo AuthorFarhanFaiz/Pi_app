@@ -39,7 +39,8 @@ import { SUBSCRIPTION_PLANS } from '../../packages/shared/src/pi-constants';
 import { ApiError, apiRequest, asArray, setCsrfToken, type AuthUser, type PageRoute } from '../lib/api';
 import { formatUserError, formatWebAuthnBrowserError } from '../lib/errors';
 import { formatDateTime, formatInteger, formatPi, humanizeStatus } from '../lib/format';
-import { detectWebAuthnCapabilities, type WebAuthnCapabilities } from '../lib/pi-sdk';
+import { usePublicPiConfig } from '../lib/network';
+import { detectWebAuthnCapabilities, getNetworkCopy, type WebAuthnCapabilities } from '../lib/pi-sdk';
 import { PrivacyMask, PrivacyModeToggle } from '../lib/privacy';
 import {
   downloadAuditCsv,
@@ -132,6 +133,10 @@ export function MerchantDashboardPage({
   idlePolicy?: IdlePolicy;
   initialSection?: string;
 }) {
+  const { publicConfig } = usePublicPiConfig();
+  const networkCopy = getNetworkCopy(publicConfig?.piNetworkMode);
+  const activeStoreEnv = networkCopy.storeEnvironment;
+  const activeEnvLabel = networkCopy.isMainnet ? 'Mainnet' : 'Testnet';
   const [section, setSection] = useState<MerchantSectionId>('overview');
   const [data, setData] = useState<Record<string, unknown> | null>(null);
   const [categories, setCategories] = useState<CategoryItem[]>([]);
@@ -529,11 +534,11 @@ export function MerchantDashboardPage({
           storeName,
           platform: storePlatform,
           storeUrl,
-          environment: 'TESTNET',
+          environment: activeStoreEnv,
         }),
       });
       setStoreName('');
-      setNotice('Storefront connected in Testnet mode.');
+      setNotice(`Storefront connected in ${activeEnvLabel} mode.`);
       await loadDashboard();
     } catch (e) {
       setError(formatUserError(e));
@@ -665,7 +670,7 @@ export function MerchantDashboardPage({
     try {
       const r = await apiRequest<{ apiKey: string }>('/api/v1/merchants/api-keys', {
         method: 'POST',
-        body: JSON.stringify({ label: keyLabel, environment: 'TESTNET' }),
+        body: JSON.stringify({ label: keyLabel, environment: activeStoreEnv }),
       });
       setNewPlaintextKey(r.apiKey);
       await loadDashboard();
@@ -2749,7 +2754,7 @@ export function MerchantDashboardPage({
                         const isFulfilled = String(o.status) === 'FULFILLED';
                         const piPaymentId = o.pi_payment_id ? String(o.pi_payment_id) : '';
                         const piTxid = o.pi_txid ? String(o.pi_txid) : '';
-                        const networkEnv = String(o.network_environment || 'TESTNET');
+                        const networkEnv = String(o.network_environment || activeStoreEnv);
                         const explorerHref = buildPiBlockExplorerTxUrl(piTxid || null, networkEnv);
                         const payStatus = String(o.payment_status || 'UNPAID');
                         const localSettlementStatus = String(o.local_settlement_status || 'NONE');
@@ -2877,7 +2882,7 @@ export function MerchantDashboardPage({
                             const isFulfilled = String(o.status) === 'FULFILLED';
                             const piPaymentId = o.pi_payment_id ? String(o.pi_payment_id) : '';
                             const piTxid = o.pi_txid ? String(o.pi_txid) : '';
-                            const networkEnv = String(o.network_environment || 'TESTNET');
+                            const networkEnv = String(o.network_environment || activeStoreEnv);
                             const explorerHref = buildPiBlockExplorerTxUrl(piTxid || null, networkEnv);
                             const payStatus = String(o.payment_status || 'UNPAID');
                             const localSettlementStatus = String(o.local_settlement_status || 'NONE');
@@ -3056,7 +3061,7 @@ export function MerchantDashboardPage({
                           const spId = String(sp.id);
                           const spOrderRef = String(sp.order_reference || sp.order_id);
                           const spStatus = String(sp.status || 'UNPAID_LEDGER_ACCRUED');
-                          const spNetwork = String(sp.network_environment || 'TESTNET');
+                          const spNetwork = String(sp.network_environment || activeStoreEnv);
                           const payoutTxid = sp.payout_txid ? String(sp.payout_txid) : '';
                           const payoutExplorerHref = buildPiBlockExplorerTxUrl(payoutTxid || null, spNetwork);
                           const canRequestReview = spStatus === 'UNPAID_LEDGER_ACCRUED' || spStatus === 'FAILED';
@@ -3164,7 +3169,7 @@ export function MerchantDashboardPage({
                               <div className="font-mono font-semibold text-ink">
                                 <PrivacyMask>{String(r.order_reference || r.order_id)}</PrivacyMask> ·{' '}
                                 <PrivacyMask>{formatPi(String(r.amountPi || '0'))}</PrivacyMask> ·{' '}
-                                {String(r.network_environment || 'TESTNET')}
+                                {String(r.network_environment || activeStoreEnv)}
                               </div>
                               <div className="text-ink-2">Buyer: {String(r.buyer_email || 'Customer')}</div>
                             </div>
@@ -3474,7 +3479,7 @@ export function MerchantDashboardPage({
                     className={inputClass}
                   />
                 </div>
-                <Button type="submit">Connect Store (Testnet)</Button>
+                <Button type="submit">Connect Store ({activeEnvLabel})</Button>
               </form>
 
               <div className="rounded-lg border border-subtle bg-surface p-6 space-y-3">
@@ -4924,7 +4929,7 @@ export function MerchantDashboardPage({
         {selectedOrderDetail && (() => {
           const o = selectedOrderDetail;
           const buyerTxid = o.pi_txid ? String(o.pi_txid) : '';
-          const networkEnv = String(o.network_environment || 'TESTNET');
+          const networkEnv = String(o.network_environment || activeStoreEnv);
           const buyerExplorerHref = buildPiBlockExplorerTxUrl(buyerTxid || null, networkEnv);
           const sellerPayoutTxid = o.seller_payout_txid ? String(o.seller_payout_txid) : '';
           const sellerPayoutExplorerHref = buildPiBlockExplorerTxUrl(sellerPayoutTxid || null, networkEnv);

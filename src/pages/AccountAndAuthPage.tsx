@@ -41,17 +41,18 @@ import {
   type PageRoute,
 } from '../lib/api';
 import { formatUserError, formatWebAuthnBrowserError } from '../lib/errors';
-import { formatDateTime, humanizeRole } from '../lib/format';
+import { formatDateTime, humanizeNetworkMode, humanizeRole } from '../lib/format';
+import { usePublicPiConfig } from '../lib/network';
 import {
   buildIncompletePaymentHandler,
   detectWebAuthnCapabilities,
   ensurePiSdkInitialized,
   fetchPublicPiConfig,
   flushPendingIncompletePayments,
+  getNetworkCopy,
   getWindowPi,
   isPiBrowserEnvironment,
   waitForWindowPi,
-  type PublicPiConfig,
   type WebAuthnCapabilities,
 } from '../lib/pi-sdk';
 import { PrivacyMask } from '../lib/privacy';
@@ -135,7 +136,8 @@ export function AuthRegisterPage({
   const [busy, setBusy] = useState(false);
 
   // Pi & WebAuthn runtime
-  const [publicConfig, setPublicConfig] = useState<PublicPiConfig | null>(null);
+  const { publicConfig } = usePublicPiConfig();
+  const networkCopy = getNetworkCopy(publicConfig?.piNetworkMode);
   const [hasPiBrowser, setHasPiBrowser] = useState(false);
   const [webauthnCaps, setWebauthnCaps] = useState<WebAuthnCapabilities | null>(null);
   const [biometricBusy, setBiometricBusy] = useState(false);
@@ -199,7 +201,6 @@ export function AuthRegisterPage({
   const [confirmBusy, setConfirmBusy] = useState(false);
 
   useEffect(() => {
-    void fetchPublicPiConfig().then(setPublicConfig);
     setHasPiBrowser(isPiBrowserEnvironment());
     void detectWebAuthnCapabilities().then(setWebauthnCaps);
   }, []);
@@ -584,7 +585,7 @@ export function AuthRegisterPage({
         throw verifyErr;
       }
     } catch (err) {
-      setError(formatWebAuthnBrowserError(err));
+      setError(formatWebAuthnBrowserError(err, publicConfig?.appUrl));
     } finally {
       setBiometricBusy(false);
     }
@@ -1687,7 +1688,7 @@ export function AuthRegisterPage({
       <PageHeader
         eyebrow="Account Access"
         title="Sign In or Create an Account"
-        subtitle="Access the TRADE CONNECT PI Testnet marketplace as a Shopper, Merchant, or Platform Administrator."
+        subtitle={networkCopy.marketplaceAccessSubtitle}
         breadcrumbs={[{ label: 'Home', page: 'home' }, { label: 'Sign In' }]}
       />
 
@@ -1920,6 +1921,12 @@ export function AuthRegisterPage({
             </p>
             <div className="rounded-md border border-subtle bg-surface-alt p-3.5 text-xs space-y-1.5">
               <div className="flex items-center justify-between">
+                <span className="text-ink-muted">Active Network</span>
+                <span className="font-mono font-semibold text-accent">
+                  {publicConfig ? humanizeNetworkMode(publicConfig.piNetworkMode) : 'Checking network...'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
                 <span className="text-ink-muted">Browser Environment</span>
                 <span className="font-mono text-ink">
                   {hasPiBrowser ? 'Pi Browser Detected' : 'Standard Web Browser'}
@@ -2009,7 +2016,7 @@ export function AuthRegisterPage({
             >
               <div className="font-display text-sm font-semibold text-ink">Shopper Account (BUYER)</div>
               <div className="mt-1 text-xs text-ink-2">
-                Browse listings, request merchant quotes, settle via Pi Testnet Sandbox, and export PDF receipts.
+                {networkCopy.buyerAccountDescription}
               </div>
             </button>
             <button

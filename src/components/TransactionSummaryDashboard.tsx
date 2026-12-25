@@ -16,6 +16,8 @@ import { Button, StatusText } from './ui';
 import { PrivacyMask } from '../lib/privacy';
 import { useTheme } from '../lib/theme';
 import { formatDateTime, formatPi, humanizeStatus } from '../lib/format';
+import { usePublicPiConfig } from '../lib/network';
+import { getNetworkCopy } from '../lib/pi-sdk';
 
 export type TimeRangeMode = '7D' | '30D' | '90D' | 'ALL';
 export type GroupByMode = 'NONE' | 'DAILY' | 'WEEKLY' | 'MONTHLY';
@@ -127,6 +129,8 @@ export function TransactionSummaryDashboard({
   activeFiltersSummary,
   onReportGenerated,
 }: TransactionSummaryDashboardProps) {
+  const { publicConfig } = usePublicPiConfig();
+  const networkCopy = getNetworkCopy(publicConfig?.piNetworkMode);
   const { theme } = useTheme();
   const isDark = theme === 'dark';
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'COMPLETED' | 'ACTIVE' | 'REFUNDED_DISPUTED'>('ALL');
@@ -509,7 +513,9 @@ export function TransactionSummaryDashboard({
             {metrics.completionRate.toFixed(1)}%
           </div>
           <div className="mt-1 text-[11px] text-ink-2">
-            Mainnet: {formatPi(metrics.livePi.toFixed(2))} · Sandbox: {formatPi(metrics.sandboxPi.toFixed(2))}
+            {networkCopy.isMainnet && metrics.sandboxPi === 0
+              ? `Mainnet: ${formatPi(metrics.livePi.toFixed(2))}`
+              : `Mainnet: ${formatPi(metrics.livePi.toFixed(2))} · Testnet: ${formatPi(metrics.sandboxPi.toFixed(2))}`}
           </div>
         </div>
       </div>

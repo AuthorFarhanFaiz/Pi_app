@@ -28,6 +28,7 @@ import {
   type AiKnowledgeArticle,
 } from '../lib/ai-assistant';
 import { formatDateTime, humanizeRole } from '../lib/format';
+import { usePublicPiConfig } from '../lib/network';
 
 const LANGUAGE_OPTIONS = [
   { value: 'auto', label: 'Auto (Simple English default)' },
@@ -73,6 +74,8 @@ export function AiAssistantPage({
     loadKnowledgeArticles,
     fetchCitationArticle,
   } = useAiAssistant();
+  const { publicConfig } = usePublicPiConfig();
+  const isMainnet = publicConfig?.piNetworkMode === 'mainnet';
 
   const [input, setInput] = useState('');
   const [mobileHistoryOpen, setMobileHistoryOpen] = useState(false);
@@ -419,7 +422,11 @@ export function AiAssistantPage({
               <Search className="pointer-events-none absolute left-3 top-3.5 h-4 w-4 text-ink-muted" />
               <input
                 aria-label="Search verified knowledge articles"
-                placeholder="Search buyer steps, webhooks, 2FA, fees, Pi Testnet..."
+                placeholder={
+                  isMainnet
+                    ? 'Search buyer steps, webhooks, 2FA, fees, Pi Mainnet...'
+                    : 'Search buyer steps, webhooks, 2FA, fees, Pi Testnet...'
+                }
                 value={kbQuery}
                 onChange={(e) => {
                   setKbQuery(e.target.value);

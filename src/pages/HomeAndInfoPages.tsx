@@ -18,7 +18,8 @@ import { PlanTier } from '../../packages/shared/src/types';
 import { apiRequest, asArray, triggerVerifiedDownload, type PageRoute } from '../lib/api';
 import { formatUserError } from '../lib/errors';
 import { formatInteger, formatPi, humanizeNetworkMode } from '../lib/format';
-import { fetchPublicPiConfig } from '../lib/pi-sdk';
+import { usePublicPiConfig } from '../lib/network';
+import { getNetworkCopy, type PiNetworkMode } from '../lib/pi-sdk';
 import { AlertBanner, Button, PageHeader, StatusText } from '../components/ui';
 import { heroCommerceNetworkImg, woocommerceIntegrationImg } from '../assets/images';
 
@@ -51,6 +52,7 @@ interface PlanItem {
 }
 
 export function HomePage({ onNavigate }: { onNavigate: (p: PageRoute, subTab?: string) => void }) {
+  const { publicConfig } = usePublicPiConfig();
   const [metrics, setMetrics] = useState<PublicMetrics | null>(null);
   const [categories, setCategories] = useState<CategoryItem[]>([]);
   const [health, setHealth] = useState<{ piNetworkMode: string; highValuePaymentsEnabled: boolean } | null>(null);
@@ -127,7 +129,11 @@ export function HomePage({ onNavigate }: { onNavigate: (p: PageRoute, subTab?: s
               <span>
                 Environment:{' '}
                 <span className="font-mono font-medium text-ink">
-                  {health ? humanizeNetworkMode(health.piNetworkMode) : 'Pi Network Testnet'}
+                  {publicConfig
+                    ? humanizeNetworkMode(publicConfig.piNetworkMode)
+                    : health
+                      ? humanizeNetworkMode(health.piNetworkMode)
+                      : 'Pi Network'}
                 </span>
               </span>
               <span aria-hidden="true">·</span>
@@ -461,20 +467,12 @@ export function HowItWorksPage({ onNavigate }: { onNavigate: (p: PageRoute, subT
 }
 
 export function WooCommercePage({ onNavigate }: { onNavigate: (p: PageRoute, subTab?: string) => void }) {
+  const { publicConfig } = usePublicPiConfig();
+  const isMainnet = publicConfig?.piNetworkMode === 'mainnet';
   const [downloadStatus, setDownloadStatus] = useState('');
   const [downloading, setDownloading] = useState(false);
-  const [downloadsReady, setDownloadsReady] = useState<boolean | null>(null);
+  const downloadsReady = publicConfig ? Boolean(publicConfig.downloadsReady) : null;
   const [imgFailed, setImgFailed] = useState(false);
-
-  useEffect(() => {
-    let active = true;
-    void fetchPublicPiConfig().then((cfg) => {
-      if (active) setDownloadsReady(Boolean(cfg.downloadsReady));
-    });
-    return () => {
-      active = false;
-    };
-  }, []);
 
   const handleDownloadPlugin = async () => {
     if (downloadsReady === false) return;
@@ -554,7 +552,11 @@ export function WooCommercePage({ onNavigate }: { onNavigate: (p: PageRoute, sub
             <li>In WordPress Admin, open Plugins &rarr; Add New &rarr; Upload Plugin and activate it.</li>
             <li>Open WooCommerce &rarr; Settings &rarr; Payments &rarr; TRADE CONNECT PI.</li>
             <li>Paste your API Base URL, Store ID, Merchant API Key, and Webhook Secret from your Merchant Portal.</li>
-            <li>Enable Pi Testnet Sandbox mode and run a test order before going live.</li>
+            <li>
+              {isMainnet
+                ? 'Verify store credentials with a small live Pi order or Testnet staging store before full rollout.'
+                : 'Enable Pi Testnet Sandbox mode and run a test order before going live.'}
+            </li>
           </ol>
         </div>
         <div className="rounded-lg border border-subtle bg-surface p-6 space-y-3 shadow-xs">
@@ -572,19 +574,10 @@ export function WooCommercePage({ onNavigate }: { onNavigate: (p: PageRoute, sub
 }
 
 export function ApiDocsPage({ onNavigate }: { onNavigate?: (p: PageRoute, subTab?: string) => void }) {
+  const { publicConfig } = usePublicPiConfig();
   const [copiedId, setCopiedId] = useState('');
   const [downloadStatus, setDownloadStatus] = useState('');
-  const [downloadsReady, setDownloadsReady] = useState<boolean | null>(null);
-
-  useEffect(() => {
-    let active = true;
-    void fetchPublicPiConfig().then((cfg) => {
-      if (active) setDownloadsReady(Boolean(cfg.downloadsReady));
-    });
-    return () => {
-      active = false;
-    };
-  }, []);
+  const downloadsReady = publicConfig ? Boolean(publicConfig.downloadsReady) : null;
 
   const createOrderSnippet = `POST /api/v1/commerce/orders
 Authorization: Bearer ptc_test_your_merchant_key
@@ -965,12 +958,19 @@ export function SecurityAndCompliancePage({ onNavigate }: { onNavigate?: (p: Pag
 }
 
 export function HelpCenterPage({ onNavigate }: { onNavigate: (p: PageRoute, subTab?: string) => void }) {
+  const { publicConfig } = usePublicPiConfig();
+  const isMainnet = publicConfig?.piNetworkMode === 'mainnet';
   const [query, setQuery] = useState('');
   const faqs = [
-    {
-      q: 'How do I test purchases or store checkouts safely before Mainnet?',
-      a: 'This deployment operates exclusively on Pi Network Testnet (PI_NETWORK_MODE=testnet_live). High-value commercial tiers and automated custodial payouts remain disabled (ENABLE_HIGH_VALUE_PAYMENTS=false, ENABLE_CUSTODIAL_A2U_PAYOUTS=false). You can walk through full order creation, Pi Browser Test-Pi payment approval, and verified receipt generation without transferring real Mainnet Pi.',
-    },
+    isMainnet
+      ? {
+          q: 'How do Mainnet purchases and safety safeguards work?',
+          a: 'This deployment operates on Pi Network Mainnet (PI_NETWORK_MODE=mainnet). High-value commercial tiers and automated custodial payouts remain disabled by default (ENABLE_HIGH_VALUE_PAYMENTS=false, ENABLE_CUSTODIAL_A2U_PAYOUTS=false). Purchases require server-side Pi Platform API confirmation and Pi Browser wallet approval.',
+        }
+      : {
+          q: 'How do I test purchases or store checkouts safely before Mainnet?',
+          a: 'This deployment operates on Pi Network Testnet (PI_NETWORK_MODE=testnet_live). High-value commercial tiers and automated custodial payouts remain disabled (ENABLE_HIGH_VALUE_PAYMENTS=false, ENABLE_CUSTODIAL_A2U_PAYOUTS=false). You can walk through full order creation, Pi Browser Test-Pi payment approval, and verified receipt generation without transferring real Mainnet Pi.',
+        },
     {
       q: 'How do password confirmation and Forgot / Reset Password recovery work?',
       a: 'Creating an account, resetting a forgotten password, or updating your password requires entering and confirming the exact same password so typos do not lock you out. On the Sign In page, select "Forgot password?" to receive a time-limited single-use reset code, which also revokes old sessions and clears temporary failed-login locks once used.',
@@ -1020,7 +1020,11 @@ export function HelpCenterPage({ onNavigate }: { onNavigate: (p: PageRoute, subT
         type="search"
         value={query}
         onChange={(e) => setQuery(e.target.value)}
-        placeholder="Search Testnet, passwords, recovery codes, passkeys, Pi linking, WooCommerce..."
+        placeholder={
+          isMainnet
+            ? 'Search Mainnet, passwords, recovery codes, passkeys, Pi linking, WooCommerce...'
+            : 'Search Testnet, passwords, recovery codes, passkeys, Pi linking, WooCommerce...'
+        }
         aria-label="Search help topics"
         className="w-full min-h-[44px] rounded-md border border-strong bg-surface px-4 py-2.5 text-sm text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
       />
@@ -1054,10 +1058,19 @@ export function HelpCenterPage({ onNavigate }: { onNavigate: (p: PageRoute, subT
   );
 }
 
-const privacySections: Array<{ title: string; paragraphs: string[]; bullets?: string[] }> = [
+function getPrivacySections(mode: PiNetworkMode | string | null | undefined): Array<{ title: string; paragraphs: string[]; bullets?: string[] }> {
+  const isMainnet = mode === 'mainnet';
+  const isTestnet = mode === 'testnet_live' || mode === 'testnet_sandbox';
+  const deploymentLine = isMainnet
+    ? 'This Policy applies to the Platform website, account areas, marketplace features, merchant tools, APIs, and integrations that expressly link to it. The active production deployment operates on Pi Network Mainnet (PI_NETWORK_MODE=mainnet). A third-party website, marketplace, wallet, browser, or service may have its own privacy notice and acts under its own terms.'
+    : isTestnet
+      ? 'This Policy applies to the Platform website, account areas, marketplace features, merchant tools, APIs, and integrations that expressly link to it. The active review deployment operates on Pi Network Testnet (PI_NETWORK_MODE=testnet_live). A third-party website, marketplace, wallet, browser, or service may have its own privacy notice and acts under its own terms.'
+      : 'This Policy applies to the Platform website, account areas, marketplace features, merchant tools, APIs, and integrations that expressly link to it on its configured Pi Network environment. A third-party website, marketplace, wallet, browser, or service may have its own privacy notice and acts under its own terms.';
+
+  return [
   { title: '1. Who We Are and Scope', paragraphs: [
     'TRADE CONNECT PI (the “Platform”, “we”, “us” or “our”) is a global commerce and Pi payment-integration service intended to help buyers discover sellers and merchants, and help merchants connect eligible online stores and commerce workflows. This Policy explains how personal information is handled when you visit the Platform, create or use an account, publish or purchase an offering, contact support, connect a store, or interact with a payment or integration feature.',
-    'This Policy applies to the Platform website, account areas, marketplace features, merchant tools, APIs, and integrations that expressly link to it. The active review deployment operates on Pi Network Testnet (PI_NETWORK_MODE=testnet_live). A third-party website, marketplace, wallet, browser, or service may have its own privacy notice and acts under its own terms.'
+    deploymentLine,
   ]},
   { title: '2. Information We Collect', paragraphs: [
     'The information collected depends on the features you use, the choices you make, and the information supplied by other participants or service providers. We aim to collect information relevant to operating, securing, and supporting the requested service.'
@@ -1065,7 +1078,7 @@ const privacySections: Array<{ title: string; paragraphs: string[]; bullets?: st
     'Account and identity details: name, email address, account role, salted PBKDF2-SHA256 / scrypt password hashes (never plain passwords), single-use password reset token hashes, encrypted (AES-256-GCM) Two-Factor Authentication TOTP secrets, salted cryptographic hashes of single-use 2FA recovery codes, and registered WebAuthn device passkey public keys/credential IDs.',
     'Business and merchant details: business or trading name, country or region, entity type, website, support contact, storefront details, KYB verification submissions, and merchant configuration.',
     'Commerce information: product or service listings, descriptions, prices, stock or availability details, purchase requests, quotes, orders, invoices, delivery or fulfilment updates, reviews, refund requests, and dispute evidence.',
-    'Pi and payment information: Pi username or UID and public wallet address linked via authorized Pi OAuth (username and wallet_address scopes) or official Pi Browser SDK authentication, payment identifier, amount, Testnet/network label, transaction identifier, payment status, timestamps, and verification or reconciliation records.',
+    'Pi and payment information: Pi username or UID and public wallet address linked via authorized Pi OAuth (username and wallet_address scopes) or official Pi Browser SDK authentication, payment identifier, amount, active Pi network label (Mainnet or Testnet), transaction identifier, payment status, timestamps, and verification or reconciliation records.',
     'Technical and security information: IP address, device and browser characteristics, operating system, approximate region derived from network information, access timestamps, session identifiers, active session records, authentication events, failed-attempt counters, and security audit logs.',
     'Integration information: store URL, plugin or API configuration, webhook endpoint and delivery metadata, API-key identifiers or cryptographic hashes, and records needed to connect and secure an integration. Secret API credentials should not be submitted except through an expressly designated secure credential field.',
     'Support and communications: the contents of messages, attachments, feedback, and correspondence you choose to send to us.'
@@ -1080,7 +1093,9 @@ const privacySections: Array<{ title: string; paragraphs: string[]; bullets?: st
     'create, authenticate, recover, and secure buyer and merchant accounts (including password confirmation, password reset tokens, 2FA verification, single-use recovery codes, and WebAuthn passkeys);',
     'allow users to link or unlink a Pi Network identity safely while preventing accidental lockout;',
     'display listings, facilitate buyer-seller discovery, route purchase requests and quotes, and manage orders;',
-    'initiate, verify, reconcile, record, and support authorized Pi Testnet or future network payment workflows;',
+    isMainnet
+      ? 'initiate, verify, reconcile, record, and support authorized Pi Mainnet payment workflows;'
+      : 'initiate, verify, reconcile, record, and support authorized Pi Testnet or Mainnet payment workflows;',
     'support merchant onboarding and verification, risk review, fraud prevention, abuse detection, and platform integrity;',
     'operate APIs, plugins, webhooks, receipts, invoices, subscriptions, and connected-store functions that are available to you;',
     'respond to support requests, investigate disputes, enforce Platform rules, and communicate material service or security notices;',
@@ -1093,7 +1108,9 @@ const privacySections: Array<{ title: string; paragraphs: string[]; bullets?: st
   { title: '6. Pi Network, Wallets and Blockchain', paragraphs: [
     'The Platform interacts with Pi Network services, Pi OAuth (using strictly identity scopes username and wallet_address), and the Pi Browser SDK (where payment permissions are explicitly confirmed inside Pi Browser). We separate OAuth identity linking from in-browser payment signing.',
     'A blockchain transaction may be publicly visible, persistent, and difficult or impossible to alter or erase. If a transaction identifier or public wallet address is associated with your order, that information may be used to verify or explain the transaction. We cannot delete or modify information stored on a public blockchain, and blockchain data may be accessible to independent network participants.',
-    'A payment shown as submitted, approved, pending, completed, failed, or refunded in the Platform is subject to the actual payment protocol and verification records. On Pi Network Testnet, transactions use Test-Pi with zero Mainnet monetary value.'
+    isMainnet
+      ? 'A payment shown as submitted, approved, pending, completed, failed, or refunded in the Platform is subject to the actual Pi Mainnet payment protocol and server-side verification records.'
+      : 'A payment shown as submitted, approved, pending, completed, failed, or refunded in the Platform is subject to the actual payment protocol and verification records. On Pi Network Testnet, transactions use Test-Pi with zero Mainnet monetary value.'
   ]},
   { title: '7. Cookies, Local Storage and Similar Technologies', paragraphs: [
     'The Platform uses strictly necessary HttpOnly session cookies, CSRF security tokens, and minimal browser storage keys to keep you signed in securely and preserve essential preferences: localStorage keys for appearance theme (ptc_theme — Light Paper default or Dark Obsidian), amount-masking preference (ptc_privacy_mode), inactivity timeout synchronization and warnings (ptc_last_activity_ts, ptc_idle_timeout_override_sec, ptc_idle_logout_ts), and dismissed onboarding banners (ptc_guide_dismissed_*), plus tab-scoped sessionStorage keys for embedded WebView session continuity (ptc_wv_session_v1), active checkout recovery (ptc_active_checkout_order), and temporary AI assistant conversation state (ptc_ai_session_v1:*).',
@@ -1139,9 +1156,19 @@ const privacySections: Array<{ title: string; paragraphs: string[]; bullets?: st
     'For privacy questions, access or correction requests, deletion requests, or concerns about the handling of personal information, contact us at author.farhanfaiz@gmail.com. Include “Privacy Request” in the subject and describe the request and the account email associated with it. Do not send passwords, wallet passphrases, private keys, or recovery phrases.',
     'We may ask for reasonable information to verify your identity and will respond within the period required by applicable law. If you are not satisfied, you may have the right to contact your local data-protection or consumer-protection authority.'
   ]}
-];
+  ];
+}
 
-const termsSections: Array<{ title: string; paragraphs: string[]; bullets?: string[] }> = [
+function getTermsSections(mode: PiNetworkMode | string | null | undefined): Array<{ title: string; paragraphs: string[]; bullets?: string[] }> {
+  const isMainnet = mode === 'mainnet';
+  const networkBoundaryTitle = isMainnet
+    ? '8. Pi Network Mainnet Boundaries, Payments & Finality'
+    : '8. Pi Network Testnet Boundaries, Payments & Finality';
+  const networkBoundaryPara = isMainnet
+    ? 'This deployment operates on Pi Network Mainnet (PI_NETWORK_MODE=mainnet). High-value commercial payment tiers (ENABLE_HIGH_VALUE_PAYMENTS=false) and automated platform App-to-User custodial payouts (ENABLE_CUSTODIAL_A2U_PAYOUTS=false) remain disabled by default until explicit KYB and compliance sign-off.'
+    : 'This deployment operates strictly on Pi Network Testnet (PI_NETWORK_MODE=testnet_live). High-value commercial payment tiers (ENABLE_HIGH_VALUE_PAYMENTS=false) and automated platform App-to-User custodial payouts (ENABLE_CUSTODIAL_A2U_PAYOUTS=false) remain disabled. Test-Pi transactions have zero Mainnet monetary or exchange value and must never be represented as Mainnet settlement.';
+
+  return [
   { title: '1. Agreement and Acceptance', paragraphs: [
     'These Terms of Use (“Terms”) govern access to and use of TRADE CONNECT PI (the “Platform”, “we”, “us” or “our”), including its website, marketplace, account services, merchant tools, APIs, plugins, and Pi payment-related features. By accessing or using the Platform, creating an account, connecting a store, publishing an offering, or placing an order, you agree to these Terms and the Privacy Policy.',
     'If you use the Platform for a company or other organization, you represent that you are authorized to bind that organization. If you do not agree, do not access or use the Platform.'
@@ -1173,8 +1200,8 @@ const termsSections: Array<{ title: string; paragraphs: string[]; bullets?: stri
     'Never disclose your Pi passphrase, seed phrase, or private keys. TRADE CONNECT PI does not need those secrets to verify a transaction. You are responsible for confirming the recipient, amount, network, and transaction details shown in your wallet before authorizing a payment.',
     'A Pi username, public wallet address, or account link is not proof that a user owns a particular off-platform identity, business, or asset unless an applicable verification process expressly establishes that fact.'
   ]},
-  { title: '8. Pi Network Testnet Boundaries, Payments & Finality', paragraphs: [
-    'This deployment operates strictly on Pi Network Testnet (PI_NETWORK_MODE=testnet_live). High-value commercial payment tiers (ENABLE_HIGH_VALUE_PAYMENTS=false) and automated platform App-to-User custodial payouts (ENABLE_CUSTODIAL_A2U_PAYOUTS=false) remain disabled. Test-Pi transactions have zero Mainnet monetary or exchange value and must never be represented as Mainnet settlement.',
+  { title: networkBoundaryTitle, paragraphs: [
+    networkBoundaryPara,
     'An order is recognized as paid only after server-side validation confirms matching totals and transaction status against backend rules and Pi Network APIs. Network congestion, outages, wallet issues, incorrect details, or third-party service failures may delay or prevent processing.',
     'Blockchain transactions may be irreversible or practically irreversible once confirmed on a live network. A Platform refund record, merchant promise, or dispute decision does not itself reverse an on-chain transfer.'
   ]},
@@ -1244,7 +1271,8 @@ const termsSections: Array<{ title: string; paragraphs: string[]; bullets?: stri
     'If any provision is found unenforceable, it will be modified to the minimum extent necessary or severed, and the remaining provisions will continue to apply. Our failure to enforce a provision is not a waiver. You may not transfer your rights or obligations without our prior written consent; we may transfer our rights and obligations as part of a lawful business reorganization or transfer, subject to applicable law. These Terms and the Privacy Policy form the agreement concerning your use of the Platform, together with any additional terms expressly presented for a particular feature.',
     'For questions, notices, or complaints about these Terms, contact author.farhanfaiz@gmail.com. Do not send passwords, Pi wallet passphrases, private keys, or recovery phrases.'
   ]}
-];
+  ];
+}
 
 export function LegalPage({
   mode,
@@ -1253,8 +1281,11 @@ export function LegalPage({
   mode: 'privacy' | 'terms';
   onNavigate?: (p: PageRoute, subTab?: string) => void;
 }) {
+  const { publicConfig } = usePublicPiConfig();
   const isPrivacy = mode === 'privacy';
-  const sections = isPrivacy ? privacySections : termsSections;
+  const sections = isPrivacy
+    ? getPrivacySections(publicConfig?.piNetworkMode)
+    : getTermsSections(publicConfig?.piNetworkMode);
   return (
     <div className="mx-auto max-w-4xl space-y-7 px-4 sm:px-6 py-10 sm:py-14">
       <PageHeader
@@ -1309,6 +1340,8 @@ export function LegalPage({
 }
 
 export function ContactSupportPage({ onNavigate }: { onNavigate?: (p: PageRoute, subTab?: string) => void }) {
+  const { publicConfig } = usePublicPiConfig();
+  const networkCopy = getNetworkCopy(publicConfig?.piNetworkMode);
   const [prepared, setPrepared] = useState(false);
   const [copied, setCopied] = useState(false);
   const [name, setName] = useState('');
@@ -1323,7 +1356,7 @@ export function ContactSupportPage({ onNavigate }: { onNavigate?: (p: PageRoute,
     `Name: ${name.trim()}`,
     `Reply-To Email: ${email.trim()}`,
     `Topic: ${topic}`,
-    `Environment: Pi Network Testnet`,
+    `Environment: ${networkCopy.networkShortLabel}`,
     '',
     'Message:',
     message.trim(),
@@ -1365,8 +1398,8 @@ export function ContactSupportPage({ onNavigate }: { onNavigate?: (p: PageRoute,
 
       <AlertBanner
         variant="info"
-        title="Direct Email & In-App Dispute Channels on Testnet"
-        message={`Automated server-side support email ticketing is not active on this Testnet deployment. Use this builder to prepare a pre-filled email to ${supportRecipient}, or submit tracked order disputes directly inside My Orders & Receipts.`}
+        title={`Direct Email & In-App Dispute Channels (${networkCopy.storeEnvironmentLabel})`}
+        message={`Automated server-side support email ticketing is not active on this deployment (${networkCopy.networkShortLabel}). Use this builder to prepare a pre-filled email to ${supportRecipient}, or submit tracked order disputes directly inside My Orders & Receipts.`}
       />
 
       {formError && <AlertBanner variant="error" message={formError} onDismiss={() => setFormError('')} />}

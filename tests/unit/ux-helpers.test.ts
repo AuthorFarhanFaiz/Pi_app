@@ -16,8 +16,10 @@ import {
   clearPendingIncompletePayments,
   detectWebAuthnCapabilities,
   flushPendingIncompletePayments,
+  getNetworkCopy,
   getPendingIncompletePayments,
   isPiBrowserEnvironment,
+  resolveFallbackPublicConfig,
 } from '../../src/lib/pi-sdk.ts';
 import {
   applyThemeToDocument,
@@ -244,5 +246,96 @@ describe('UX Formatting, Error Translation, Theme & Friendly Route Aliases', () 
     expect(fetchCalls[1].method).toBe('POST');
     expect(fetchCalls[1].body).toContain('tx_pre_login_abc');
     expect(getPendingIncompletePayments()).toEqual([]);
+  });
+
+  it('derives dynamic UI copy for Mainnet, Testnet Live, Testnet Sandbox, and loading states', () => {
+    const mainnetCopy = getNetworkCopy('mainnet');
+    expect(mainnetCopy.isMainnet).toBe(true);
+    expect(mainnetCopy.isTestnet).toBe(false);
+    expect(mainnetCopy.isSandbox).toBe(false);
+    expect(mainnetCopy.networkShortLabel).toBe('Pi Network Mainnet');
+    expect(mainnetCopy.marketplaceAccessSubtitle).toContain('Mainnet marketplace');
+    expect(mainnetCopy.marketplaceAccessSubtitle).not.toContain('Testnet');
+    expect(mainnetCopy.buyerAccountDescription).toContain('pay with Pi Mainnet');
+    expect(mainnetCopy.footerNetworkLine).toContain('Pi Network Mainnet');
+    expect(mainnetCopy.storeEnvironment).toBe('MAINNET');
+    expect(mainnetCopy.storeEnvironmentLabel).toBe('Mainnet');
+
+    const testnetLiveCopy = getNetworkCopy('testnet_live');
+    expect(testnetLiveCopy.isMainnet).toBe(false);
+    expect(testnetLiveCopy.isTestnet).toBe(true);
+    expect(testnetLiveCopy.isSandbox).toBe(false);
+    expect(testnetLiveCopy.marketplaceAccessSubtitle).toContain('Testnet marketplace');
+    expect(testnetLiveCopy.buyerAccountDescription).toContain('settle via Pi Testnet');
+    expect(testnetLiveCopy.buyerAccountDescription).not.toContain('Sandbox');
+    expect(testnetLiveCopy.footerNetworkLine).toContain('Pi Network Testnet');
+    expect(testnetLiveCopy.storeEnvironment).toBe('TESTNET');
+
+    const sandboxCopy = getNetworkCopy('testnet_sandbox');
+    expect(sandboxCopy.isMainnet).toBe(false);
+    expect(sandboxCopy.isTestnet).toBe(true);
+    expect(sandboxCopy.isSandbox).toBe(true);
+    expect(sandboxCopy.buyerAccountDescription).toContain('Pi Testnet Sandbox');
+    expect(sandboxCopy.storeEnvironment).toBe('TESTNET');
+
+    const neutralCopy = getNetworkCopy(null);
+    expect(neutralCopy.isMainnet).toBe(false);
+    expect(neutralCopy.isTestnet).toBe(false);
+    expect(neutralCopy.marketplaceAccessSubtitle).not.toContain('Testnet');
+    expect(neutralCopy.footerNetworkLine).not.toContain('Testnet');
+  });
+
+  it('fails closed to Mainnet config on Mainnet hostnames when public config fetch falls back', () => {
+    (globalThis as { window?: unknown }).window = {
+      location: {
+        origin: 'https://pi-trade-connect.site',
+        hostname: 'pi-trade-connect.site',
+      },
+    };
+    const mainnetFallback = resolveFallbackPublicConfig();
+    expect(mainnetFallback.piNetworkMode).toBe('mainnet');
+    expect(mainnetFallback.piSdkSandboxMode).toBe(false);
+    expect(mainnetFallback.sandboxHarnessActive).toBe(false);
+    expect(mainnetFallback.piOauthCallbackUrl).toBe('https://pi-trade-connect.site/signin/callback');
+
+    (globalThis as { window?: unknown }).window = {
+      location: {
+        origin: 'https://pi-app-mainnet.example.workers.dev',
+        hostname: 'pi-app-mainnet.example.workers.dev',
+      },
+    };
+    const workersMainnetFallback = resolveFallbackPublicConfig();
+    expect(workersMainnetFallback.piNetworkMode).toBe('mainnet');
+    expect(workersMainnetFallback.piSdkSandboxMode).toBe(false);
+    expect(workersMainnetFallback.sandboxHarnessActive).toBe(false);
+
+    (globalThis as { window?: unknown }).window = {
+      location: {
+        origin: 'https://testnet.pi-trade-connect.site',
+        hostname: 'testnet.pi-trade-connect.site',
+      },
+    };
+    const testnetFallback = resolveFallbackPublicConfig();
+    expect(testnetFallback.piNetworkMode).toBe('testnet_live');
+    expect(testnetFallback.piSdkSandboxMode).toBe(true);
+    expect(testnetFallback.sandboxHarnessActive).toBe(false);
+
+    (globalThis as { window?: unknown }).window = {
+      location: {
+        origin: 'http://localhost:3000',
+        hostname: 'localhost',
+      },
+    };
+    const localFallback = resolveFallbackPublicConfig();
+    expect(localFallback.piNetworkMode).toBe('testnet_sandbox');
+    expect(localFallback.piSdkSandboxMode).toBe(true);
+    expect(localFallback.sandboxHarnessActive).toBe(true);
+
+    const mainnetSecurityMsg = formatWebAuthnBrowserError(
+      { name: 'SecurityError' },
+      'https://pi-trade-connect.site'
+    );
+    expect(mainnetSecurityMsg).toContain('https://pi-trade-connect.site');
+    expect(mainnetSecurityMsg).not.toContain('testnet.pi-trade-connect.site');
   });
 });

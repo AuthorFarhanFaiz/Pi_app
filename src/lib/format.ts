@@ -131,6 +131,6 @@ export function humanizeNetworkMode(mode: unknown): string {
     case 'mainnet':
       return 'Pi Mainnet (Production)';
     default:
-      return String(mode || 'Pi Testnet');
+      return String(mode || 'Pi Network');
   }
 }

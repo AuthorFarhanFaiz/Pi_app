@@ -181,9 +181,16 @@ const ERROR_GUIDANCE: Record<string, string> = {
     'Completed A2U payouts have finalized on the Testnet ledger and cannot be cancelled.',
 };
 
-export function formatWebAuthnBrowserError(err: unknown): string {
+export function formatWebAuthnBrowserError(err: unknown, originHint?: string): string {
   const name = err && typeof err === 'object' && 'name' in err ? String((err as { name?: unknown }).name) : '';
   const raw = err instanceof Error ? err.message : '';
+  const runtimeOrigin =
+    originHint ||
+    (typeof window !== 'undefined' &&
+    window.location?.origin &&
+    !window.location.hostname.startsWith('testnet.')
+      ? window.location.origin
+      : 'https://testnet.pi-trade-connect.site');
 
   if (name === 'NotAllowedError') {
     return 'Passkey prompt was cancelled or timed out by your browser/device. Try again or sign in with your email and password.';
@@ -192,7 +199,7 @@ export function formatWebAuthnBrowserError(err: unknown): string {
     return 'This browser or WebView does not support WebAuthn passkeys ("This Browser Can\'t support this"). Open in Chrome/Safari or use Email + Password sign-in.';
   }
   if (name === 'SecurityError') {
-    return 'Passkeys cannot run on this origin or insecure context. Open https://testnet.pi-trade-connect.site or use Email + Password sign-in.';
+    return `Passkeys cannot run on this origin or insecure context. Open ${runtimeOrigin} or use Email + Password sign-in.`;
   }
   if (name === 'InvalidStateError') {
     return 'This device already has a matching passkey registered for this account.';

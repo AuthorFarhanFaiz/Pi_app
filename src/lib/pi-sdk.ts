@@ -45,28 +45,117 @@ export interface PiSdkInstance {
   ) => Promise<void>;
 }
 
-const DEFAULT_PUBLIC_CONFIG: PublicPiConfig = {
-  version: '1.0.1',
-  appUrl: typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000',
-  piAppId: '',
-  piOauthClientId: '',
-  piOauthConfigured: false,
-  piOauthReady: false,
-  piOauthCallbackUrl: typeof window !== 'undefined' ? `${window.location.origin}/signin/callback` : 'http://localhost:3000/signin/callback',
-  piNetworkMode: 'testnet_sandbox',
-  piSdkSandboxMode: true,
-  sandboxHarnessActive: true,
-  piCredentialsConfigured: {
-    appId: false,
-    serverApiKey: false,
-    oauthClientId: false,
-  },
-  highValuePaymentsEnabled: false,
-  custodialA2uPayoutsEnabled: false,
-  downloadsReady: false,
-  emailDeliveryConfigured: false,
-  aiProviderConfigured: false,
-};
+export interface NetworkCopy {
+  mode: PiNetworkMode | null;
+  isMainnet: boolean;
+  isTestnet: boolean;
+  isSandbox: boolean;
+  networkShortLabel: string;
+  marketplaceAccessSubtitle: string;
+  buyerAccountDescription: string;
+  footerNetworkLine: string;
+  storeEnvironment: 'MAINNET' | 'TESTNET';
+  storeEnvironmentLabel: string;
+}
+
+export function getNetworkCopy(mode: PiNetworkMode | string | null | undefined): NetworkCopy {
+  const normalized =
+    mode === 'mainnet' || mode === 'testnet_live' || mode === 'testnet_sandbox' ? mode : null;
+  const isMainnet = normalized === 'mainnet';
+  const isSandbox = normalized === 'testnet_sandbox';
+  const isTestnet = normalized === 'testnet_live' || isSandbox;
+
+  if (isMainnet) {
+    return {
+      mode: 'mainnet',
+      isMainnet: true,
+      isTestnet: false,
+      isSandbox: false,
+      networkShortLabel: 'Pi Network Mainnet',
+      marketplaceAccessSubtitle:
+        'Access the TRADE CONNECT PI Mainnet marketplace as a Shopper, Merchant, or Platform Administrator.',
+      buyerAccountDescription:
+        'Browse listings, request merchant quotes, pay with Pi Mainnet, and export PDF receipts.',
+      footerNetworkLine: 'Pi Network Mainnet · Non-custodial commerce infrastructure.',
+      storeEnvironment: 'MAINNET',
+      storeEnvironmentLabel: 'Mainnet',
+    };
+  }
+
+  if (isTestnet) {
+    return {
+      mode: normalized,
+      isMainnet: false,
+      isTestnet: true,
+      isSandbox,
+      networkShortLabel: isSandbox ? 'Pi Network Testnet (Sandbox)' : 'Pi Network Testnet',
+      marketplaceAccessSubtitle:
+        'Access the TRADE CONNECT PI Testnet marketplace as a Shopper, Merchant, or Platform Administrator.',
+      buyerAccountDescription: isSandbox
+        ? 'Browse listings, request merchant quotes, settle via Pi Testnet Sandbox, and export PDF receipts.'
+        : 'Browse listings, request merchant quotes, settle via Pi Testnet, and export PDF receipts.',
+      footerNetworkLine: 'Pi Network Testnet · Non-custodial commerce infrastructure.',
+      storeEnvironment: 'TESTNET',
+      storeEnvironmentLabel: 'Testnet',
+    };
+  }
+
+  return {
+    mode: null,
+    isMainnet: false,
+    isTestnet: false,
+    isSandbox: false,
+    networkShortLabel: 'Pi Network',
+    marketplaceAccessSubtitle:
+      'Access the TRADE CONNECT PI marketplace as a Shopper, Merchant, or Platform Administrator.',
+    buyerAccountDescription:
+      'Browse listings, request merchant quotes, pay with Pi Browser, and export PDF receipts.',
+    footerNetworkLine: 'Pi Network · Non-custodial commerce infrastructure.',
+    storeEnvironment: 'TESTNET',
+    storeEnvironmentLabel: 'Environment',
+  };
+}
+
+export function resolveFallbackPublicConfig(): PublicPiConfig {
+  const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
+  const hostname = typeof window !== 'undefined' ? window.location.hostname.toLowerCase() : '';
+  const isMainnetHost =
+    hostname === 'pi-trade-connect.site' ||
+    hostname === 'www.pi-trade-connect.site' ||
+    /^pi-app-mainnet\.[a-z0-9-]+\.workers\.dev$/.test(hostname);
+  const isTestnetHost =
+    hostname === 'testnet.pi-trade-connect.site' ||
+    /^pi-app\.[a-z0-9-]+\.workers\.dev$/.test(hostname);
+
+  const piNetworkMode: PiNetworkMode = isMainnetHost
+    ? 'mainnet'
+    : isTestnetHost
+      ? 'testnet_live'
+      : 'testnet_sandbox';
+
+  return {
+    version: '1.0.1',
+    appUrl: origin,
+    piAppId: '',
+    piOauthClientId: '',
+    piOauthConfigured: false,
+    piOauthReady: false,
+    piOauthCallbackUrl: `${origin}/signin/callback`,
+    piNetworkMode,
+    piSdkSandboxMode: !isMainnetHost,
+    sandboxHarnessActive: !isMainnetHost && !isTestnetHost,
+    piCredentialsConfigured: {
+      appId: false,
+      serverApiKey: false,
+      oauthClientId: false,
+    },
+    highValuePaymentsEnabled: false,
+    custodialA2uPayoutsEnabled: false,
+    downloadsReady: false,
+    emailDeliveryConfigured: false,
+    aiProviderConfigured: false,
+  };
+}
 
 let lastInitKey = '';
 
@@ -74,7 +163,7 @@ export async function fetchPublicPiConfig(): Promise<PublicPiConfig> {
   try {
     return await apiRequest<PublicPiConfig>('/api/v1/config/public');
   } catch {
-    return DEFAULT_PUBLIC_CONFIG;
+    return resolveFallbackPublicConfig();
   }
 }
 

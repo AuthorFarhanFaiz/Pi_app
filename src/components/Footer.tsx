@@ -1,10 +1,14 @@
 import type { PageRoute } from '../lib/api';
+import { usePublicPiConfig } from '../lib/network';
+import { getNetworkCopy } from '../lib/pi-sdk';
 
 interface FooterProps {
   onNavigate: (page: PageRoute, subTab?: string) => void;
 }
 
 export function Footer({ onNavigate }: FooterProps) {
+  const { publicConfig } = usePublicPiConfig();
+  const networkCopy = getNetworkCopy(publicConfig?.piNetworkMode);
   const linkClass =
     'text-sm text-ink-muted hover:text-ink transition-colors text-left cursor-pointer py-0.5';
 
@@ -63,7 +67,7 @@ export function Footer({ onNavigate }: FooterProps) {
 
         <div className="mt-12 flex flex-col gap-3 border-t border-subtle pt-8 text-xs text-ink-muted sm:flex-row sm:items-center sm:justify-between">
           <span>TRADE CONNECT PI · Apache-2.0 Open Architecture</span>
-          <span>Pi Network Testnet · Non-custodial commerce infrastructure.</span>
+          <span>{networkCopy.footerNetworkLine}</span>
         </div>
       </div>
     </footer>

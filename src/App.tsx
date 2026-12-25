@@ -17,6 +17,7 @@ import {
 } from './lib/api';
 import { AiAssistantProvider } from './lib/ai-assistant';
 import { CartProvider, type CartCheckoutOrderResult } from './lib/cart';
+import { PublicPiConfigProvider } from './lib/network';
 import { PrivacyProvider } from './lib/privacy';
 import { ThemeProvider } from './lib/theme';
 import { getRouteTitle, parsePathToRoute, routeToPath } from './lib/router';
@@ -279,8 +280,9 @@ export default function App() {
 
   return (
     <ThemeProvider>
-      <PrivacyProvider>
-        <CartProvider userId={user?.id}>
+      <PublicPiConfigProvider>
+        <PrivacyProvider>
+          <CartProvider userId={user?.id}>
           <AiAssistantProvider user={user} currentPage={currentPage}>
             <div className="flex min-h-screen flex-col bg-canvas text-ink">
               <Navbar currentPage={currentPage} onNavigate={navigate} user={user} />
@@ -432,6 +434,7 @@ export default function App() {
           </AiAssistantProvider>
         </CartProvider>
       </PrivacyProvider>
+      </PublicPiConfigProvider>
     </ThemeProvider>
   );
 }
