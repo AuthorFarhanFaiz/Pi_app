@@ -281,6 +281,7 @@ export function AuthRegisterPage({
         csrfToken: string;
         webviewSessionToken?: string;
         nextStep?: string;
+        verificationEmailSent?: boolean;
       }>('/api/v1/auth/register', {
         method: 'POST',
         body: JSON.stringify({
