@@ -211,6 +211,31 @@ export function AuthRegisterPage({
     }
   }, [initialTab]);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const verificationToken = params.get('verifyEmail');
+    const resetToken = params.get('resetPassword');
+    if (!verificationToken && !resetToken) return;
+
+    window.history.replaceState(null, '', window.location.pathname);
+    if (verificationToken) {
+      void apiRequest<{ verified: boolean }>('/api/v1/auth/verify-email', {
+        method: 'POST',
+        body: JSON.stringify({ token: verificationToken }),
+      }).then(() => {
+        setMessage('Your email address has been verified. You can continue using your account.');
+      }).catch((err) => {
+        setError(formatUserError(err));
+      });
+    }
+    if (resetToken) {
+      setResetTokenInput(resetToken);
+      setForgotOpen(true);
+      setForgotSentMsg('Reset link confirmed. Choose a new password below.');
+    }
+  }, []);
+
   const refreshMe = useCallback(async () => {
     const me = await apiRequest<{ user: AuthUser | null; csrfToken?: string }>('/api/v1/auth/me');
     if (me.csrfToken) setCsrfToken(me.csrfToken);
@@ -274,7 +299,7 @@ export function AuthRegisterPage({
       if (res.webviewSessionToken) setWebViewSessionToken(res.webviewSessionToken);
       setCsrfToken(res.csrfToken);
       onAuthChange(res.user);
-      setMessage('Account created. Signing you in...');
+      setMessage(res.verificationEmailSent ? 'Account created. Check your inbox for the verification link.' : 'Account created. Verification email could not be sent yet; please contact support.');
       if (res.user.role === 'MERCHANT') {
         onNavigate('merchant-dashboard');
       } else {
@@ -349,16 +374,12 @@ export function AuthRegisterPage({
       const res = await apiRequest<{
         requested: boolean;
         message: string;
-        resetTokenPreview?: string;
         emailDeliveryConfigured?: boolean;
       }>('/api/v1/auth/forgot-password', {
         method: 'POST',
         body: JSON.stringify({ email: forgotEmail.trim() }),
       });
-      if (res.resetTokenPreview) {
-        setForgotSentMsg(`${res.message} Sandbox preview reset code populated below.`);
-        setResetTokenInput(res.resetTokenPreview);
-      } else if (res.emailDeliveryConfigured === false) {
+      if (res.emailDeliveryConfigured === false) {
         setForgotEmailUnavailable(true);
         setForgotSentMsg(
           'Outbound password-reset email delivery is currently unavailable on this server (no email was sent). Use a recovery code, passkey, or contact administrator support if you do not have your reset token.'
