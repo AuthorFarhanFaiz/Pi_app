@@ -342,7 +342,7 @@ export async function buildPublicClientConfig(
     highValuePaymentsEnabled,
     custodialA2uPayoutsEnabled,
     downloadsReady: Boolean(env?.STORAGE_BUCKET),
-    emailDeliveryConfigured: false,
+    emailDeliveryConfigured: Boolean(env?.RESEND_API_KEY?.trim() && env?.EMAIL_FROM?.trim()),
     aiProviderConfigured,
     runtimeArchitecture: 'cloudflare-workers-hono-d1',
   };
