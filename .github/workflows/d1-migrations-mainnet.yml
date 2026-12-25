@@ -25,7 +25,7 @@ jobs:
     name: Verify Mainnet Migration Readiness
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    if: ${{ github.event.inputs.confirm_mainnet_migration == 'MIGRATE_MAINNET_PI_TRADE_CONNECT_DB' && github.event.inputs.confirm_mainnet_readiness == true }}
+    if: ${{ github.event.inputs.confirm_mainnet_migration == 'MIGRATE_MAINNET_PI_TRADE_CONNECT_DB' && github.event.inputs.confirm_mainnet_readiness == 'true' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
