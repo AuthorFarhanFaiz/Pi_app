@@ -231,12 +231,15 @@ describe('Auth Confirmation, Password Reset, AES-GCM 2FA/Recovery, WebAuthn Pass
     env.RESEND_API_KEY = 'test_resend_key';
     env.EMAIL_FROM = 'TRADE CONNECT PI <no-reply@pi-trade-connect.site>';
     let resetTokenFromEmail = '';
+    let verificationTokenFromEmail = '';
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
       if (String(input) === 'https://api.resend.com/emails') {
         const payload = JSON.parse(String(init?.body)) as { text: string };
         const resetLink = payload.text.match(/https:\/\/\S+/);
         if (resetLink) {
-          resetTokenFromEmail = new URL(resetLink[0]).searchParams.get('resetPassword') || '';
+          const emailUrl = new URL(resetLink[0]);
+          resetTokenFromEmail = emailUrl.searchParams.get('resetPassword') || resetTokenFromEmail;
+          verificationTokenFromEmail = emailUrl.searchParams.get('verifyEmail') || verificationTokenFromEmail;
         }
         return new Response(JSON.stringify({ id: 'test_email_delivery' }), { status: 200 });
       }
@@ -285,7 +288,14 @@ describe('Auth Confirmation, Password Reset, AES-GCM 2FA/Recovery, WebAuthn Pass
       });
       expect(unverifiedLogin.status).toBe(403);
       expect(((await unverifiedLogin.json()) as { error: string }).error).toBe('EMAIL_NOT_VERIFIED');
-      sqlite.prepare('UPDATE users SET email_verified = 1 WHERE id = ?').run(userId);
+      expect(verificationTokenFromEmail).toBeTruthy();
+      const verifiedEmail = await call('/api/v1/auth/verify-email', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: verificationTokenFromEmail }),
+      });
+      expect(verifiedEmail.status).toBe(200);
+      expect(((await verifiedEmail.json()) as { verified: boolean }).verified).toBe(true);
       const initialLogin = await call('/api/v1/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
