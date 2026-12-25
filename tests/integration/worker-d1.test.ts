@@ -389,7 +389,7 @@ describe('Cloudflare Workers + Hono + D1 Full-Stack Suite', () => {
           headers: {
             'Content-Type': 'application/json',
             Cookie: merchCookie,
-            'X-CSRF-Token': merchRegData.csrfToken,
+            'X-CSRF-Token': merchLoginData.csrfToken,
           },
           body: JSON.stringify({ code: totpCode }),
         }),
@@ -405,7 +405,7 @@ describe('Cloudflare Workers + Hono + D1 Full-Stack Suite', () => {
           headers: {
             'Content-Type': 'application/json',
             Cookie: merchCookie,
-            'X-CSRF-Token': merchRegData.csrfToken,
+            'X-CSRF-Token': merchLoginData.csrfToken,
           },
           body: JSON.stringify({ label: 'WooCommerce Key', environment: 'TESTNET' }),
         }),
@@ -422,7 +422,7 @@ describe('Cloudflare Workers + Hono + D1 Full-Stack Suite', () => {
           headers: {
             'Content-Type': 'application/json',
             Cookie: merchCookie,
-            'X-CSRF-Token': merchRegData.csrfToken,
+            'X-CSRF-Token': merchLoginData.csrfToken,
           },
           body: JSON.stringify({ url: 'https://merchant-store.example.com/wc-api/pi_trade_connect' }),
         }),
