@@ -292,6 +292,14 @@ describe('Auth Confirmation, Password Reset, AES-GCM 2FA/Recovery, WebAuthn Pass
       expect(unverifiedLogin.status).toBe(403);
       expect(((await unverifiedLogin.json()) as { error: string }).error).toBe('EMAIL_NOT_VERIFIED');
       expect(verificationTokenFromEmail).toBeTruthy();
+      const resendVerification = await call('/api/v1/auth/resend-verification', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'worker-auth-test@example.com' }),
+      });
+      expect(resendVerification.status).toBe(200);
+      expect(((await resendVerification.json()) as { requested: boolean }).requested).toBe(true);
+      expect(verificationTokenFromEmail).toBeTruthy();
       const verifiedEmail = await call('/api/v1/auth/verify-email', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
