@@ -827,15 +827,23 @@ export function createAuthRoutes(
       );
     }
 
-    const auditStmt = await buildAuditInsertStatement(db, {
-      actorUserId: resetRow.user_id,
-      actorRole: resetRow.role,
-      action: 'PASSWORD_RESET_COMPLETED',
-      entityType: 'user',
-      entityId: resetRow.user_id,
-      natureOfChange: 'Reset account password and revoked all existing sessions',
-      ipAddress: ip,
-    });
+    const auditStmt = await buildAuditInsertStatement(
+      db,
+      {
+        actorUserId: resetRow.user_id,
+        actorRole: resetRow.role,
+        action: 'PASSWORD_RESET_COMPLETED',
+        entityType: 'user',
+        entityId: resetRow.user_id,
+        natureOfChange: 'Reset account password and revoked all existing sessions',
+        ipAddress: ip,
+      },
+      undefined,
+      {
+        clause: 'EXISTS (SELECT 1 FROM password_reset_tokens WHERE id = ? AND used_at = ?)',
+        bindings: [resetRow.id, consumeMarker],
+      }
+    );
     await db.batch([auditStmt.statement]);
 
     clearSessionCookie(c);
