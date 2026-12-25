@@ -1,3 +1,4 @@
+/// <reference types="@cloudflare/workers-types" />
 import type { Context } from 'hono';
 import type { UserRole } from '../../../packages/shared/src/types.ts';
 import type { WorkerRuntimeConfig } from './config.ts';
