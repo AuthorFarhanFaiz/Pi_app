@@ -22,7 +22,7 @@ describe('transactional email delivery', () => {
   it('builds an expiring verification link on the Testnet application origin', () => {
     const email = buildVerificationEmail(baseEnv, 'opaque-token', '<Farhan>');
     expect(email.subject).toContain('Verify');
-    expect(email.text).toContain('https://testnet.pi-trade-connect.site/register?verifyEmail=opaque-token');
+    expect(email.text).toContain('https://testnet.pi-trade-connect.site/register#verifyEmail=opaque-token');
     expect(email.html).toContain('&lt;Farhan&gt;');
     expect(email.html).not.toContain('<p>Hello <Farhan>');
   });
@@ -49,7 +49,7 @@ describe('transactional email delivery', () => {
 
   it('builds a password reset link without exposing a token outside the link', () => {
     const email = buildPasswordResetEmail(baseEnv, 'reset-token', 'Account owner');
-    expect(email.text).toContain('https://testnet.pi-trade-connect.site/register?resetPassword=reset-token');
+    expect(email.text).toContain('https://testnet.pi-trade-connect.site/register#resetPassword=reset-token');
     expect(email.subject).toContain('Reset');
   });
 
