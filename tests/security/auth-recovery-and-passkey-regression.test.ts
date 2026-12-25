@@ -228,6 +228,8 @@ describe('Auth Confirmation, Password Reset, AES-GCM 2FA/Recovery, WebAuthn Pass
   it('enforces confirmPassword, forgot/reset password, encrypted 2FA replay & recovery codes, passkey MFA challenge, and Pi link/unlink parity on Worker+D1', async () => {
     const { sqlite, d1 } = createWorkerD1();
     const env = makeEnv(d1);
+    env.ENVIRONMENT = 'production';
+    env.APP_URL = 'https://testnet.pi-trade-connect.site';
     env.RESEND_API_KEY = 'test_resend_key';
     env.EMAIL_FROM = 'TRADE CONNECT PI <no-reply@pi-trade-connect.site>';
     let resetTokenFromEmail = '';
@@ -1043,13 +1045,12 @@ describe('Auth Confirmation, Password Reset, AES-GCM 2FA/Recovery, WebAuthn Pass
         }),
       });
       expect(regRes.status).toBe(201);
-      expect(regRes.headers.get('set-cookie')).toBeNull();
-      const { user } = (await regRes.json()) as { user: { id: string } };
-      sqlite.prepare('UPDATE users SET email_verified = 1 WHERE id = ?').run(user.id);
+      const regCookie = extractCookie(regRes, 'ptc_session');
+      const { user, csrfToken } = (await regRes.json()) as { user: { id: string }; csrfToken: string };
 
-      const meRes = await call('/api/v1/auth/me');
+      const meRes = await call('/api/v1/auth/me', { headers: { Cookie: regCookie } });
       expect(meRes.status).toBe(200);
-      expect(((await meRes.json()) as { authenticated: boolean }).authenticated).toBe(false);
+      expect(((await meRes.json()) as { authenticated: boolean }).authenticated).toBe(true);
 
       const loginRes = await call('/api/v1/auth/login', {
         method: 'POST',
