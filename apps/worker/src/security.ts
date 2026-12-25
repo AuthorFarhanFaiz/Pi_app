@@ -427,7 +427,7 @@ export const attachAuthMiddleware: AppMiddleware = async (c, next) => {
           has_password: number;
         }>();
 
-      if (row && row.status === 'ACTIVE' && (!row.has_password || row.email_verified)) {
+      if (row && row.status === 'ACTIVE' && (!c.get('runtimeConfig').isProduction || !row.has_password || row.email_verified)) {
         await db
           .prepare("UPDATE api_credentials SET last_used_at = datetime('now') WHERE id = ?")
           .bind(row.cred_id)
@@ -483,6 +483,7 @@ export const attachAuthMiddleware: AppMiddleware = async (c, next) => {
       if (
         sessionRow &&
         sessionRow.status === 'ACTIVE' &&
+        c.get('runtimeConfig').isProduction &&
         sessionRow.has_password &&
         !sessionRow.email_verified
       ) {
