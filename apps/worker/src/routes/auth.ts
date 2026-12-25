@@ -521,14 +521,9 @@ export function createAuthRoutes(
       return c.json({ requested: true, message: genericMessage });
     }
 
-    let user: { id: string; role: string; full_name: string; email_verified: number } | null = null;
-    try {
-      user = await db.prepare(
-        'SELECT id, role, full_name, email_verified FROM users WHERE email = ?'
-      ).bind(normalizedEmail).first<{ id: string; role: string; full_name: string; email_verified: number }>();
-    } catch (err) {
-      throw err;
-    }
+    const user = await db.prepare(
+      'SELECT id, role, full_name, email_verified FROM users WHERE email = ?'
+    ).bind(normalizedEmail).first<{ id: string; role: string; full_name: string; email_verified: number }>();
     if (!user || user.email_verified) return c.json({ requested: true, message: genericMessage });
 
     const rawToken = generateOpaqueToken(24);
