@@ -1032,12 +1032,13 @@ describe('Auth Confirmation, Password Reset, AES-GCM 2FA/Recovery, WebAuthn Pass
         }),
       });
       expect(regRes.status).toBe(201);
-      const regCookie = extractCookie(regRes, 'ptc_session');
-      const { user, csrfToken } = (await regRes.json()) as { user: { id: string }; csrfToken: string };
+      expect(regRes.headers.get('set-cookie')).toBeNull();
+      const { user } = (await regRes.json()) as { user: { id: string } };
+      sqlite.prepare('UPDATE users SET email_verified = 1 WHERE id = ?').run(user.id);
 
-      const meRes = await call('/api/v1/auth/me', { headers: { Cookie: regCookie } });
+      const meRes = await call('/api/v1/auth/me');
       expect(meRes.status).toBe(200);
-      expect(((await meRes.json()) as { authenticated: boolean }).authenticated).toBe(true);
+      expect(((await meRes.json()) as { authenticated: boolean }).authenticated).toBe(false);
 
       const loginRes = await call('/api/v1/auth/login', {
         method: 'POST',
@@ -1355,8 +1356,17 @@ describe('Auth Confirmation, Password Reset, AES-GCM 2FA/Recovery, WebAuthn Pass
         }),
       });
       expect(regWorker.status).toBe(201);
-      const workerCookie = regWorker.headers.get('set-cookie')!.split(';')[0];
-      const regWorkerJson = (await regWorker.json()) as { csrfToken: string };
+      expect(regWorker.headers.get('set-cookie')).toBeNull();
+      const regWorkerJson = (await regWorker.json()) as { user: { id: string } };
+      sqlite.prepare('UPDATE users SET email_verified = 1 WHERE id = ?').run(regWorkerJson.user.id);
+      const workerLogin = await callWorker('/api/v1/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'session-reg-worker@example.com', password: 'StrongPassword123!' }),
+      });
+      expect(workerLogin.status).toBe(200);
+      const workerCookie = workerLogin.headers.get('set-cookie')!.split(';')[0];
+      const workerLoginJson = (await workerLogin.json()) as { csrfToken: string };
 
       const regExpress = await fetch(`${baseUrl}/api/v1/auth/register`, {
         method: 'POST',
@@ -1446,7 +1456,7 @@ describe('Auth Confirmation, Password Reset, AES-GCM 2FA/Recovery, WebAuthn Pass
 
       const revokeRes = await callWorker(`/api/v1/auth/sessions/${encodeURIComponent(currentSess.id)}`, {
         method: 'DELETE',
-        headers: { Cookie: workerCookie, 'X-CSRF-Token': regWorkerJson.csrfToken },
+        headers: { Cookie: workerCookie, 'X-CSRF-Token': workerLoginJson.csrfToken },
       });
       expect(revokeRes.status).toBe(200);
       expect(((await revokeRes.json()) as { revokedCurrent: boolean }).revokedCurrent).toBe(true);
