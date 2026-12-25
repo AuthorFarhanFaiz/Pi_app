@@ -24,9 +24,15 @@ function safeAppUrl(env: WorkerEnv, path: string): string {
   const base = new URL(configured);
   const allowedHost =
     base.hostname === 'testnet.pi-trade-connect.site' ||
-    base.hostname.endsWith('.workers.dev') ||
-    base.hostname === 'localhost';
-  if (!allowedHost || (base.protocol !== 'https:' && base.hostname !== 'localhost')) {
+    base.hostname === 'localhost' ||
+    base.hostname === '127.0.0.1';
+  const localOrigin = base.hostname === 'localhost' || base.hostname === '127.0.0.1';
+  if (
+    !allowedHost ||
+    (base.protocol !== 'https:' && !(localOrigin && base.protocol === 'http:')) ||
+    base.username ||
+    base.password
+  ) {
     throw new Error('EMAIL_APP_URL_MUST_USE_APPROVED_TESTNET_ORIGIN');
   }
   return new URL(path, base).toString();
@@ -57,8 +63,9 @@ export async function sendTransactionalEmail(
   });
 
   if (!response.ok) {
-    const body = await response.text().catch(() => '');
-    throw new Error(`RESEND_DELIVERY_FAILED:${response.status}:${body.slice(0, 300)}`);
+    // Provider response bodies may contain recipient or account metadata. Never
+    // include them in thrown errors or application logs.
+    throw new Error(`RESEND_DELIVERY_FAILED:${response.status}`);
   }
   return true;
 }
