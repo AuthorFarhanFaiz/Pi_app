@@ -2,6 +2,32 @@ import { apiRequest } from './api';
 
 export type PiNetworkMode = 'testnet_sandbox' | 'testnet_live' | 'mainnet';
 
+/**
+ * The canonical application hostname is the final display-level network guard.
+ * This prevents a stale/mis-cached public config response from labeling the
+ * production domain as Testnet (or the isolated Testnet domain as Mainnet).
+ */
+export function resolveDisplayNetworkMode(
+  configuredMode: PiNetworkMode | string | null | undefined,
+  hostname: string
+): PiNetworkMode | string | null | undefined {
+  const host = hostname.trim().toLowerCase().replace(/:\\d+$/, '');
+  if (
+    host === 'pi-trade-connect.site' ||
+    host === 'www.pi-trade-connect.site' ||
+    /^pi-app-mainnet\\.[a-z0-9-]+\\.workers\\.dev$/.test(host)
+  ) {
+    return 'mainnet';
+  }
+  if (
+    host === 'testnet.pi-trade-connect.site' ||
+    /^pi-app\\.[a-z0-9-]+\\.workers\\.dev$/.test(host)
+  ) {
+    return 'testnet_live';
+  }
+  return configuredMode;
+}
+
 export interface PublicPiConfig {
   version: string;
   appUrl: string;
@@ -161,7 +187,7 @@ let lastInitKey = '';
 
 export async function fetchPublicPiConfig(): Promise<PublicPiConfig> {
   try {
-    return await apiRequest<PublicPiConfig>('/api/v1/config/public');
+    return await apiRequest<PublicPiConfig>('/api/v1/config/public', { cache: 'no-store' });
   } catch {
     return resolveFallbackPublicConfig();
   }
