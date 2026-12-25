@@ -541,9 +541,9 @@ export function createAuthRoutes(
     }
 
     const user = await db
-      .prepare('SELECT id, role, status FROM users WHERE email = ?')
+      .prepare('SELECT id, role, status, full_name FROM users WHERE email = ?')
       .bind(normalizedEmail)
-      .first<{ id: string; role: string; status: string }>();
+      .first<{ id: string; role: string; status: string; full_name: string }>();
 
     if (!user || user.status !== 'ACTIVE') {
       return c.json({ requested: true, emailDeliveryConfigured: Boolean(c.env.RESEND_API_KEY && c.env.EMAIL_FROM), message: genericMessage });
@@ -688,7 +688,7 @@ export function createAuthRoutes(
 
     const consumeRes = await db
       .prepare(
-        "UPDATE password_reset_tokens SET used_at = datetime('now') WHERE id = ? AND used_at IS NULL"
+        "UPDATE password_reset_tokens SET used_at = datetime('now') WHERE id = ? AND used_at IS NULL AND expires_at > datetime('now')"
       )
       .bind(resetRow.id)
       .run();
