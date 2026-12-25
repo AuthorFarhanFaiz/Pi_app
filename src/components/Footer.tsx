@@ -1,6 +1,6 @@
 import type { PageRoute } from '../lib/api';
 import { usePublicPiConfig } from '../lib/network';
-import { getNetworkCopy } from '../lib/pi-sdk';
+import { getNetworkCopy, resolveDisplayNetworkMode } from '../lib/pi-sdk';
 
 interface FooterProps {
   onNavigate: (page: PageRoute, subTab?: string) => void;
@@ -8,7 +8,9 @@ interface FooterProps {
 
 export function Footer({ onNavigate }: FooterProps) {
   const { publicConfig } = usePublicPiConfig();
-  const networkCopy = getNetworkCopy(publicConfig?.piNetworkMode);
+  const hostname = typeof window === 'undefined' ? '' : window.location.hostname;
+  const displayNetworkMode = resolveDisplayNetworkMode(publicConfig?.piNetworkMode, hostname);
+  const networkCopy = getNetworkCopy(displayNetworkMode);
   const linkClass =
     'text-sm text-ink-muted hover:text-ink transition-colors text-left cursor-pointer py-0.5';
 
