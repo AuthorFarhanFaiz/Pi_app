@@ -37,6 +37,16 @@ describe('transactional email delivery', () => {
     ).toThrow('EMAIL_APP_URL_MUST_USE_APPROVED_TESTNET_ORIGIN');
   });
 
+  it('rejects arbitrary Workers preview hosts for authentication links', () => {
+    expect(() =>
+      buildVerificationEmail(
+        { ...baseEnv, APP_URL: 'https://attacker.workers.dev' } as WorkerEnv,
+        'opaque-token',
+        'Account owner'
+      )
+    ).toThrow('EMAIL_APP_URL_MUST_USE_APPROVED_TESTNET_ORIGIN');
+  });
+
   it('builds a password reset link without exposing a token outside the link', () => {
     const email = buildPasswordResetEmail(baseEnv, 'reset-token', 'Account owner');
     expect(email.text).toContain('https://testnet.pi-trade-connect.site/register?resetPassword=reset-token');
@@ -74,13 +84,19 @@ describe('transactional email delivery', () => {
     expect(payload.to).toEqual(['user@example.com']);
   });
 
-  it('rejects unsuccessful Resend responses', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('provider error', { status: 500 })));
+  it('rejects unsuccessful Resend responses without exposing provider response bodies', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('sensitive provider metadata', { status: 500 })));
     await expect(sendTransactionalEmail(baseEnv, {
       to: 'user@example.com',
       subject: 'Test',
       html: '<p>Test</p>',
       text: 'Test',
     })).rejects.toThrow('RESEND_DELIVERY_FAILED:500');
+    await expect(sendTransactionalEmail(baseEnv, {
+      to: 'user@example.com',
+      subject: 'Test',
+      html: '<p>Test</p>',
+      text: 'Test',
+    })).rejects.not.toThrow('sensitive provider metadata');
   });
 });
