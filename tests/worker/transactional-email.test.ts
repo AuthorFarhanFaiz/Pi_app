@@ -1,3 +1,4 @@
+import type { WorkerEnv } from '../../apps/worker/src/types.ts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildPasswordResetEmail,
@@ -10,7 +11,7 @@ const baseEnv = {
   EMAIL_FROM: 'TRADE CONNECT PI <no-reply@pi-trade-connect.site>',
   SUPPORT_EMAIL: 'support@pi-trade-connect.site',
   RESEND_API_KEY: 'test_resend_key',
-} as never;
+} as unknown as WorkerEnv;
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -29,7 +30,7 @@ describe('transactional email delivery', () => {
   it('refuses to generate authentication links for the Mainnet origin', () => {
     expect(() =>
       buildVerificationEmail(
-        { ...baseEnv, APP_URL: 'https://pi-trade-connect.site' } as never,
+        { ...baseEnv, APP_URL: 'https://pi-trade-connect.site' } as WorkerEnv,
         'opaque-token',
         'Account owner'
       )
@@ -46,7 +47,7 @@ describe('transactional email delivery', () => {
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
     const configured = await sendTransactionalEmail(
-      { APP_URL: baseEnv.APP_URL } as never,
+      ({ APP_URL: baseEnv.APP_URL } as unknown as WorkerEnv),
       { to: 'user@example.com', subject: 'Test', html: '<p>Test</p>', text: 'Test' }
     );
     expect(configured).toBe(false);
