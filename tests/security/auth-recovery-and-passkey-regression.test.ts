@@ -735,7 +735,7 @@ describe('Auth Confirmation, Password Reset, AES-GCM 2FA/Recovery, WebAuthn Pass
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          token: resetToken,
+          token: resetTokenPreview,
           newPassword: 'ExpressReset123!',
           confirmPassword: 'ExpressReset123!',
         }),
