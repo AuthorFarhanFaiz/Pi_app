@@ -2054,7 +2054,7 @@ export function createAuthRoutes(
               entityId: userId,
               metadata: { remainingRecoveryCodes },
               ipAddress: ip,
-            });
+            }, auditStmt.entryHash);
             stmts.push(recAudit.statement);
           }
         }
