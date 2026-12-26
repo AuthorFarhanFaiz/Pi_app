@@ -1292,7 +1292,7 @@ export function createAdminRoutes(
 
     const sessions = await db
       .prepare(
-        `SELECT id, ip_address, user_agent, created_at, expires_at
+        `SELECT ip_address, user_agent, created_at, expires_at
          FROM sessions
          WHERE user_id = ? AND expires_at > datetime('now')
          ORDER BY created_at DESC
