@@ -583,8 +583,8 @@ export const attachAuthMiddleware: AppMiddleware = async (c, next) => {
           c.set('sessionAuthError', 'SESSION_IDLE_EXPIRED');
           try {
             const deletion = await db
-              .prepare('DELETE FROM sessions WHERE id = ? AND status = ?')
-              .bind(sessionRow.session_id, 'ACTIVE')
+              .prepare('DELETE FROM sessions WHERE id = ?')
+              .bind(sessionRow.session_id)
               .run();
             // Multiple requests can observe the same expired session concurrently.
             // Only the request that actually deletes the active row may emit the audit event.

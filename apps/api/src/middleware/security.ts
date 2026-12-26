@@ -277,16 +277,22 @@ export function attachAuthMiddleware(db: Database.Database) {
           if (isIdleExpired) {
             req.sessionAuthError = 'SESSION_IDLE_EXPIRED';
             try {
-              db.prepare('DELETE FROM sessions WHERE id = ?').run(sessionRow.session_id);
-              writeAuditLog(db, {
-                actorUserId: sessionRow.user_id,
-                actorRole: sessionRow.role,
-                action: 'SESSION_IDLE_EXPIRED',
-                entityType: 'session',
-                entityId: sessionRow.session_id,
-                natureOfChange: `Session automatically revoked after ${timeoutSeconds}s of inactivity`,
-                ipAddress: req.ip,
-              });
+              const deletion = db
+                .prepare('DELETE FROM sessions WHERE id = ?')
+                .run(sessionRow.session_id);
+              // Concurrent requests may all observe the expired session before cleanup.
+              // Only the request that actually revokes the active row may emit its audit event.
+              if (deletion.changes === 1) {
+                writeAuditLog(db, {
+                  actorUserId: sessionRow.user_id,
+                  actorRole: sessionRow.role,
+                  action: 'SESSION_IDLE_EXPIRED',
+                  entityType: 'session',
+                  entityId: sessionRow.session_id,
+                  natureOfChange: `Session automatically revoked after ${timeoutSeconds}s of inactivity`,
+                  ipAddress: req.ip,
+                });
+              }
             } catch (cleanupErr) {
               logStructured('warn', 'session_idle_cleanup_failed', {
                 requestId: req.requestId,
