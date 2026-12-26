@@ -50,7 +50,7 @@ describe('support ticket intake', () => {
     const body = await response.json() as { ticketId: string; status: string };
 
     expect(response.status).toBe(201);
-    expect(body.ticketId).toMatch(/^TCP-\\d{8}-[A-F0-9]{8}$/);
+    expect(body.ticketId).toMatch(/^TCP-\d{8}-[A-F0-9]{8}$/);
     expect(body.status).toBe('OPEN');
     expect(inserted).toHaveLength(1);
     expect(String(inserted[0][0])).toContain('INSERT INTO support_tickets');
