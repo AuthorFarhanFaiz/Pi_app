@@ -62,7 +62,7 @@ export function createSupportRoutes() {
       const safeOrder = escapeHtml(orderReference || 'Not provided');
       const safeEnvironment = escapeHtml(environment);
 
-      await sendTransactionalEmail(c.env, {
+      const supportDelivered = await sendTransactionalEmail(c.env, {
         to: supportEmail,
         replyTo: email,
         subject: `[${ticketId}] [${topic}] New customer support request`,
@@ -70,13 +70,16 @@ export function createSupportRoutes() {
         text: `New TRADE CONNECT PI support request\nTicket: ${ticketId}\nCustomer: ${name} <${email}>\nTopic: ${topic}\nOrder / transaction reference: ${orderReference || 'Not provided'}\nEnvironment: ${environment}\n\nMessage:\n${message}\n\nReply directly to this email to respond to the customer.`,
       });
 
-      await sendTransactionalEmail(c.env, {
+      if (!supportDelivered) throw new Error('SUPPORT_EMAIL_NOT_CONFIGURED');
+
+      const customerDelivered = await sendTransactionalEmail(c.env, {
         to: email,
         replyTo: supportEmail,
         subject: `We received your support request — ${ticketId}`,
         html: `<h2>Thank you for contacting TRADE CONNECT PI</h2><p>Hello ${safeName},</p><p>We have received your support request and created a ticket for it.</p><p><strong>Ticket ID:</strong> ${ticketId}<br><strong>Topic:</strong> ${safeTopic}<br><strong>Status:</strong> Open</p><p>Our support team will review your message. To add information, reply to this email and keep the ticket ID in the subject.</p><p>For your security, never send passwords, wallet passphrases, private keys, recovery codes, or one-time verification codes.</p><p>Regards,<br>TRADE CONNECT PI Support<br><a href="mailto:${escapeHtml(supportEmail)}">${escapeHtml(supportEmail)}</a></p>`,
         text: `Hello ${name},\n\nThank you for contacting TRADE CONNECT PI. We have received your support request.\n\nTicket ID: ${ticketId}\nTopic: ${topic}\nStatus: Open\n\nOur support team will review your message. Reply to this email and keep the ticket ID in the subject to add information.\n\nNever send passwords, wallet passphrases, private keys, recovery codes, or one-time verification codes.\n\nTRADE CONNECT PI Support\n${supportEmail}`,
       });
+      if (!customerDelivered) throw new Error('CUSTOMER_EMAIL_NOT_CONFIGURED');
 
       return c.json({ ticketId, status: 'OPEN' }, 201);
     } catch (error) {
