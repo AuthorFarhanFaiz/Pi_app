@@ -31,7 +31,7 @@ function isAdmin(role: string): boolean {
 }
 
 async function resolveOrderAccess(db: D1Database, orderId: string, auth: {
-  userId: string; email?: string; merchantId?: string; role: string;
+  userId: string; email?: string | null; merchantId?: string; role: string;
 }) {
   const order = await db.prepare(
     `SELECT o.id, o.order_reference, o.merchant_id, o.buyer_user_id, o.buyer_email,
