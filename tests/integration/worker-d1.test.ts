@@ -205,7 +205,10 @@ describe('Retired Testnet owner provisioning endpoint', () => {
       const response = await workerEntry.fetch(
         new Request('https://testnet.pi-trade-connect.site/api/v1/internal/owner-provision', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer retired-token-must-not-enable-route'.padEnd(48, 'x') },
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${'retired-token-must-not-enable-route'.padEnd(48, 'x')}`,
+          },
           body: JSON.stringify({ mfaCode: '123456' }),
         }),
         env,
