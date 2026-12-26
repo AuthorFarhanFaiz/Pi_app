@@ -1316,7 +1316,8 @@ describe('TRADE CONNECT PI — Testnet E2E Readiness & Parity Suite', () => {
     expect(unpaidFulfill.status).toBe(409);
     expect(((await unpaidFulfill.json()) as { error: string }).error).toBe('ORDER_NOT_PAID');
 
-    // Mark order PAID (simulating completed server-verified payment) and verify cross-merchant IDOR + owner fulfillment
+    // Mark order PAID, then verify cross-merchant IDOR and block the legacy
+    // one-click route so it cannot bypass lifecycle tracking/evidence checks.
     sqlite.prepare("UPDATE orders SET status = 'PAID' WHERE id = ?").run(order.id);
     const idorFulfill = await app.request(
       `https://testnet.pi-trade-connect.site/api/v1/merchants/orders/${order.id}/fulfill`,
@@ -1329,43 +1330,23 @@ describe('TRADE CONNECT PI — Testnet E2E Readiness & Parity Suite', () => {
     );
     expect(idorFulfill.status).toBe(404);
 
-    const okFulfill = await app.request(
+    const blockedLegacyFulfill = await app.request(
       `https://testnet.pi-trade-connect.site/api/v1/merchants/orders/${order.id}/fulfill`,
       {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json', Cookie: merchantA.cookie, 'X-CSRF-Token': merchantA.csrf },
-        body: JSON.stringify({ trackingReference: 'DHL-TEST-991', fulfillmentNote: 'Dispatched via Testnet demo.' }),
+        body: JSON.stringify({ trackingReference: 'DHL-TEST-991', fulfillmentNote: 'Legacy bypass attempt.' }),
       },
       env
     );
-    expect(okFulfill.status).toBe(200);
-    expect(await okFulfill.json()).toEqual(
-      expect.objectContaining({ fulfilled: true, orderId: order.id, status: 'FULFILLED' })
-    );
-
-    // Buyer receives ORDER fulfillment notification
-    const buyerNotifs = await app.request(
-      'https://testnet.pi-trade-connect.site/api/v1/auth/notifications',
-      { headers: { Cookie: buyer.cookie } },
-      env
-    );
-    const notifBody = (await buyerNotifs.json()) as { notifications: Array<{ title: string; body: string }> };
-    expect(notifBody.notifications.some((n) => n.title.includes(order.orderReference) && n.body.includes('DHL-TEST-991'))).toBe(
-      true
-    );
-
-    // Second fulfill call is idempotent
-    const idemFulfill = await app.request(
-      `https://testnet.pi-trade-connect.site/api/v1/merchants/orders/${order.id}/fulfill`,
-      {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json', Cookie: merchantA.cookie, 'X-CSRF-Token': merchantA.csrf },
-        body: JSON.stringify({}),
-      },
-      env
-    );
-    expect(idemFulfill.status).toBe(200);
-    expect(((await idemFulfill.json()) as { idempotent: boolean }).idempotent).toBe(true);
+    expect(blockedLegacyFulfill.status).toBe(409);
+    expect(((await blockedLegacyFulfill.json()) as { error: string }).error).toBe('LIFECYCLE_WORKFLOW_REQUIRED');
+    const unchangedOrder = sqlite.prepare('SELECT status, lifecycle_stage FROM orders WHERE id = ?').get(order.id) as {
+      status: string;
+      lifecycle_stage: string | null;
+    };
+    expect(unchangedOrder.status).toBe('PAID');
+    expect(unchangedOrder.lifecycle_stage).not.toBe('DELIVERED');
 
     sqlite.close();
   });

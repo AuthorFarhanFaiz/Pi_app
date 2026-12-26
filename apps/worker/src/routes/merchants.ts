@@ -1824,137 +1824,29 @@ export function createMerchantsRoutes(
     return c.json({ deleted: true, archived: false, serviceId });
   });
 
+  // Legacy one-click fulfillment is intentionally blocked. It previously allowed
+  // merchants to mark an order DELIVERED without buyer-reviewable evidence.
+  // All fulfillment must use /orders/:orderId/lifecycle, which enforces tracking
+  // for physical shipments and evidence before the DELIVERED transition.
   app.patch('/orders/:orderId/fulfill', async (c) => {
     const auth = c.get('auth')!;
     const merchantId = auth.merchantId;
     if (!merchantId) return c.json({ error: 'MERCHANT_NOT_FOUND' }, 404);
 
-    const orderId = c.req.param('orderId');
-    const body = await c.req.json().catch(() => ({}));
-    const parsed = z
-      .object({
-        fulfillmentNote: z.string().trim().max(400).optional(),
-        trackingReference: z.string().trim().max(120).optional(),
-      })
-      .safeParse(body ?? {});
-    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
-
-    const db = c.env.DB;
-    const order = await db
-      .prepare('SELECT id, order_reference, status, buyer_user_id, buyer_email FROM orders WHERE id = ? AND merchant_id = ?')
-      .bind(orderId, merchantId)
-      .first<{ id: string; order_reference: string; status: string; buyer_user_id: string | null; buyer_email: string }>();
+    const order = await c.env.DB
+      .prepare('SELECT id, status FROM orders WHERE id = ? AND merchant_id = ?')
+      .bind(c.req.param('orderId'), merchantId)
+      .first<{ id: string; status: string }>();
     if (!order) return c.json({ error: 'ORDER_NOT_FOUND' }, 404);
-
-    if (order.status === 'FULFILLED') {
-      return c.json({ fulfilled: true, idempotent: true, orderId, status: 'FULFILLED' });
-    }
     if (order.status !== 'PAID') {
-      return c.json(
-        { error: 'ORDER_NOT_PAID', message: 'Only server-verified PAID orders can be marked as fulfilled.' },
-        409
-      );
-    }
-
-    const note = parsed.data.fulfillmentNote || '';
-    const tracking = parsed.data.trackingReference || '';
-    const summaryParts = [
-      `Order ${order.order_reference} marked fulfilled by merchant`,
-      tracking ? `Tracking: ${tracking}` : '',
-      note ? `Note: ${note}` : '',
-    ].filter(Boolean);
-
-    const auditStmt = await buildAuditInsertStatement(db, {
-      actorUserId: auth.userId,
-      actorRole: auth.role,
-      action: 'ORDER_FULFILLED',
-      entityType: 'order',
-      entityId: orderId,
-      natureOfChange: summaryParts.join(' · '),
-      metadata: {
-        orderReference: order.order_reference,
-        trackingReference: tracking || null,
-        fulfillmentNote: note || null,
-      },
-      ipAddress: getClientIp(c.req.raw.headers),
-    });
-
-    const stmts: D1PreparedStatement[] = [
-      db
-        .prepare("UPDATE orders SET status = 'FULFILLED', updated_at = datetime('now') WHERE id = ? AND merchant_id = ?")
-        .bind(orderId, merchantId),
-      auditStmt.statement,
-    ];
-
-    if (order.buyer_user_id) {
-      const notifBody = [
-        `Your order ${order.order_reference} has been marked as fulfilled by the merchant.`,
-        tracking ? `Tracking reference: ${tracking}.` : '',
-        note ? `Seller note: ${note}` : '',
-      ]
-        .filter(Boolean)
-        .join(' ');
-      stmts.push(
-        db
-          .prepare("INSERT INTO notifications (id, user_id, category, title, body) VALUES (?, ?, 'ORDER', ?, ?)")
-          .bind(generateId('ntf'), order.buyer_user_id, `Order Fulfilled — ${order.order_reference}`, notifBody)
-      );
-    }
-
-    await db.batch(stmts);
-
-    try {
-      const stage = tracking ? OrderLifecycleStage.SHIPPED : OrderLifecycleStage.DELIVERED;
-      const lifecycleBatch: D1PreparedStatement[] = [
-        db
-          .prepare(
-            `UPDATE orders
-             SET lifecycle_stage = ?,
-                 shipped_at = CASE WHEN ? = 'SHIPPED' THEN COALESCE(shipped_at, datetime('now')) ELSE shipped_at END,
-                 delivered_at = CASE WHEN ? = 'DELIVERED' THEN COALESCE(delivered_at, datetime('now')) ELSE delivered_at END
-             WHERE id = ? AND merchant_id = ?`
-          )
-          .bind(stage, stage, stage, orderId, merchantId),
-        db
-          .prepare(
-            `INSERT INTO order_timeline_events (id, order_id, stage, actor_type, actor_user_id, title, description)
-             VALUES (?, ?, ?, 'MERCHANT', ?, ?, ?)`
-          )
-          .bind(
-            generateId('ote'),
-            orderId,
-            stage,
-            auth.userId,
-            STAGE_LABELS[stage],
-            summaryParts.join(' · ')
-          ),
-      ];
-      if (tracking) {
-        lifecycleBatch.push(
-          db
-            .prepare(
-              `INSERT INTO order_shipments (id, order_id, merchant_id, tracking_number, shipped_at, notes)
-               VALUES (?, ?, ?, ?, datetime('now'), ?)
-               ON CONFLICT(order_id) DO UPDATE SET
-                 tracking_number = excluded.tracking_number,
-                 shipped_at = COALESCE(order_shipments.shipped_at, datetime('now')),
-                 notes = COALESCE(excluded.notes, order_shipments.notes),
-                 updated_at = datetime('now')`
-            )
-            .bind(generateId('shp'), orderId, merchantId, tracking, note || null)
-        );
-      }
-      await db.batch(lifecycleBatch);
-    } catch (err) {
-      if (!isMissingSchemaError(err)) throw err;
+      return c.json({ error: 'ORDER_NOT_PAID', message: 'Only server-verified PAID orders may enter fulfillment.' }, 409);
     }
 
     return c.json({
-      fulfilled: true,
-      orderId,
-      orderReference: order.order_reference,
-      status: 'FULFILLED',
-    });
+      error: 'LIFECYCLE_WORKFLOW_REQUIRED',
+      message: 'One-click fulfillment is disabled. Use the Fulfill / Track workflow to add shipment details and buyer-reviewable delivery evidence before changing order status.',
+      lifecycleEndpoint: '/api/v1/merchants/orders/' + encodeURIComponent(order.id) + '/lifecycle',
+    }, 409);
   });
 
   app.post('/subscription', async (c) => {
