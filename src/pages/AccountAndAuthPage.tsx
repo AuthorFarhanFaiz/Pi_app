@@ -366,6 +366,9 @@ export function AuthRegisterPage({
         onNavigate('listings');
       }
     } catch (err) {
+      const isMfaChallenge =
+        err instanceof ApiError &&
+        ['MFA_CODE_REQUIRED', 'MFA_REQUIRED'].includes(err.code || '');
       if (
         err instanceof ApiError &&
         ['MFA_CODE_REQUIRED', 'MFA_REQUIRED', 'MFA_CODE_REPLAYED', 'INVALID_MFA_CODE', 'INVALID_RECOVERY_CODE'].includes(
@@ -377,7 +380,13 @@ export function AuthRegisterPage({
       if (err instanceof ApiError && err.code === 'EMAIL_NOT_VERIFIED') {
         setVerificationPendingEmail(loginEmail.trim().toLowerCase());
       }
-      setError(formatUserError(err));
+      // An MFA challenge is the expected second sign-in step, not an error.
+      if (isMfaChallenge) {
+        setError('');
+        setLoginMfa('');
+      } else {
+        setError(formatUserError(err));
+      }
     } finally {
       setBusy(false);
     }
@@ -1797,53 +1806,84 @@ export function AuthRegisterPage({
             {!forgotOpen ? (
               <>
                 <form onSubmit={handleLogin} className="space-y-4">
-                  <InputField
-                    label="Email Address"
-                    required
-                    type="email"
-                    autoComplete="email"
-                    placeholder="you@company.com"
-                    value={loginEmail}
-                    onChange={(e) => setLoginEmail(e.target.value)}
-                  />
-                  <div className="space-y-1.5">
-                    <PasswordInput
-                      label="Password"
-                      required
-                      autoComplete="current-password"
-                      placeholder="Enter your password"
-                      value={loginPassword}
-                      onChange={(e) => setLoginPassword(e.target.value)}
-                    />
-                    <div className="flex justify-end">
-                      <button
+                  {mfaPromptNeeded ? (
+                    <>
+                      <div className="space-y-2 rounded-lg border border-accent/30 bg-accent-soft p-4">
+                        <h3 className="font-display text-base font-semibold text-ink">Two-Factor Verification</h3>
+                        <p className="text-sm text-ink-2">
+                          Password accepted. Enter the 6-digit code from your authenticator app, or use one unused recovery code, to finish signing in.
+                        </p>
+                        <p className="text-xs text-ink-muted">Account: {loginEmail}</p>
+                      </div>
+                      <InputField
+                        label="Authenticator Code or Recovery Code"
+                        required
+                        maxLength={16}
+                        autoComplete="one-time-code"
+                        placeholder="Enter your 6-digit MFA code"
+                        hint="Use the current code from your authenticator app. Recovery codes can also be used once."
+                        value={loginMfa}
+                        onChange={(e) => setLoginMfa(e.target.value)}
+                        className="font-mono"
+                      />
+                      <Button type="submit" disabled={busy || !loginMfa.trim()} className="w-full" size="lg">
+                        {busy ? 'Verifying...' : 'Verify & Sign In'}
+                      </Button>
+                      <Button
                         type="button"
+                        variant="ghost"
+                        className="w-full"
+                        disabled={busy}
                         onClick={() => {
-                          setForgotOpen(true);
-                          setForgotEmail(loginEmail);
+                          setMfaPromptNeeded(false);
+                          setLoginMfa('');
                           setError('');
-                          setForgotSentMsg('');
+                          setMessage('');
                         }}
-                        className="text-xs font-medium text-accent hover:underline cursor-pointer"
                       >
-                        Forgot password?
-                      </button>
-                    </div>
-                  </div>
-                  {(mfaPromptNeeded || loginMfa) && (
-                    <InputField
-                      label="2FA Code or Single-Use Recovery Code"
-                      maxLength={16}
-                      placeholder="6-digit code or 8-char recovery code (e.g. ABCD-EFGH)"
-                      hint="Use either your authenticator app's 6-digit code or one of your saved recovery codes."
-                      value={loginMfa}
-                      onChange={(e) => setLoginMfa(e.target.value)}
-                      className="font-mono"
-                    />
+                        Back to Email & Password
+                      </Button>
+                    </>
+                  ) : (
+                    <>
+                      <InputField
+                        label="Email Address"
+                        required
+                        type="email"
+                        autoComplete="email"
+                        placeholder="you@company.com"
+                        value={loginEmail}
+                        onChange={(e) => setLoginEmail(e.target.value)}
+                      />
+                      <div className="space-y-1.5">
+                        <PasswordInput
+                          label="Password"
+                          required
+                          autoComplete="current-password"
+                          placeholder="Enter your password"
+                          value={loginPassword}
+                          onChange={(e) => setLoginPassword(e.target.value)}
+                        />
+                        <div className="flex justify-end">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setForgotOpen(true);
+                              setForgotEmail(loginEmail);
+                              setError('');
+                              setForgotSentMsg('');
+                            }}
+                            className="text-xs font-medium text-accent hover:underline cursor-pointer"
+                          >
+                            Forgot password?
+                          </button>
+                        </div>
+                      </div>
+                      <Button type="submit" disabled={busy} className="w-full" size="lg">
+                        {busy ? 'Signing In...' : 'Continue'}
+                      </Button>
+                    </>
                   )}
-                  <Button type="submit" disabled={busy} className="w-full" size="lg">
-                    {busy ? 'Signing In...' : 'Sign In'}
-                  </Button>
                 </form>
 
                 {passkeyMfaToken && (
