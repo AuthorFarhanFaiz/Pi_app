@@ -1342,44 +1342,51 @@ export function LegalPage({
 export function ContactSupportPage({ onNavigate }: { onNavigate?: (p: PageRoute, subTab?: string) => void }) {
   const { publicConfig } = usePublicPiConfig();
   const networkCopy = getNetworkCopy(publicConfig?.piNetworkMode);
-  const [prepared, setPrepared] = useState(false);
-  const [copied, setCopied] = useState(false);
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
-  const [topic, setTopic] = useState('WooCommerce Integration');
+  const [topic, setTopic] = useState('General Support');
   const [message, setMessage] = useState('');
+  const [orderReference, setOrderReference] = useState('');
+  const [website, setWebsite] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [ticket, setTicket] = useState<{ ticketId: string; status: string } | null>(null);
   const [formError, setFormError] = useState('');
 
-  const supportRecipient = 'author.farhanfaiz@gmail.com';
-  const formattedSubject = `[TRADE CONNECT PI — ${topic}] Support Request from ${name.trim() || 'User'}`;
-  const formattedBody = [
-    `Name: ${name.trim()}`,
-    `Reply-To Email: ${email.trim()}`,
-    `Topic: ${topic}`,
-    `Environment: ${networkCopy.networkShortLabel}`,
-    '',
-    'Message:',
-    message.trim(),
-  ].join('\n');
-  const mailtoHref = `mailto:${supportRecipient}?subject=${encodeURIComponent(formattedSubject)}&body=${encodeURIComponent(formattedBody)}`;
+  const topicGuidance: Record<string, string> = {
+    'WooCommerce Integration': 'Include your WordPress and WooCommerce versions, plugin version, setup step, and exact error. Never include passwords, API secrets, or private keys.',
+    'API & SDK Credentials': 'Describe the endpoint, integration stage, request ID, and response code. Never paste API keys, access tokens, or private credentials.',
+    'Merchant KYB & Mainnet Readiness': 'Describe your business onboarding stage and the requirement you need clarified. Do not attach identity documents or sensitive personal data.',
+    'Order / Payment Issue': 'Include your order reference, approximate date, and what happened. Never share wallet passphrases or private keys.',
+    'Order Dispute Escalation': 'For an active order dispute, include the order reference and a concise timeline. Submit evidence through My Orders where available.',
+    'Account & Security': 'Describe the sign-in or security issue and any visible request reference. Never share passwords, passkeys, recovery codes, or 2FA codes.',
+    'Refunds & Transactions': 'Include the order or transaction reference and explain the requested review. Do not share wallet secrets.',
+    'General Support': 'Explain what you were trying to do, what happened, and what outcome would resolve the issue.',
+  };
+  const topics = Object.keys(topicGuidance);
 
-  const handlePrepare = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError('');
-    if (!name.trim() || !email.includes('@') || message.trim().length < 10) {
-      setFormError('Enter your full name, a valid email address, and at least 10 characters describing how we can help.');
-      return;
-    }
-    setPrepared(true);
-    setCopied(false);
-  };
-
-  const handleCopySummary = async () => {
+    if (loading) return;
+    setLoading(true);
     try {
-      await navigator.clipboard.writeText(`To: ${supportRecipient}\nSubject: ${formattedSubject}\n\n${formattedBody}`);
-      setCopied(true);
-    } catch {
-      setFormError('Could not copy automatically. Use the email button or copy manually.');
+      const result = await apiRequest<{ ticketId: string; status: string }>('/api/v1/support/submit', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: name.trim(),
+          email: email.trim(),
+          topic,
+          message: message.trim(),
+          orderReference: orderReference.trim(),
+          environment: networkCopy.networkShortLabel,
+          website,
+        }),
+      });
+      setTicket(result);
+    } catch (error) {
+      setFormError(formatUserError(error, 'We could not submit your request. Please try again shortly.'));
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -1388,99 +1395,62 @@ export function ContactSupportPage({ onNavigate }: { onNavigate?: (p: PageRoute,
       <PageHeader
         eyebrow="Merchant & Buyer Support"
         title="Contact & Integration Support"
-        subtitle="Ask about WooCommerce installation, custom API integration, KYB verification, or account assistance. For active order disputes, sign in and file evidence directly in My Orders."
-        breadcrumbs={[
-          { label: 'Home', page: 'home' },
-          { label: 'Contact' },
-        ]}
+        subtitle="Send a secure support request. We will email you a ticket reference and send your request to our support team."
+        breadcrumbs={[{ label: 'Home', page: 'home' }, { label: 'Contact' }]}
         onNavigate={onNavigate}
       />
-
-      <AlertBanner
-        variant="info"
-        title={`Direct Email & In-App Dispute Channels (${networkCopy.storeEnvironmentLabel})`}
-        message={`Automated server-side support email ticketing is not active on this deployment (${networkCopy.networkShortLabel}). Use this builder to prepare a pre-filled email to ${supportRecipient}, or submit tracked order disputes directly inside My Orders & Receipts.`}
-      />
-
       {formError && <AlertBanner variant="error" message={formError} onDismiss={() => setFormError('')} />}
-
-      {prepared ? (
-        <div className="rounded-lg border border-subtle bg-surface p-6 space-y-4 text-sm text-ink shadow-xs">
-          <div className="space-y-1">
-            <div className="font-semibold text-ink">Support Message Ready to Send</div>
-            <p className="text-xs text-ink-2">
-              This draft has NOT been sent automatically from our server. Open your email client below or copy the message to send to{' '}
-              <span className="font-mono font-semibold text-accent">{supportRecipient}</span>.
-            </p>
+      {ticket ? (
+        <div className="rounded-lg border border-subtle bg-surface p-6 sm:p-8 space-y-4 shadow-xs" role="status">
+          <div className="flex items-center gap-2 text-accent"><Check className="h-5 w-5" /><span className="font-semibold">Support request received</span></div>
+          <p className="text-sm text-ink-2">Your request has been submitted. A confirmation email has been sent to <strong>{email}</strong> with your ticket reference.</p>
+          <div className="rounded-md border border-subtle bg-surface-alt p-4">
+            <div className="text-xs text-ink-muted">Your Ticket ID</div>
+            <div className="mt-1 font-mono text-xl font-semibold text-ink">{ticket.ticketId}</div>
+            <div className="mt-2 text-xs text-ink-muted">Status: {ticket.status}</div>
           </div>
-          <pre className="rounded-md border border-subtle bg-surface-alt p-3 font-mono text-xs text-ink-2 whitespace-pre-wrap break-words">
-{`To: ${supportRecipient}
-Subject: ${formattedSubject}
-
-${formattedBody}`}
-          </pre>
-          <div className="flex flex-wrap items-center gap-3">
-            <a
-              href={mailtoHref}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-md bg-accent-fill px-4 py-2 text-xs font-semibold text-[#0B0D12] hover:opacity-95"
-            >
-              <ExternalLink className="h-3.5 w-3.5" />
-              Open in Email Client
-            </a>
-            <Button type="button" variant="secondary" onClick={() => void handleCopySummary()}>
-              <Copy className="h-3.5 w-3.5" />
-              {copied ? 'Copied to Clipboard' : 'Copy Support Message'}
-            </Button>
-            {onNavigate && (
-              <Button type="button" variant="ghost" onClick={() => onNavigate('transactions')}>
-                Open My Orders &amp; Disputes
-              </Button>
-            )}
-            <Button
-              type="button"
-              variant="ghost"
-              onClick={() => {
-                setPrepared(false);
-                setCopied(false);
-              }}
-            >
-              Edit Draft
-            </Button>
-          </div>
+          <p className="text-xs leading-relaxed text-ink-2">Keep this Ticket ID when replying to our email so our team can identify your conversation. Do not email passwords, wallet passphrases, private keys, or verification codes.</p>
+          <Button type="button" onClick={() => { setTicket(null); setName(''); setEmail(''); setMessage(''); setOrderReference(''); setTopic('General Support'); }}>Submit another request</Button>
+          {onNavigate && <Button type="button" variant="secondary" onClick={() => onNavigate('transactions')}>Open My Orders & Disputes</Button>}
         </div>
       ) : (
-        <form onSubmit={handlePrepare} className="rounded-lg border border-subtle bg-surface p-6 space-y-4 shadow-xs">
+        <form onSubmit={handleSubmit} className="rounded-lg border border-subtle bg-surface p-6 space-y-4 shadow-xs">
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <label className="space-y-1.5 text-xs font-medium text-ink-2">
               <span>Full Name</span>
-              <input required value={name} onChange={(e) => setName(e.target.value)} className="w-full min-h-[44px] rounded-md border border-strong bg-surface-alt px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none" />
+              <input required minLength={2} maxLength={100} autoComplete="name" value={name} onChange={(e) => setName(e.target.value)} className="w-full min-h-[44px] rounded-md border border-strong bg-surface-alt px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none" />
             </label>
             <label className="space-y-1.5 text-xs font-medium text-ink-2">
               <span>Email Address</span>
-              <input required type="email" value={email} onChange={(e) => setEmail(e.target.value)} className="w-full min-h-[44px] rounded-md border border-strong bg-surface-alt px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none" />
+              <input required type="email" maxLength={254} autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} className="w-full min-h-[44px] rounded-md border border-strong bg-surface-alt px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none" />
             </label>
           </div>
           <label className="block space-y-1.5 text-xs font-medium text-ink-2">
-            <span>Topic</span>
+            <span>Issue Category</span>
             <select value={topic} onChange={(e) => setTopic(e.target.value)} className="w-full min-h-[44px] rounded-md border border-strong bg-surface-alt px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none">
-              <option>WooCommerce Integration</option>
-              <option>API &amp; SDK Credentials</option>
-              <option>Merchant KYB &amp; Mainnet Readiness</option>
-              <option>Order Dispute Escalation</option>
+              {topics.map((item) => <option key={item}>{item}</option>)}
             </select>
           </label>
-          <label className="block space-y-1.5 text-xs font-medium text-ink-2">
-            <span>How can we help? (min 10 characters)</span>
-            <textarea required minLength={10} rows={4} value={message} onChange={(e) => setMessage(e.target.value)} className="w-full rounded-md border border-strong bg-surface-alt px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none" />
-          </label>
-          <div className="flex flex-wrap items-center gap-3">
-            <Button type="submit">Prepare Support Email</Button>
-            {onNavigate && (
-              <Button type="button" variant="secondary" onClick={() => onNavigate('transactions')}>
-                File Order Dispute Instead
-              </Button>
-            )}
+          <div className="rounded-md border border-subtle bg-surface-alt p-3 text-xs leading-relaxed text-ink-2">
+            <strong className="text-ink">Details to include:</strong> {topicGuidance[topic]}
           </div>
+          <label className="block space-y-1.5 text-xs font-medium text-ink-2">
+            <span>Order / Transaction Reference (optional)</span>
+            <input maxLength={120} value={orderReference} onChange={(e) => setOrderReference(e.target.value)} className="w-full min-h-[44px] rounded-md border border-strong bg-surface-alt px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none" />
+          </label>
+          <label className="block space-y-1.5 text-xs font-medium text-ink-2">
+            <span>Describe your issue (10–5000 characters)</span>
+            <textarea required minLength={10} maxLength={5000} rows={6} value={message} onChange={(e) => setMessage(e.target.value)} placeholder="Explain what happened, what you expected, and any relevant error or reference." className="w-full rounded-md border border-strong bg-surface-alt px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none" />
+          </label>
+          <div aria-hidden="true" className="absolute -left-[10000px] top-auto h-px w-px overflow-hidden">
+            <label>Leave this field empty<input tabIndex={-1} autoComplete="off" value={website} onChange={(e) => setWebsite(e.target.value)} /></label>
+          </div>
+          <p className="text-xs leading-relaxed text-ink-muted">Please do not submit passwords, private keys, wallet passphrases, recovery codes, identity documents, or payment-card details.</p>
+          <div className="flex flex-wrap items-center gap-3">
+            <Button type="submit" disabled={loading}>{loading ? 'Submitting Securely…' : 'Submit Support Request'}</Button>
+            {onNavigate && <Button type="button" variant="secondary" onClick={() => onNavigate('transactions')}>File Order Dispute Instead</Button>}
+          </div>
+          <p className="text-xs text-ink-muted">Support email: support@pi-trade-connect.site · Environment: {networkCopy.networkShortLabel}</p>
         </form>
       )}
     </div>
