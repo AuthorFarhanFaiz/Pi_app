@@ -1077,7 +1077,7 @@ export function createAuthRoutes(
         entityId: user.id,
         metadata: { remainingRecoveryCodes },
         ipAddress: ip,
-      });
+      }, auditStmt.entryHash);
       batchStatements.push(recoveryAudit.statement);
     }
     batchStatements.push(sessionInsertStmt, auditStmt.statement);
@@ -1722,7 +1722,7 @@ export function createAuthRoutes(
               entityId: userId,
               metadata: { remainingRecoveryCodes },
               ipAddress: ip,
-            });
+            }, auditStmt.entryHash);
             stmts.push(recAudit.statement);
           }
         }
@@ -2054,7 +2054,7 @@ export function createAuthRoutes(
               entityId: userId,
               metadata: { remainingRecoveryCodes },
               ipAddress: ip,
-            });
+            }, auditStmt.entryHash);
             stmts.push(recAudit.statement);
           }
         }
