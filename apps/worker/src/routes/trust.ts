@@ -69,7 +69,7 @@ export function createTrustRoutes() {
       'SELECT id, order_reference, status FROM orders WHERE id = ? AND merchant_id = ?'
     ).bind(c.req.param('orderId'), auth.merchantId).first<{ id: string; order_reference: string; status: string }>();
     if (!order) return c.json({ error: 'ORDER_NOT_FOUND' }, 404);
-    if (!['PAID', 'PROCESSING', 'FULFILLED'].includes(order.status)) {
+    if (!['PAID', 'PROCESSING', 'FULFILLED', 'DISPUTED'].includes(order.status)) {
       return c.json({ error: 'ORDER_NOT_READY_FOR_EVIDENCE', message: 'Evidence can only be attached to a paid order.' }, 409);
     }
 
@@ -184,8 +184,14 @@ export function createTrustRoutes() {
     if (!access.allowed) return c.json({ error: 'FORBIDDEN' }, 403);
     const disputes = await db.prepare(
       'SELECT * FROM order_disputes WHERE order_id = ? ORDER BY created_at DESC'
-    ).bind(String(access.order.id)).all();
-    return c.json({ disputes: disputes.results || [] });
+    ).bind(String(access.order.id)).all<Record<string, unknown>>();
+    const withEvents = await Promise.all((disputes.results || []).map(async (dispute) => {
+      const events = await db.prepare(
+        'SELECT id, actor_type, actor_user_id, event_type, notes, metadata_json, created_at FROM order_dispute_events WHERE dispute_id = ? ORDER BY created_at ASC'
+      ).bind(String(dispute.id)).all();
+      return { ...dispute, events: events.results || [] };
+    }));
+    return c.json({ disputes: withEvents });
   });
 
   app.post('/disputes/:disputeId/respond', requireAuth, async (c) => {
