@@ -1255,5 +1255,176 @@ export function createAdminRoutes(
     }
   });
 
+
+  // =========================================================================
+  // SUPER ADMIN ACCOUNT STATUS & SESSION GOVERNANCE
+  // =========================================================================
+
+  app.get('/users/:id/sessions', async (c) => {
+    const db = c.env.DB;
+    const auth = c.get('auth')!;
+    const govCheck = await requireSuperAdminGovernance(db, auth, c.env, { requireStepUp: false });
+    if (!govCheck.ok) {
+      return c.json({ error: govCheck.error, message: govCheck.message }, govCheck.status);
+    }
+
+    const targetId = c.req.param('id');
+    const target = await db
+      .prepare('SELECT id, email, full_name, role, status FROM users WHERE id = ?')
+      .bind(targetId)
+      .first<{ id: string; email: string | null; full_name: string; role: string; status: string }>();
+    if (!target) return c.json({ error: 'USER_NOT_FOUND' }, 404);
+
+    const sessions = await db
+      .prepare(
+        `SELECT id, ip_address, user_agent, created_at, expires_at
+         FROM sessions
+         WHERE user_id = ? AND expires_at > datetime('now')
+         ORDER BY created_at DESC
+         LIMIT 50`
+      )
+      .bind(targetId)
+      .all<Record<string, unknown>>();
+
+    return c.json({
+      user: { id: target.id, email: normalizePublicEmail(target.email), fullName: target.full_name, role: target.role, status: target.status },
+      sessions: sessions.results || [],
+      activeSessionCount: sessions.results?.length || 0,
+    });
+  });
+
+  app.post('/users/:id/revoke-sessions', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const rawBody = body && typeof body === 'object' ? (body as Record<string, unknown>) : {};
+    const db = c.env.DB;
+    const auth = c.get('auth')!;
+    const govCheck = await requireSuperAdminGovernance(db, auth, c.env, {
+      requireStepUp: true,
+      mfaCode: typeof rawBody.mfaCode === 'string' ? rawBody.mfaCode : undefined,
+      reauthPassword: typeof rawBody.reauthPassword === 'string' ? rawBody.reauthPassword : undefined,
+    });
+    if (!govCheck.ok) {
+      return c.json({ error: govCheck.error, message: govCheck.message }, govCheck.status);
+    }
+    const parsed = z.object({
+      reason: z.string().trim().min(5).max(300),
+      mfaCode: z.string().trim().min(6).max(12).optional(),
+      reauthPassword: z.string().min(1).max(128).optional(),
+    }).safeParse(body);
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
+
+    const targetId = c.req.param('id');
+    if (targetId === auth.userId) {
+      return c.json({ error: 'SELF_SESSION_REVOCATION_BLOCKED', message: 'Use the normal sign-out flow to end your own session.' }, 409);
+    }
+    const target = await db
+      .prepare('SELECT id, email, role FROM users WHERE id = ?')
+      .bind(targetId)
+      .first<{ id: string; email: string | null; role: string }>();
+    if (!target) return c.json({ error: 'USER_NOT_FOUND' }, 404);
+    if (target.role === UserRole.SUPER_ADMIN || (target.email || '').toLowerCase() === AUTHORIZED_SUPER_ADMIN_EMAIL) {
+      return c.json({ error: 'SUPER_ADMIN_IMMUTABLE', message: 'The protected Super Admin sessions cannot be revoked through user governance.' }, 403);
+    }
+
+    const auditStmt = await buildAuditInsertStatement(db, {
+      actorUserId: auth.userId,
+      actorRole: auth.role,
+      action: 'ADMIN_USER_SESSIONS_REVOKED',
+      entityType: 'user',
+      entityId: targetId,
+      natureOfChange: `Super Admin revoked all active sessions for user ${targetId}`,
+      metadata: { reason: parsed.data.reason, targetEmail: normalizePublicEmail(target.email) },
+      ipAddress: getClientIp(c.req.raw.headers),
+    });
+    const results = await db.batch([
+      db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(targetId),
+      db.prepare(
+        `INSERT INTO admin_actions (id, admin_user_id, action_type, target_type, target_id, reason, previous_state_json, new_state_json)
+         VALUES (?, ?, 'USER_SESSIONS_REVOKED', 'user', ?, ?, ?, ?)`
+      ).bind(generateId('adm'), auth.userId, targetId, parsed.data.reason, JSON.stringify({ sessions: 'active_or_expired' }), JSON.stringify({ sessions: 0 })),
+      auditStmt.statement,
+    ]);
+    return c.json({ revoked: true, userId: targetId, sessionsRevoked: results[0]?.meta?.changes || 0 });
+  });
+
+  app.patch('/users/:id/status', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const rawBody = body && typeof body === 'object' ? (body as Record<string, unknown>) : {};
+    const db = c.env.DB;
+    const auth = c.get('auth')!;
+    const govCheck = await requireSuperAdminGovernance(db, auth, c.env, {
+      requireStepUp: true,
+      mfaCode: typeof rawBody.mfaCode === 'string' ? rawBody.mfaCode : undefined,
+      reauthPassword: typeof rawBody.reauthPassword === 'string' ? rawBody.reauthPassword : undefined,
+    });
+    if (!govCheck.ok) {
+      return c.json({ error: govCheck.error, message: govCheck.message }, govCheck.status);
+    }
+    const parsed = z.object({
+      status: z.enum(['ACTIVE', 'SUSPENDED', 'LOCKED']),
+      reason: z.string().trim().min(5).max(300),
+      mfaCode: z.string().trim().min(6).max(12).optional(),
+      reauthPassword: z.string().min(1).max(128).optional(),
+    }).safeParse(body);
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
+
+    const targetId = c.req.param('id');
+    if (targetId === auth.userId) {
+      return c.json({ error: 'SELF_STATUS_CHANGE_BLOCKED', message: 'You cannot change your own account status.' }, 409);
+    }
+    const target = await db
+      .prepare('SELECT id, email, role, status FROM users WHERE id = ?')
+      .bind(targetId)
+      .first<{ id: string; email: string | null; role: string; status: string }>();
+    if (!target) return c.json({ error: 'USER_NOT_FOUND' }, 404);
+    if (target.role === UserRole.SUPER_ADMIN || (target.email || '').toLowerCase() === AUTHORIZED_SUPER_ADMIN_EMAIL) {
+      return c.json({ error: 'SUPER_ADMIN_IMMUTABLE', message: 'The protected Super Admin account cannot be changed through user governance.' }, 403);
+    }
+    if (target.status === parsed.data.status) {
+      return c.json({ updated: true, userId: targetId, status: target.status, sessionsRevoked: 0, unchanged: true });
+    }
+
+    const revokeSessions = parsed.data.status !== 'ACTIVE';
+    const auditStmt = await buildAuditInsertStatement(db, {
+      actorUserId: auth.userId,
+      actorRole: auth.role,
+      action: 'ADMIN_USER_STATUS_UPDATED',
+      entityType: 'user',
+      entityId: targetId,
+      natureOfChange: `Super Admin changed user status from ${target.status} to ${parsed.data.status}`,
+      metadata: { previousStatus: target.status, newStatus: parsed.data.status, reason: parsed.data.reason },
+      ipAddress: getClientIp(c.req.raw.headers),
+    });
+    const statements = [
+      db.prepare(`UPDATE users SET status = ?, updated_at = datetime('now') WHERE id = ? AND status = ?`)
+        .bind(parsed.data.status, targetId, target.status),
+    ];
+    if (revokeSessions) {
+      statements.push(db.prepare('DELETE FROM sessions WHERE user_id = ?'));
+      statements[1].bind(targetId);
+      statements.push(db.prepare('UPDATE api_credentials SET is_active = 0 WHERE merchant_id IN (SELECT id FROM merchants WHERE user_id = ?)'));
+      statements[2].bind(targetId);
+    }
+    statements.push(
+      db.prepare(
+        `INSERT INTO admin_actions (id, admin_user_id, action_type, target_type, target_id, reason, previous_state_json, new_state_json)
+         VALUES (?, ?, 'USER_STATUS_UPDATE', 'user', ?, ?, ?, ?)`
+      ).bind(generateId('adm'), auth.userId, targetId, parsed.data.reason, JSON.stringify({ status: target.status }), JSON.stringify({ status: parsed.data.status })),
+      auditStmt.statement
+    );
+    const results = await db.batch(statements);
+    if (results[0]?.meta?.changes !== 1) {
+      return c.json({ error: 'USER_STATUS_CONFLICT', message: 'User status changed concurrently; refresh and retry.' }, 409);
+    }
+    return c.json({
+      updated: true,
+      userId: targetId,
+      previousStatus: target.status,
+      status: parsed.data.status,
+      sessionsRevoked: revokeSessions ? results[1]?.meta?.changes || 0 : 0,
+      merchantApiKeysDisabled: revokeSessions ? results[2]?.meta?.changes || 0 : 0,
+    });
+  });
+
   return app;
 }
