@@ -515,6 +515,7 @@ export function verifyAuditLogChain(db: Database.Database): {
   totalEntries: number;
   verifiedEntries: number;
   brokenEntryId: string | null;
+  brokenReason: 'MISSING_ENTRY_HASH' | 'INVALID_ENTRY_HASH_FORMAT' | 'PREV_HASH_MISMATCH' | 'ENTRY_HASH_MISMATCH' | null;
 } {
   const rows = db
     .prepare(
@@ -533,7 +534,7 @@ export function verifyAuditLogChain(db: Database.Database): {
     metadata_json: string;
     nature_of_change: string;
     prev_hash: string;
-    entry_hash: string;
+    entry_hash: string | null;
     ip_address: string | null;
     created_at: string;
   }>;
@@ -542,17 +543,14 @@ export function verifyAuditLogChain(db: Database.Database): {
   let verifiedEntries = 0;
 
   for (const row of rows) {
-    if (!row.entry_hash) {
-      continue;
+    let brokenReason: 'MISSING_ENTRY_HASH' | 'INVALID_ENTRY_HASH_FORMAT' | 'PREV_HASH_MISMATCH' | 'ENTRY_HASH_MISMATCH' | null = null;
+    if (!row.entry_hash) brokenReason = 'MISSING_ENTRY_HASH';
+    else if (!/^[a-f0-9]{64}$/i.test(row.entry_hash)) brokenReason = 'INVALID_ENTRY_HASH_FORMAT';
+    else if (row.prev_hash !== expectedPrevHash) brokenReason = 'PREV_HASH_MISMATCH';
+    if (brokenReason) {
+      return { valid: false, totalEntries: rows.length, verifiedEntries, brokenEntryId: row.id, brokenReason };
     }
-    if (row.prev_hash !== expectedPrevHash) {
-      return {
-        valid: false,
-        totalEntries: rows.length,
-        verifiedEntries,
-        brokenEntryId: row.id,
-      };
-    }
+
     const recomputed = computeAuditEntryHash({
       prevHash: row.prev_hash,
       id: row.id,
@@ -572,18 +570,14 @@ export function verifyAuditLogChain(db: Database.Database): {
         totalEntries: rows.length,
         verifiedEntries,
         brokenEntryId: row.id,
+        brokenReason: 'ENTRY_HASH_MISMATCH',
       };
     }
-    expectedPrevHash = row.entry_hash;
+    expectedPrevHash = row.entry_hash!;
     verifiedEntries += 1;
   }
 
-  return {
-    valid: true,
-    totalEntries: rows.length,
-    verifiedEntries,
-    brokenEntryId: null,
-  };
+  return { valid: true, totalEntries: rows.length, verifiedEntries, brokenEntryId: null, brokenReason: null };
 }
 
 export function checkHighValueWebAuthnRequirement(
