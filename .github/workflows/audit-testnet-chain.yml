@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: testnet
     timeout-minutes: 15
-    if: ${{ github.event.inputs.confirm_read_only_analysis == 'ANALYZE_TESTNET_D1_READ_ONLY' }}
+    if: ${{ (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') || (github.event_name == 'workflow_dispatch' && github.event.inputs.confirm_read_only_analysis == 'ANALYZE_TESTNET_D1_READ_ONLY') }}
     steps:
       - name: Checkout main
         uses: actions/checkout@v6
