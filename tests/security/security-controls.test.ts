@@ -1022,7 +1022,7 @@ describe('Security Controls & Attack Prevention', () => {
     const suspRes = await fetch(`${baseUrl}/api/v1/admin/merchants/${jsonA.user.merchantId}/review`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: adminCookie, 'X-CSRF-Token': adminJson.csrfToken },
-      body: JSON.stringify({ decision: 'SUSPENDED', notes: 'Compliance hold test' }),
+      body: JSON.stringify({ decision: 'SUSPENDED', notes: 'Compliance hold test', reauthPassword: 'AdminPassword123!' }),
     });
     expect(suspRes.status).toBe(200);
 
