@@ -4175,6 +4175,43 @@ export function createMerchantsRoutes(
       return c.json({ error: 'INVALID_LIFECYCLE_TRANSITION', message: transition.reason }, 409);
     }
 
+    // Never let a seller self-certify delivery without attaching buyer-reviewable evidence.
+    // Pi payment completion is not proof that goods or services were delivered.
+    if (nextStage === OrderLifecycleStage.SHIPPED || nextStage === OrderLifecycleStage.IN_TRANSIT) {
+      const itemKinds = await db.prepare(
+        'SELECT DISTINCT item_type FROM order_items WHERE order_id = ?'
+      ).bind(orderId).all<{ item_type: string }>();
+      const containsPhysicalProduct = (itemKinds.results || []).some((row) => String(row.item_type).toUpperCase() === 'PRODUCT');
+      if (containsPhysicalProduct) {
+        const tracking = parsed.data.trackingNumber || String(order.tracking_number || '');
+        const carrier = parsed.data.carrier || String(order.shipment_carrier || '');
+        if (!tracking || !carrier) {
+          return c.json({
+            error: 'SHIPMENT_TRACKING_REQUIRED',
+            message: 'Physical product orders require a carrier and tracking number before they can be marked shipped.',
+          }, 409);
+        }
+      }
+    }
+
+    if (nextStage === OrderLifecycleStage.DELIVERED) {
+      const evidence = await db.prepare(
+        `SELECT evidence_type FROM order_fulfillment_evidence
+         WHERE order_id = ? AND evidence_type IN ('DELIVERY_PROOF', 'DIGITAL_DELIVERY', 'SERVICE_DELIVERABLE')
+         LIMIT 1`
+      ).bind(orderId).first<{ evidence_type: string }>().catch((err) => {
+        const message = err instanceof Error ? err.message : String(err ?? '');
+        if (/no such table|no such column/i.test(message)) return null;
+        throw err;
+      });
+      if (!evidence) {
+        return c.json({
+          error: 'DELIVERY_EVIDENCE_REQUIRED',
+          message: 'Attach delivery proof, digital delivery evidence, or a service deliverable before marking this order delivered.',
+        }, 409);
+      }
+    }
+
     const legacyStatus = mapLifecycleStageToLegacyOrderStatus(nextStage);
     const stageLabel = STAGE_LABELS[nextStage];
     const hasShipmentDetails = Boolean(
