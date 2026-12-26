@@ -28,10 +28,6 @@ function escapeHtml(value: string): string {
   })[char] || char);
 }
 
-function plainText(value: string): string {
-  return value.replace(/[\r\n\t]+/g, ' ').trim();
-}
-
 export function createSupportRoutes() {
   const app = new Hono<{ Bindings: WorkerEnv; Variables: WorkerVariables }>();
 
