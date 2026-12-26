@@ -64,7 +64,7 @@ export function Navbar({ currentPage, onNavigate, user }: NavbarProps) {
   };
 
   return (
-    <header className="sticky top-0 z-40 border-b border-subtle bg-canvas/95 backdrop-blur-md">
+    <header className="hidden md:block sticky top-0 z-40 border-b border-subtle bg-canvas/95 backdrop-blur-md">
       <div className="mx-auto flex h-14 sm:h-16 max-w-7xl items-center justify-between gap-3 px-4 sm:px-6">
         <button
           type="button"
