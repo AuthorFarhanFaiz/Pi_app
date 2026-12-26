@@ -44,6 +44,7 @@ migrations_dir = "database/d1/migrations"
 
 # Public, non-secret Mainnet runtime configuration variables
 [vars]
+EMAIL_FROM = "TRADE CONNECT PI <no-reply@pi-trade-connect.site>"
 ENVIRONMENT = "production"
 APP_URL = "https://pi-trade-connect.site"
 ALLOWED_ORIGINS = "https://pi-trade-connect.site,https://www.pi-trade-connect.site,https://pi-app-mainnet.farhanfaiz-author.workers.dev"
