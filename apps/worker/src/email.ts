@@ -141,7 +141,7 @@ export async function sendTransactionalEmail(
     body: JSON.stringify({
       from,
       to: [message.to],
-      reply_to: env.SUPPORT_EMAIL?.trim() || SUPPORT_FALLBACK,
+      reply_to: message.replyTo?.trim() || env.SUPPORT_EMAIL?.trim() || SUPPORT_FALLBACK,
       subject: message.subject,
       html: message.html,
       text: message.text,
