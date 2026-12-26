@@ -1852,7 +1852,10 @@ export function MerchantDashboardPage({
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setSection(item.id)}
+                onClick={() => {
+                  setSection(item.id);
+                  if (item.id === 'orders') void loadDashboard();
+                }}
                 className={`shrink-0 lg:block lg:w-full min-h-[40px] rounded-md px-3 py-2 text-left text-xs font-medium whitespace-nowrap lg:truncate cursor-pointer transition-colors ${
                   section === item.id
                     ? 'bg-accent-fill text-[#0B0D12] font-semibold'
@@ -2743,7 +2746,12 @@ export function MerchantDashboardPage({
                   </div>
                 </div>
                 {recentOrders.length === 0 ? (
-                  <p className="text-xs text-ink-muted">No buyer orders received yet.</p>
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <p className="text-xs text-ink-muted">No buyer orders received yet. Refresh to check the latest merchant-side orders.</p>
+                    <Button type="button" size="sm" variant="secondary" onClick={() => void loadDashboard()}>
+                      Refresh Orders
+                    </Button>
+                  </div>
                 ) : (
                   <>
                     <div className="md:hidden space-y-2.5">
