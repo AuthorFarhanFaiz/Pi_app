@@ -486,6 +486,10 @@ export function AuthRegisterPage({
   ) => {
     setError('');
     setMessage('');
+    if (mode === 'link' && !stepUp) {
+      setLinkStepUpOpen(true);
+      return;
+    }
     try {
       const cfg = publicConfig ?? (await fetchPublicPiConfig());
 
@@ -509,9 +513,13 @@ export function AuthRegisterPage({
             throw new Error('Pi Network authentication did not return an access token.');
           }
           if (mode === 'link') {
-            await apiRequest('/api/v1/auth/pi-verify', {
+            await apiRequest('/api/v1/auth/pi-link', {
               method: 'POST',
-              body: JSON.stringify({ accessToken: authRes.accessToken }),
+              body: JSON.stringify({
+                accessToken: authRes.accessToken,
+                reauthPassword: stepUp?.reauthPassword,
+                mfaCode: stepUp?.mfaCode,
+              }),
             });
             await refreshMe();
             void flushPendingIncompletePayments();

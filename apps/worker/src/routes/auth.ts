@@ -2779,6 +2779,126 @@ export function createAuthRoutes(
     return c.json({ mfaEnabled: false, recoveryCodesRemaining: 0 });
   });
 
+  // Dedicated account-linking endpoint: unlike checkout identity verification,
+  // linking an existing account always requires fresh password or TOTP proof.
+  app.post('/pi-link', authLimiter, requireAuth, async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = z.object({
+      accessToken: z.string().min(10).max(4096),
+      reauthPassword: z.string().min(1).max(128).optional(),
+      mfaCode: z.string().min(6).max(32).optional(),
+    }).safeParse(body);
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
+
+    const db = c.env.DB;
+    const auth = c.get('auth')!;
+    const csrfHeader = c.req.header('x-csrf-token') || '';
+    if (!csrfHeader || !auth.csrfToken || !(await timingSafeStringEqualAsync(csrfHeader, auth.csrfToken))) {
+      return c.json({ error: 'CSRF_VALIDATION_FAILED', message: 'Invalid or missing X-CSRF-Token header.' }, 403);
+    }
+    if (auth.sessionId && csrfHeader.includes('.')) {
+      const [nonce, sig] = csrfHeader.split('.');
+      const expectedSig = (await hmacSha256HexAsync(c.get('runtimeConfig').sessionSecret, `${auth.sessionId}.${nonce}`)).slice(0, 32);
+      if (!sig || !(await timingSafeStringEqualAsync(sig, expectedSig))) {
+        return c.json({ error: 'CSRF_VALIDATION_FAILED', message: 'Session CSRF signature verification failed.' }, 403);
+      }
+    }
+    const account = await db
+      .prepare('SELECT id, password_hash, mfa_enabled, mfa_secret, mfa_last_used_step FROM users WHERE id = ?')
+      .bind(auth.userId)
+      .first<{
+        id: string;
+        password_hash: string | null;
+        mfa_enabled: number;
+        mfa_secret: string | null;
+        mfa_last_used_step: number | null;
+      }>();
+    if (!account) return c.json({ error: 'UNAUTHORIZED', message: 'Account not found.' }, 401);
+
+    let stepUpVerified = false;
+    if (parsed.data.reauthPassword && account.password_hash) {
+      stepUpVerified = await verifyPasswordAsync(parsed.data.reauthPassword, account.password_hash);
+    }
+    if (!stepUpVerified && parsed.data.mfaCode && account.mfa_enabled && account.mfa_secret) {
+      const secret = await decryptMfaSecretAsync(account.mfa_secret, c.env);
+      const stepCheck = secret
+        ? await verifyTotpCodeWithStepAsync(secret, parsed.data.mfaCode, account.mfa_last_used_step)
+        : { valid: false, matchedStep: null, replayed: false };
+      if (stepCheck.replayed) {
+        return c.json({ error: 'MFA_CODE_REPLAYED', message: 'Wait for the next authenticator code and try again.' }, 401);
+      }
+      if (stepCheck.valid && stepCheck.matchedStep !== null) {
+        const consumed = await db.prepare(
+          "UPDATE users SET mfa_last_used_step = ?, updated_at = datetime('now') WHERE id = ? AND (mfa_last_used_step IS NULL OR mfa_last_used_step < ?)"
+        ).bind(stepCheck.matchedStep, auth.userId, stepCheck.matchedStep).run();
+        stepUpVerified = (consumed.meta?.changes || 0) === 1;
+      }
+    }
+    if (!stepUpVerified) {
+      return c.json({
+        error: parsed.data.reauthPassword || parsed.data.mfaCode ? 'STEP_UP_VERIFICATION_FAILED' : 'STEP_UP_VERIFICATION_REQUIRED',
+        message: 'Enter your current account password or a fresh 6-digit authenticator code before linking Pi.',
+      }, parsed.data.reauthPassword || parsed.data.mfaCode ? 401 : 403);
+    }
+
+    const piClient = getPiClient(c);
+    let piUser: { uid: string; username: string; wallet_address?: string };
+    try {
+      piUser = await piClient.verifyUserAccessToken(parsed.data.accessToken);
+    } catch (err) {
+      return c.json({
+        error: 'INVALID_PI_TOKEN',
+        message: err instanceof Error ? err.message : 'Unable to verify Pi access token.',
+      }, 401);
+    }
+    const piUid = (piUser.uid || '').trim();
+    const piUsername = (piUser.username || '').trim();
+    if (!piUid || !piUsername) {
+      return c.json({ error: 'INVALID_PI_PROFILE', message: 'Pi Network did not return a valid Pioneer profile.' }, 401);
+    }
+
+    const conflictUser = await db.prepare('SELECT id FROM users WHERE pi_uid = ? AND id != ?')
+      .bind(piUid, auth.userId).first<{ id: string }>();
+    if (conflictUser) {
+      return c.json({
+        error: 'PI_IDENTITY_ALREADY_LINKED',
+        message: 'This Pi identity is linked to another account. Sign in to that original account or contact support for a verified recovery review. No account data has been changed.',
+      }, 409);
+    }
+
+    const walletAddress = piUser.wallet_address?.trim() || null;
+    const auditStmt = await buildAuditInsertStatement(db, {
+      actorUserId: auth.userId,
+      actorRole: auth.role,
+      action: 'PI_ACCOUNT_LINKED',
+      entityType: 'user',
+      entityId: auth.userId,
+      natureOfChange: `Linked Pi Network identity @${piUsername} via native Pi Browser SDK (${piClient.getMode()}) after fresh step-up verification`,
+      metadata: { piUid, piUsername, mode: piClient.getMode(), stepUp: parsed.data.reauthPassword ? 'PASSWORD' : 'TOTP' },
+      ipAddress: getClientIp(c.req.raw.headers),
+    });
+    try {
+      await db.batch([
+        db.prepare(`UPDATE users
+          SET pi_uid = ?, pi_username = ?, pi_wallet_address = COALESCE(?, pi_wallet_address),
+              pi_linked_at = COALESCE(pi_linked_at, datetime('now')), updated_at = datetime('now')
+          WHERE id = ? AND (pi_uid IS NULL OR pi_uid = ?)`)
+          .bind(piUid, piUsername, walletAddress, auth.userId, piUid),
+        auditStmt.statement,
+      ]);
+    } catch (err) {
+      if (!isMissingSchemaError(err)) throw err;
+      await db.batch([
+        db.prepare(`UPDATE users
+          SET pi_uid = ?, pi_username = ?, pi_wallet_address = COALESCE(?, pi_wallet_address), updated_at = datetime('now')
+          WHERE id = ? AND (pi_uid IS NULL OR pi_uid = ?)`)
+          .bind(piUid, piUsername, walletAddress, auth.userId, piUid),
+        auditStmt.statement,
+      ]);
+    }
+    return c.json({ linked: true, piUid, piUsername, piWalletAddress: walletAddress, mode: piClient.getMode() });
+  });
+
   app.post('/pi-verify', requireAuth, async (c) => {
     const body = await c.req.json().catch(() => null);
     const parsed = z.object({ accessToken: z.string().min(10) }).safeParse(body);

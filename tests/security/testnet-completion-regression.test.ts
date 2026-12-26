@@ -1016,6 +1016,23 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       expect(dupLinkRes.status).toBe(409);
       expect(((await dupLinkRes.json()) as { error: string }).error).toBe('PI_IDENTITY_ALREADY_LINKED');
 
+      // Dedicated native account linking requires CSRF + fresh password/TOTP step-up.
+      const noStepUpLinkRes = await call('/api/v1/auth/pi-link', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: otherCookie, 'X-CSRF-Token': otherJson.csrfToken },
+        body: JSON.stringify({ accessToken: piToken }),
+      });
+      expect(noStepUpLinkRes.status).toBe(403);
+      expect(((await noStepUpLinkRes.json()) as { error: string }).error).toBe('STEP_UP_VERIFICATION_REQUIRED');
+
+      const verifiedConflictLinkRes = await call('/api/v1/auth/pi-link', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: otherCookie, 'X-CSRF-Token': otherJson.csrfToken },
+        body: JSON.stringify({ accessToken: piToken, reauthPassword: 'OtherPassword123!' }),
+      });
+      expect(verifiedConflictLinkRes.status).toBe(409);
+      expect(((await verifiedConflictLinkRes.json()) as { error: string }).error).toBe('PI_IDENTITY_ALREADY_LINKED');
+
       // Pi-only buyer can checkout without buyerEmail, pay, view history, add private note, file dispute, check invoices
       const merchReg = await call('/api/v1/auth/register', {
         method: 'POST',
