@@ -1,0 +1,61 @@
+name: Apply Cloudflare Mainnet D1 Migrations
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_mainnet_migration:
+        description: "Type APPLY_MAINNET_D1_MIGRATIONS to confirm production database migration"
+        required: true
+        type: string
+      confirm_mainnet_readiness:
+        description: "Confirm Mainnet D1, Pi Mainnet app configuration, and production secrets have been independently verified"
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pi-trade-connect-mainnet-d1-migrations
+  cancel-in-progress: false
+
+jobs:
+  migrate_mainnet:
+    name: Guard & Apply Mainnet D1 Migrations
+    runs-on: ubuntu-latest
+    environment: mainnet-production
+    timeout-minutes: 15
+    if: ${{ inputs.confirm_mainnet_migration == 'APPLY_MAINNET_D1_MIGRATIONS' && inputs.confirm_mainnet_readiness == true }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify required Mainnet migration is present
+        run: test -s database/d1/migrations/0017_support_tickets.sql
+
+      - name: Validate Mainnet migration isolation (check only)
+        run: npx tsx scripts/deploy-guard.ts migrate-mainnet --check-only
+
+      - name: Apply guarded remote Mainnet D1 migrations
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_MAINNET_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_MAINNET_ACCOUNT_ID }}
+          MAINNET_MIGRATE_APPROVED: "true"
+          MAINNET_READINESS_VERIFIED: ${{ inputs.confirm_mainnet_readiness }}
+        run: npx tsx scripts/deploy-guard.ts migrate-mainnet --remote
+
+      - name: Verify Mainnet migration history
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_MAINNET_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_MAINNET_ACCOUNT_ID }}
+        run: npx --yes wrangler@4.166.0 d1 migrations list pi-trade-connect-mainnet-db --remote --config wrangler.mainnet.toml
