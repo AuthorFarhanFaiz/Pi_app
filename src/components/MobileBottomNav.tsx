@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Compass, Home, Menu, Receipt, ShoppingBag, Store, X } from 'lucide-react';
 import type { AuthUser, PageRoute } from '../lib/api';
 import { PrivacyModeToggle } from '../lib/privacy';
+import { useCart } from '../lib/cart';
 import { ThemeToggle } from '../lib/theme';
 
 interface MobileBottomNavProps {
@@ -12,6 +13,7 @@ interface MobileBottomNavProps {
 
 export function MobileBottomNav({ currentPage, user, onNavigate }: MobileBottomNavProps) {
   const [sheetOpen, setSheetOpen] = useState(false);
+  const { setDrawerOpen: setCartDrawerOpen } = useCart();
   const isAdmin = user?.role === 'ADMIN' || user?.role === 'SUPER_ADMIN';
   const isMerchant = user?.role === 'MERCHANT';
 
@@ -125,6 +127,10 @@ export function MobileBottomNav({ currentPage, user, onNavigate }: MobileBottomN
             <div className="grid grid-cols-1 gap-4 text-sm">
               <div className="space-y-1">
                 <div className="text-[11px] font-medium text-ink-muted">Assistant, Buyer &amp; Orders</div>
+                <button type="button" onClick={() => { setSheetOpen(false); setCartDrawerOpen(true); }} className="flex min-h-[44px] w-full items-center gap-2 rounded-md px-3 text-left text-ink hover:bg-surface-hover cursor-pointer">
+                  <ShoppingBag className="h-4 w-4 text-accent" aria-hidden="true" />
+                  Shopping Cart
+                </button>
                 <button type="button" onClick={() => handleGo('ai')} className="flex min-h-[44px] w-full items-center rounded-md px-3 text-left text-accent font-semibold hover:bg-surface-hover cursor-pointer">
                   TRADE CONNECT AI Assistant
                 </button>
