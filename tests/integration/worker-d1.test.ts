@@ -428,6 +428,31 @@ describe('Cloudflare Workers + Hono + D1 Full-Stack Suite', () => {
       );
       expect(mfaEnableRes.status).toBe(200);
 
+      // KYB references are encrypted before persistence on the Worker/D1 path.
+      const kybSubmitRes = await workerEntry.fetch(
+        new Request('https://pi-app.farhanfaiz-author.workers.dev/api/v1/merchants/verification', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Cookie: merchCookie,
+            'X-CSRF-Token': merchLoginData.csrfToken,
+          },
+          body: JSON.stringify({
+            submissionType: 'BUSINESS_KYB',
+            documentReference: 'US-WORKER-REG-88421',
+            jurisdiction: 'US',
+          }),
+        }),
+        env,
+        {} as ExecutionContext
+      );
+      expect(kybSubmitRes.status).toBe(201);
+      const storedKyb = db
+        .prepare('SELECT document_reference FROM merchant_verifications WHERE merchant_id = ?')
+        .get(merchRegData.user.merchantId) as { document_reference: string };
+      expect(storedKyb.document_reference).toMatch(/^v1\\./);
+      expect(storedKyb.document_reference).not.toContain('US-WORKER-REG-88421');
+
       // Create API key + Webhook + Product
       const keyRes = await workerEntry.fetch(
         new Request('https://pi-app.farhanfaiz-author.workers.dev/api/v1/merchants/api-keys', {
