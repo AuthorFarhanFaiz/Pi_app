@@ -2111,7 +2111,7 @@ export function AdminDashboardPage({
                     <StatusText tone={chainStatus.valid ? 'good' : 'bad'}>
                       {chainStatus.valid
                         ? `SHA-256 hash chain verified · ${chainStatus.verifiedEntries}/${chainStatus.totalEntries} entries intact`
-                        : `Integrity warning: broken hash chain at ${chainStatus.brokenEntryId}`}
+                        : `Integrity warning: ${chainStatus.brokenReason || 'chain mismatch'} at ${chainStatus.brokenEntryId}`}
                     </StatusText>
                   )}
                 </div>
