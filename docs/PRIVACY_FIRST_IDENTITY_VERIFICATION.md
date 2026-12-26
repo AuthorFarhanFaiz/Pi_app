@@ -36,9 +36,9 @@ A verification provider may temporarily process a document when legally and tech
 
 ## Current implementation status
 
-The repository currently has a legacy merchant KYB submission field named `document_reference`. It accepts a business registration/tax reference string and stores it for manual review; it is not a hosted identity-verification integration. This legacy behavior must not be described as document-free KYC.
+The repository has a legacy merchant KYB field named `document_reference`. New submissions are AES-256-GCM encrypted at rest using the dedicated credential-encryption key; Admin APIs expose only an encryption/legacy-status label and never return the reference value. Older rows created before this hardening may still contain plaintext references and are explicitly labeled as legacy until a separately backed-up, audited re-encryption job is run. This is manual business-reference review, not a hosted identity-verification integration. This legacy behavior must not be described as document-free KYC.
 
-No identity provider has been selected or configured yet. Until one is approved and integrated, TRADE CONNECT PI must not claim that customer identity has been legally verified. Provider selection and jurisdictional review are prerequisites for enabling the flow described above.
+No identity provider has been selected or configured yet. The current manual KYB queue does not legally verify an individual's identity. Until a provider is selected, contracted, configured, and its signed callback flow is integrated, TRADE CONNECT PI must not claim that customer identity has been legally verified. Provider selection and jurisdictional review are prerequisites for enabling the flow described above.
 
 ## Recommended rollout
 

@@ -4579,10 +4579,11 @@ export function MerchantDashboardPage({
 
               <form onSubmit={handleSubmitKyb} className="rounded-lg border border-subtle bg-surface p-6 space-y-4">
                 <h2 className="font-display text-lg font-semibold text-ink">Business Verification (KYB)</h2>
+                <p className="text-sm text-ink-muted">Manual business-reference review only. References are encrypted at rest. Do not enter CNIC/passport numbers or upload identity documents here; third-party identity verification is not yet enabled.</p>
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                   <input
                     required
-                    placeholder="Business Registration / Tax Reference"
+                    placeholder="Business Registration Reference (not CNIC/passport)"
                     value={kybDoc}
                     onChange={(e) => setKybDoc(e.target.value)}
                     className={inputClass}

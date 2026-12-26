@@ -714,12 +714,18 @@ export function createMerchantsRouter(
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'VALIDATION_ERROR' });
 
+    let encryptedDocumentReference: string;
+    try {
+      encryptedDocumentReference = encryptSecret(parsed.data.documentReference.trim());
+    } catch {
+      return res.status(503).json({ error: 'VERIFICATION_STORAGE_UNAVAILABLE' });
+    }
     const verId = `ver_${crypto.randomUUID().replace(/-/g, '')}`;
     const tx = db.transaction(() => {
       db.prepare(
         `INSERT INTO merchant_verifications (id, merchant_id, submission_type, document_reference, jurisdiction, status)
          VALUES (?, ?, ?, ?, ?, 'PENDING_REVIEW')`
-      ).run(verId, merchantId, parsed.data.submissionType, parsed.data.documentReference, parsed.data.jurisdiction);
+      ).run(verId, merchantId, parsed.data.submissionType, encryptedDocumentReference, parsed.data.jurisdiction);
 
       db.prepare("UPDATE merchants SET verification_status = 'PENDING_REVIEW', updated_at = datetime('now') WHERE id = ?").run(merchantId);
 

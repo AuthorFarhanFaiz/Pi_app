@@ -355,7 +355,7 @@ export function createAdminRouter(
     const merchants = db
       .prepare(
         `SELECT m.*, u.email, u.full_name,
-                (SELECT document_reference FROM merchant_verifications mv WHERE mv.merchant_id = m.id ORDER BY submitted_at DESC LIMIT 1) as latest_kyb_doc
+                (SELECT CASE WHEN mv.document_reference LIKE 'v1.%' THEN 'Encrypted reference on file' ELSE 'Legacy plaintext reference on file — remediation required' END FROM merchant_verifications mv WHERE mv.merchant_id = m.id ORDER BY submitted_at DESC LIMIT 1) as latest_kyb_doc
          FROM merchants m
          JOIN users u ON u.id = m.user_id
          ORDER BY m.created_at DESC

@@ -826,7 +826,7 @@ export function AdminDashboardPage({
                             </StatusText>
                           </div>
                           <div className="font-mono text-[11px] text-ink-muted">
-                            Doc Ref: {String(m.latest_kyb_doc || 'Not submitted')}
+                            Verification reference: {String(m.latest_kyb_doc || 'Not submitted')}
                           </div>
                           <div className="grid grid-cols-3 gap-2 pt-1">
                             <Button
