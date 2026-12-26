@@ -243,6 +243,7 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       expect(invalidSessionStepUp.status).toBe(401);
       expect(((await invalidSessionStepUp.json()) as { error: string }).error).toBe('INVALID_STEP_UP_CREDENTIALS');
 
+      const stepUpCode = await generateTotpCodeAsync(secret, 1);
       const validSessionStepUp = await call(`/api/v1/admin/users/${buyerJson.user.id}/sessions`, {
         method: 'POST',
         headers: {
@@ -250,7 +251,7 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
           Cookie: ownerCookie,
           'X-CSRF-Token': ownerJson.csrfToken,
         },
-        body: JSON.stringify({ mfaCode: await generateTotpCodeAsync(secret) }),
+        body: JSON.stringify({ mfaCode: stepUpCode }),
       });
       expect(validSessionStepUp.status).toBe(200);
       const sessionInspection = (await validSessionStepUp.json()) as {
@@ -270,6 +271,19 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       expect(JSON.stringify(sessionInspection)).not.toMatch(/session[_-]?token|token[_-]?hash/i);
       expect(JSON.stringify(sessionInspection)).not.toContain('ptc_session');
 
+      // The same TOTP time-step must not authorize a second privileged action.
+      const replayedStepUp = await call(`/api/v1/admin/users/${buyerJson.user.id}/sessions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: ownerCookie,
+          'X-CSRF-Token': ownerJson.csrfToken,
+        },
+        body: JSON.stringify({ mfaCode: stepUpCode }),
+      });
+      expect(replayedStepUp.status).toBe(401);
+      expect(((await replayedStepUp.json()) as { error: string }).error).toBe('INVALID_STEP_UP_CREDENTIALS');
+
       // The protected Super Admin account must not be inspectable through user governance,
       // even when the caller supplies valid fresh step-up proof.
       const protectedOwnerSessions = await call(`/api/v1/admin/users/${ownerJson.user.id}/sessions`, {
@@ -279,7 +293,7 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
           Cookie: ownerCookie,
           'X-CSRF-Token': ownerJson.csrfToken,
         },
-        body: JSON.stringify({ mfaCode: await generateTotpCodeAsync(secret) }),
+        body: JSON.stringify({ reauthPassword: 'OwnerPassword123!' }),
       });
       expect(protectedOwnerSessions.status).toBe(403);
       expect(((await protectedOwnerSessions.json()) as { error: string }).error).toBe('SUPER_ADMIN_IMMUTABLE');
@@ -295,7 +309,7 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
         body: JSON.stringify({
           status: 'LOCKED',
           reason: 'Regression test account lock',
-          mfaCode: await generateTotpCodeAsync(secret),
+          reauthPassword: 'OwnerPassword123!',
         }),
       });
       expect(lockBuyer.status).toBe(200);
@@ -311,7 +325,7 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
         body: JSON.stringify({
           status: 'ACTIVE',
           reason: 'Regression test account reactivation',
-          mfaCode: await generateTotpCodeAsync(secret),
+          reauthPassword: 'OwnerPassword123!',
         }),
       });
       expect(unlockBuyer.status).toBe(200);
