@@ -212,6 +212,111 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
         body: JSON.stringify({ code: await generateTotpCodeAsync(secret) }),
       });
 
+      // Session metadata is sensitive: require step-up, accept proof only in a POST body,
+      // and never return internal session IDs, session tokens, or token hashes.
+      const legacySessionGet = await call(`/api/v1/admin/users/${buyerJson.user.id}/sessions`, {
+        headers: { Cookie: ownerCookie },
+      });
+      expect(legacySessionGet.status).toBe(404);
+
+      const missingSessionStepUp = await call(`/api/v1/admin/users/${buyerJson.user.id}/sessions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: ownerCookie,
+          'X-CSRF-Token': ownerJson.csrfToken,
+        },
+        body: JSON.stringify({}),
+      });
+      expect(missingSessionStepUp.status).toBe(403);
+      expect(((await missingSessionStepUp.json()) as { error: string }).error).toBe('STEP_UP_VERIFICATION_REQUIRED');
+
+      const invalidSessionStepUp = await call(`/api/v1/admin/users/${buyerJson.user.id}/sessions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: ownerCookie,
+          'X-CSRF-Token': ownerJson.csrfToken,
+        },
+        body: JSON.stringify({ mfaCode: 'not-a-code' }),
+      });
+      expect(invalidSessionStepUp.status).toBe(401);
+      expect(((await invalidSessionStepUp.json()) as { error: string }).error).toBe('INVALID_STEP_UP_CREDENTIALS');
+
+      const validSessionStepUp = await call(`/api/v1/admin/users/${buyerJson.user.id}/sessions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: ownerCookie,
+          'X-CSRF-Token': ownerJson.csrfToken,
+        },
+        body: JSON.stringify({ mfaCode: await generateTotpCodeAsync(secret) }),
+      });
+      expect(validSessionStepUp.status).toBe(200);
+      const sessionInspection = (await validSessionStepUp.json()) as {
+        sessions: Array<Record<string, unknown>>;
+        activeSessionCount: number;
+      };
+      expect(sessionInspection.activeSessionCount).toBeGreaterThan(0);
+      expect(sessionInspection.sessions[0]).toEqual(
+        expect.objectContaining({
+          created_at: expect.any(String),
+          expires_at: expect.any(String),
+        })
+      );
+      expect(sessionInspection.sessions[0]).toHaveProperty('ip_address');
+      expect(sessionInspection.sessions[0]).toHaveProperty('user_agent');
+      expect(sessionInspection.sessions[0]).not.toHaveProperty('id');
+      expect(JSON.stringify(sessionInspection)).not.toMatch(/session[_-]?token|token[_-]?hash/i);
+      expect(JSON.stringify(sessionInspection)).not.toContain('ptc_session');
+
+      // The protected Super Admin account must not be inspectable through user governance,
+      // even when the caller supplies valid fresh step-up proof.
+      const protectedOwnerSessions = await call(`/api/v1/admin/users/${ownerJson.user.id}/sessions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: ownerCookie,
+          'X-CSRF-Token': ownerJson.csrfToken,
+        },
+        body: JSON.stringify({ mfaCode: await generateTotpCodeAsync(secret) }),
+      });
+      expect(protectedOwnerSessions.status).toBe(403);
+      expect(((await protectedOwnerSessions.json()) as { error: string }).error).toBe('SUPER_ADMIN_IMMUTABLE');
+
+      // LOCKED is a supported governance state; reactivation does not restore revoked sessions.
+      const lockBuyer = await call(`/api/v1/admin/users/${buyerJson.user.id}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: ownerCookie,
+          'X-CSRF-Token': ownerJson.csrfToken,
+        },
+        body: JSON.stringify({
+          status: 'LOCKED',
+          reason: 'Regression test account lock',
+          mfaCode: await generateTotpCodeAsync(secret),
+        }),
+      });
+      expect(lockBuyer.status).toBe(200);
+      expect(((await lockBuyer.json()) as { status: string }).status).toBe('LOCKED');
+
+      const unlockBuyer = await call(`/api/v1/admin/users/${buyerJson.user.id}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: ownerCookie,
+          'X-CSRF-Token': ownerJson.csrfToken,
+        },
+        body: JSON.stringify({
+          status: 'ACTIVE',
+          reason: 'Regression test account reactivation',
+          mfaCode: await generateTotpCodeAsync(secret),
+        }),
+      });
+      expect(unlockBuyer.status).toBe(200);
+      expect(((await unlockBuyer.json()) as { status: string }).status).toBe('ACTIVE');
+
       // 4. GET /api/v1/admin/users lists accounts safely without leaking password_hash or mfa_secret
       const usersListRes = await call('/api/v1/admin/users', { headers: { Cookie: ownerCookie } });
       expect(usersListRes.status).toBe(200);
