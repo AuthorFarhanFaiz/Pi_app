@@ -807,7 +807,7 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       await fetch(`${baseUrl}/api/v1/admin/merchants/${merchJson.user.merchantId}/review`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Cookie: ownerCookie, 'X-CSRF-Token': ownerJson.csrfToken },
-        body: JSON.stringify({ decision: 'SUSPENDED', notes: 'Hide suspended storefront listings' }),
+        body: JSON.stringify({ decision: 'SUSPENDED', notes: 'Hide suspended storefront listings', reauthPassword: 'OwnerPassword123!' }),
       });
       const listingsRes = await fetch(`${baseUrl}/api/v1/commerce/listings`);
       const listingsJson = (await listingsRes.json()) as { products: Array<{ id: string }> };
