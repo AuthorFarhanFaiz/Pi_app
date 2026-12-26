@@ -851,6 +851,24 @@ export function AdminDashboardPage({
               </div>
 
               {isSuperAdmin && (
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 rounded-lg border border-subtle bg-surface-alt p-3">
+                  <InputField
+                    label="Step-Up 6-Digit 2FA Code"
+                    placeholder="Fresh authenticator code"
+                    value={stepUpMfaCode}
+                    onChange={(e) => setStepUpMfaCode(e.target.value)}
+                    className="font-mono"
+                  />
+                  <PasswordInput
+                    label="Or Re-enter Account Password"
+                    placeholder="Alternative step-up confirmation"
+                    value={stepUpPassword}
+                    onChange={(e) => setStepUpPassword(e.target.value)}
+                  />
+                </div>
+              )}
+
+              {isSuperAdmin && (
                 <div className="rounded-lg border border-subtle bg-surface-alt p-3 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
@@ -871,21 +889,6 @@ export function AdminDashboardPage({
                         value={kybBackupReference}
                         onChange={(e) => setKybBackupReference(e.target.value)}
                       />
-                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                        <InputField
-                          label="Fresh Super Admin 2FA Code"
-                          placeholder="6-digit code"
-                          value={stepUpMfaCode}
-                          onChange={(e) => setStepUpMfaCode(e.target.value)}
-                          className="font-mono"
-                        />
-                        <PasswordInput
-                          label="Or Re-enter Super Admin Password"
-                          placeholder="Account password"
-                          value={stepUpPassword}
-                          onChange={(e) => setStepUpPassword(e.target.value)}
-                        />
-                      </div>
                       <Button type="button" onClick={() => void handleLegacyKybBackfill()} disabled={kybBackfillBusy}>
                         {kybBackfillBusy ? 'Encrypting…' : 'Encrypt Next 25 References'}
                       </Button>
