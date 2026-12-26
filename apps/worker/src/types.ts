@@ -48,6 +48,7 @@ export interface WorkerEnv {
   GEMINI_API_KEY?: string;
   AI_API_KEY?: string;
   RESEND_API_KEY?: string;
+  TESTNET_OWNER_PROVISIONING_TOKEN?: string;
 
   [key: string]: unknown;
 }
