@@ -362,7 +362,7 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
         body: JSON.stringify({
           role: 'ADMIN',
           reason: 'Promote trusted operations lead to ADMIN',
-          mfaCode: await generateTotpCodeAsync(secret),
+          reauthPassword: 'OwnerPassword123!',
         }),
       });
       expect(promoteRes.status).toBe(200);
@@ -689,7 +689,7 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       const promRes = await fetch(`${baseUrl}/api/v1/admin/users/${buyerJson.user.id}/role`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json', Cookie: ownerCookie, 'X-CSRF-Token': ownerJson.csrfToken },
-        body: JSON.stringify({ role: 'ADMIN', reason: 'Express admin promote check', mfaCode: generateTotpCode(secret) }),
+        body: JSON.stringify({ role: 'ADMIN', reason: 'Express admin promote check', mfaCode: generateTotpCode(secret, 1) }),
       });
       expect(promRes.status).toBe(200);
       await fetch(`${baseUrl}/api/v1/admin/users/${buyerJson.user.id}/role`, {
