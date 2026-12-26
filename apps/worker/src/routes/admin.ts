@@ -504,12 +504,19 @@ export function createAdminRoutes(
       .object({
         decision: z.enum(['VERIFIED', 'REJECTED', 'SUSPENDED']),
         notes: z.string().min(3).max(500),
+        mfaCode: z.string().trim().min(6).max(12).optional(),
+        reauthPassword: z.string().min(1).max(128).optional(),
       })
       .safeParse(body);
     if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
 
     const db = c.env.DB;
     const auth = c.get('auth')!;
+    const stepUp = await requireAdminStepUp(db, auth, c.env, {
+      mfaCode: parsed.data.mfaCode,
+      reauthPassword: parsed.data.reauthPassword,
+    });
+    if (!stepUp.ok) return c.json({ error: stepUp.error, message: stepUp.message }, stepUp.status);
     const merchantId = c.req.param('id');
     const merchant = await db
       .prepare('SELECT * FROM merchants WHERE id = ?')
