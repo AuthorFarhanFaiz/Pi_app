@@ -1395,15 +1395,16 @@ export function createAdminRoutes(
       metadata: { previousStatus: target.status, newStatus: parsed.data.status, reason: parsed.data.reason },
       ipAddress: getClientIp(c.req.raw.headers),
     });
-    const statements = [
+    const statements: D1PreparedStatement[] = [
       db.prepare(`UPDATE users SET status = ?, updated_at = datetime('now') WHERE id = ? AND status = ?`)
         .bind(parsed.data.status, targetId, target.status),
     ];
     if (revokeSessions) {
-      statements.push(db.prepare('DELETE FROM sessions WHERE user_id = ?'));
-      statements[1].bind(targetId);
-      statements.push(db.prepare('UPDATE api_credentials SET is_active = 0 WHERE merchant_id IN (SELECT id FROM merchants WHERE user_id = ?)'));
-      statements[2].bind(targetId);
+      statements.push(db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(targetId));
+      statements.push(
+        db.prepare('UPDATE api_credentials SET is_active = 0 WHERE merchant_id IN (SELECT id FROM merchants WHERE user_id = ?)')
+          .bind(targetId)
+      );
     }
     statements.push(
       db.prepare(
