@@ -1555,13 +1555,21 @@ describe('Auth Confirmation, Password Reset, AES-GCM 2FA/Recovery, WebAuthn Pass
       expect(idleMeJson.authenticated).toBe(false);
       expect(idleMeJson.sessionExpiredReason).toBe('SESSION_IDLE_EXPIRED');
 
-      // Express parity idle expiry check
+      // Express parity: concurrent requests must revoke and audit one expired session only.
       db.prepare("UPDATE sessions SET last_activity_at = datetime('now', '-2 hours')").run();
-      const expressIdle = await fetch(`${baseUrl}/api/v1/merchants/dashboard`, {
-        headers: { Cookie: expressCookie },
-      });
-      expect(expressIdle.status).toBe(401);
-      expect(((await expressIdle.json()) as { error: string }).error).toBe('SESSION_IDLE_EXPIRED');
+      const expressIdleResponses = await Promise.all([
+        fetch(`${baseUrl}/api/v1/merchants/dashboard`, { headers: { Cookie: expressCookie } }),
+        fetch(`${baseUrl}/api/v1/merchants/dashboard`, { headers: { Cookie: expressCookie } }),
+      ]);
+      for (const expressIdle of expressIdleResponses) {
+        expect(expressIdle.status).toBe(401);
+        expect(((await expressIdle.json()) as { error: string }).error).toBe('SESSION_IDLE_EXPIRED');
+      }
+      const expressUser = db.prepare('SELECT id FROM users WHERE email = ?').get('session-reg-express@example.com') as { id: string };
+      const expressExpiryAuditCount = db
+        .prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE actor_user_id = ? AND action = 'SESSION_IDLE_EXPIRED'")
+        .get(expressUser.id) as { count: number };
+      expect(expressExpiryAuditCount.count).toBe(1);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       db.close();
