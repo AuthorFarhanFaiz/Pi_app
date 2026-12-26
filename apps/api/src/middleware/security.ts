@@ -239,7 +239,7 @@ export function attachAuthMiddleware(db: Database.Database) {
         const tokenHash = sha256Hex(sessionToken);
         const sessionRow = db
           .prepare(
-            `SELECT s.id as session_id, s.csrf_token, s.expires_at, s.status,
+            `SELECT s.id as session_id, s.csrf_token, s.expires_at,
                     COALESCE(s.last_activity_at, s.created_at) as last_activity_at,
                     u.id as user_id, u.email, u.pi_username, u.full_name, u.role, u.status,
                     m.id as merchant_id
@@ -278,8 +278,8 @@ export function attachAuthMiddleware(db: Database.Database) {
             req.sessionAuthError = 'SESSION_IDLE_EXPIRED';
             try {
               const deletion = db
-                .prepare('DELETE FROM sessions WHERE id = ? AND status = ?')
-                .run(sessionRow.session_id, 'ACTIVE');
+                .prepare('DELETE FROM sessions WHERE id = ?')
+                .run(sessionRow.session_id);
               // Concurrent requests may all observe the expired session before cleanup.
               // Only the request that actually revokes the active row may emit its audit event.
               if (deletion.changes === 1) {
