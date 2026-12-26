@@ -45,6 +45,15 @@ export function createOwnerProvisionRoutes() {
     if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
 
     const db = env.DB;
+    // This marker must be armed manually in the canonical Testnet D1 database.
+    // It is intentionally absent from Mainnet and Cloudflare preview databases.
+    const provisioningMarker = await db
+      .prepare("SELECT value FROM system_settings WHERE key = 'testnet_owner_provisioning_state'")
+      .first<{ value: string }>();
+    if (provisioningMarker?.value !== 'armed') {
+      return c.json({ error: 'TESTNET_DATABASE_NOT_ARMED' }, 404);
+    }
+
     const owner = await db
       .prepare(
         'SELECT id, email, role, status, email_verified, mfa_enabled, mfa_secret, mfa_last_used_step FROM users WHERE id = ?'
@@ -109,7 +118,7 @@ export function createOwnerProvisionRoutes() {
       },
       undefined,
       {
-        clause: "EXISTS (SELECT 1 FROM users WHERE id = ? AND role = 'SUPER_ADMIN')",
+        clause: "EXISTS (SELECT 1 FROM users WHERE id = ? AND role = 'SUPER_ADMIN') AND EXISTS (SELECT 1 FROM system_settings WHERE key = 'testnet_owner_provisioning_state' AND value = 'armed')",
         bindings: [OWNER_USER_ID],
       }
     );
@@ -117,17 +126,17 @@ export function createOwnerProvisionRoutes() {
     const results = await db.batch([
       db
         .prepare(
-          "UPDATE users SET role = 'SUPER_ADMIN', mfa_last_used_step = ?, updated_at = datetime('now') WHERE id = ? AND email = ? AND role = 'BUYER' AND status = 'ACTIVE' AND email_verified = 1 AND mfa_enabled = 1 AND mfa_secret IS NOT NULL AND NOT EXISTS (SELECT 1 FROM users WHERE role = 'SUPER_ADMIN')"
+          "UPDATE users SET role = 'SUPER_ADMIN', mfa_last_used_step = ?, updated_at = datetime('now') WHERE id = ? AND email = ? AND role = 'BUYER' AND status = 'ACTIVE' AND email_verified = 1 AND mfa_enabled = 1 AND mfa_secret IS NOT NULL AND NOT EXISTS (SELECT 1 FROM users WHERE role = 'SUPER_ADMIN') AND EXISTS (SELECT 1 FROM system_settings WHERE key = 'testnet_owner_provisioning_state' AND value = 'armed')"
         )
         .bind(mfaCheck.matchedStep, OWNER_USER_ID, AUTHORIZED_SUPER_ADMIN_EMAIL),
       db
         .prepare(
-          "DELETE FROM sessions WHERE user_id = ? AND EXISTS (SELECT 1 FROM users WHERE id = ? AND role = 'SUPER_ADMIN')"
+          "DELETE FROM sessions WHERE user_id = ? AND EXISTS (SELECT 1 FROM users WHERE id = ? AND role = 'SUPER_ADMIN') AND EXISTS (SELECT 1 FROM system_settings WHERE key = 'testnet_owner_provisioning_state' AND value = 'armed')"
         )
         .bind(OWNER_USER_ID, OWNER_USER_ID),
       db
         .prepare(
-          "INSERT INTO admin_actions (id, admin_user_id, action_type, target_type, target_id, reason, previous_state_json, new_state_json) SELECT ?, ?, 'SUPER_ADMIN_OWNER_PROVISIONED', 'user', ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM users WHERE id = ? AND role = 'SUPER_ADMIN')"
+          "INSERT INTO admin_actions (id, admin_user_id, action_type, target_type, target_id, reason, previous_state_json, new_state_json) SELECT ?, ?, 'SUPER_ADMIN_OWNER_PROVISIONED', 'user', ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM users WHERE id = ? AND role = 'SUPER_ADMIN') AND EXISTS (SELECT 1 FROM system_settings WHERE key = 'testnet_owner_provisioning_state' AND value = 'armed')"
         )
         .bind(
           generateId('adm'),
@@ -139,9 +148,17 @@ export function createOwnerProvisionRoutes() {
           OWNER_USER_ID
         ),
       audit.statement,
+      db
+        .prepare(
+          "UPDATE system_settings SET value = 'consumed', updated_at = datetime('now') WHERE key = 'testnet_owner_provisioning_state' AND value = 'armed' AND EXISTS (SELECT 1 FROM users WHERE id = ? AND role = 'SUPER_ADMIN')"
+        )
+        .bind(OWNER_USER_ID),
     ]);
 
-    if ((results[0]?.meta?.changes || 0) !== 1) {
+    if (
+      (results[0]?.meta?.changes || 0) !== 1 ||
+      (results[4]?.meta?.changes || 0) !== 1
+    ) {
       return c.json({ error: 'OWNER_PROVISIONING_NOT_APPLIED' }, 409);
     }
 
@@ -150,6 +167,7 @@ export function createOwnerProvisionRoutes() {
       role: 'SUPER_ADMIN',
       sessionsRevoked: results[1]?.meta?.changes || 0,
       auditLogId: audit.id,
+      provisioningMarker: 'consumed',
       nextStep: 'Remove TESTNET_OWNER_PROVISIONING_TOKEN from the Testnet Worker secrets, then sign in again.',
     });
   });
