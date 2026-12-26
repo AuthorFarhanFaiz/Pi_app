@@ -112,7 +112,7 @@ export function createOwnerProvisionRoutes() {
       (legacySuperAdmin.id !== LEGACY_SUPER_ADMIN_USER_ID ||
         (legacySuperAdmin.email || '').toLowerCase() !== LEGACY_SUPER_ADMIN_EMAIL ||
         legacySuperAdmin.status !== 'ACTIVE' ||
-        Number(legacySuperAdmin.email_verified) !== 0 ||
+        ![0, 1].includes(Number(legacySuperAdmin.email_verified)) ||
         Number(legacySuperAdmin.mfa_enabled) !== 0 ||
         Boolean(legacySuperAdmin.mfa_secret) ||
         Number(legacySuperAdmin.has_merchant) !== 0)
@@ -154,7 +154,7 @@ export function createOwnerProvisionRoutes() {
                 email: LEGACY_SUPER_ADMIN_EMAIL,
                 previousRole: 'SUPER_ADMIN',
                 newRole: 'BUYER',
-                emailVerified: false,
+                emailVerified: Number(legacySuperAdmin.email_verified) === 1,
                 mfaEnabled: false,
               }
             : null,
@@ -173,7 +173,7 @@ export function createOwnerProvisionRoutes() {
       // and its previously verified unsafe state. It cannot demote any other admin.
       db
         .prepare(
-          "UPDATE users SET role = 'BUYER', updated_at = datetime('now') WHERE id = ? AND email = ? AND role = 'SUPER_ADMIN' AND status = 'ACTIVE' AND email_verified = 0 AND mfa_enabled = 0 AND (mfa_secret IS NULL OR mfa_secret = '') AND NOT EXISTS (SELECT 1 FROM merchants WHERE user_id = ?)"
+          "UPDATE users SET role = 'BUYER', updated_at = datetime('now') WHERE id = ? AND email = ? AND role = 'SUPER_ADMIN' AND status = 'ACTIVE' AND email_verified IN (0, 1) AND mfa_enabled = 0 AND (mfa_secret IS NULL OR mfa_secret = '') AND NOT EXISTS (SELECT 1 FROM merchants WHERE user_id = ?)"
         )
         .bind(LEGACY_SUPER_ADMIN_USER_ID, LEGACY_SUPER_ADMIN_EMAIL, LEGACY_SUPER_ADMIN_USER_ID),
       db
@@ -200,7 +200,7 @@ export function createOwnerProvisionRoutes() {
           OWNER_USER_ID,
           LEGACY_SUPER_ADMIN_USER_ID,
           'One-time recovery of the exact unverified legacy Testnet Super Admin account',
-          JSON.stringify({ role: 'SUPER_ADMIN', emailVerified: false, mfaEnabled: false }),
+          JSON.stringify({ role: 'SUPER_ADMIN', emailVerified: Number(legacySuperAdmin?.email_verified) === 1, mfaEnabled: false }),
           JSON.stringify({ role: 'BUYER', environment: 'TESTNET' }),
           legacySuperAdmin ? 1 : 0,
           OWNER_USER_ID,

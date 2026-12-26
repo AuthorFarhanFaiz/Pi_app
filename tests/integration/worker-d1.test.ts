@@ -208,6 +208,14 @@ describe('Testnet owner provisioning end-to-end', () => {
     db.prepare(
       "INSERT INTO users (id, email, password_hash, role, full_name, email_verified, mfa_enabled, mfa_secret, status) VALUES (?, ?, ?, 'BUYER', ?, 1, 1, ?, 'ACTIVE')"
     ).run(ownerId, 'author.farhanfaiz@gmail.com', 'test-password-hash', 'Platform Owner', totpSecret);
+
+    const legacyId = 'usr_9c4bda872b6b43589f30a6502b16072f';
+    db.prepare(
+      "INSERT INTO users (id, email, password_hash, role, full_name, email_verified, mfa_enabled, mfa_secret, status) VALUES (?, ?, ?, 'SUPER_ADMIN', ?, 1, 0, NULL, 'ACTIVE')"
+    ).run(legacyId, 'alp128916@gmail.com', 'legacy-test-password-hash', 'Legacy Testnet Admin');
+    db.prepare(
+      "INSERT INTO sessions (id, user_id, token_hash, csrf_token, expires_at) VALUES ('sess_legacy_admin_test', ?, 'legacy_admin_token_hash', 'legacy_admin_csrf', datetime('now', '+1 day'))"
+    ).run(legacyId);
     db.prepare(
       "INSERT INTO sessions (id, user_id, token_hash, csrf_token, expires_at) VALUES ('sess_owner_provision_test', ?, 'owner_provision_token_hash', 'owner_provision_csrf', datetime('now', '+1 day'))"
     ).run(ownerId);
@@ -239,12 +247,25 @@ describe('Testnet owner provisioning end-to-end', () => {
       expect(await promoted.json()).toMatchObject({
         provisioned: true,
         role: 'SUPER_ADMIN',
-        sessionsRevoked: 1,
+        sessionsRevoked: 2,
+        legacySuperAdminDemoted: true,
+        legacyAccountId: legacyId,
         provisioningMarker: 'consumed',
       });
       expect(db.prepare('SELECT role, mfa_enabled FROM users WHERE id = ?').get(ownerId)).toMatchObject({
         role: 'SUPER_ADMIN',
         mfa_enabled: 1,
+      });
+      expect(db.prepare('SELECT role, email_verified, mfa_enabled FROM users WHERE id = ?').get(legacyId)).toMatchObject({
+        role: 'BUYER',
+        email_verified: 1,
+        mfa_enabled: 0,
+      });
+      expect(db.prepare('SELECT COUNT(*) AS count FROM sessions WHERE user_id = ?').get(legacyId)).toMatchObject({
+        count: 0,
+      });
+      expect(db.prepare("SELECT COUNT(*) AS count FROM admin_actions WHERE action_type = 'SUPER_ADMIN_LEGACY_DEMOTED'").get()).toMatchObject({
+        count: 1,
       });
       expect(db.prepare('SELECT COUNT(*) AS count FROM sessions WHERE user_id = ?').get(ownerId)).toMatchObject({
         count: 0,
