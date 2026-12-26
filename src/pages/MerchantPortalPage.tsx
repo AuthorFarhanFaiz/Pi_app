@@ -210,9 +210,6 @@ export function MerchantDashboardPage({
   const [editDeliveryDays, setEditDeliveryDays] = useState(5);
   const [editImageUrl, setEditImageUrl] = useState('');
   const [editBusy, setEditBusy] = useState(false);
-  const [fulfillTracking, setFulfillTracking] = useState<Record<string, string>>({});
-  const [fulfillNotes, setFulfillNotes] = useState<Record<string, string>>({});
-  const [fulfillBusyId, setFulfillBusyId] = useState('');
   const [reconcileBusyId, setReconcileBusyId] = useState('');
 
   // API key & Webhook
@@ -1152,29 +1149,6 @@ export function MerchantDashboardPage({
         await loadDashboard();
       },
     });
-  };
-
-  const handleFulfillOrder = async (orderId: string, orderReference: string) => {
-    setError('');
-    setNotice('');
-    setFulfillBusyId(orderId);
-    try {
-      await apiRequest(`/api/v1/merchants/orders/${encodeURIComponent(orderId)}/fulfill`, {
-        method: 'PATCH',
-        body: JSON.stringify({
-          trackingReference: (fulfillTracking[orderId] || '').trim() || undefined,
-          fulfillmentNote: (fulfillNotes[orderId] || '').trim() || undefined,
-        }),
-      });
-      setNotice(`Order ${orderReference} marked as fulfilled and buyer notified.`);
-      setFulfillTracking((prev) => ({ ...prev, [orderId]: '' }));
-      setFulfillNotes((prev) => ({ ...prev, [orderId]: '' }));
-      await loadDashboard();
-    } catch (err) {
-      setError(formatUserError(err));
-    } finally {
-      setFulfillBusyId('');
-    }
   };
 
   const handleReconcileOrderPayment = async (piPaymentId: string, orderReference: string) => {
@@ -2866,25 +2840,6 @@ export function MerchantDashboardPage({
                                 </Button>
                               </div>
                             )}
-                            {isPaid && (
-                              <div className="space-y-2 border-t border-subtle pt-2">
-                                <input
-                                  placeholder="Tracking ref (optional)"
-                                  value={fulfillTracking[oid] || ''}
-                                  onChange={(e) => setFulfillTracking((prev) => ({ ...prev, [oid]: e.target.value }))}
-                                  className="w-full min-h-[36px] rounded border border-strong bg-surface px-2.5 py-1 text-xs text-ink"
-                                />
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  disabled={fulfillBusyId === oid}
-                                  onClick={() => void handleFulfillOrder(oid, oRef)}
-                                  className="w-full"
-                                >
-                                  {fulfillBusyId === oid ? 'Marking Fulfilled...' : 'Mark Order Fulfilled'}
-                                </Button>
-                              </div>
-                            )}
                           </div>
                         );
                       })}
@@ -2995,25 +2950,7 @@ export function MerchantDashboardPage({
                                         {reconcileBusyId === piPaymentId ? 'Reconciling...' : 'Reconcile'}
                                       </Button>
                                     ) : isPaid ? (
-                                      <div className="inline-flex items-center gap-2">
-                                        <input
-                                          aria-label={`Tracking reference for ${oRef}`}
-                                          placeholder="Tracking / note (optional)"
-                                          value={fulfillTracking[oid] || ''}
-                                          onChange={(e) =>
-                                            setFulfillTracking((prev) => ({ ...prev, [oid]: e.target.value }))
-                                          }
-                                          className="w-36 min-h-[34px] rounded border border-strong bg-surface-alt px-2 py-1 text-xs text-ink"
-                                        />
-                                        <Button
-                                          type="button"
-                                          size="sm"
-                                          disabled={fulfillBusyId === oid}
-                                          onClick={() => void handleFulfillOrder(oid, oRef)}
-                                        >
-                                          {fulfillBusyId === oid ? 'Saving...' : 'Mark Fulfilled'}
-                                        </Button>
-                                      </div>
+                                      <span className="text-ink-muted text-xs">Use Fulfill / Track to update safely.</span>
                                     ) : isFulfilled ? (
                                       <span className="text-good font-medium">Fulfilled</span>
                                     ) : canReconcile ? (
