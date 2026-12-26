@@ -310,9 +310,19 @@ describe('Cloudflare Workers + Hono + D1 Full-Stack Suite', () => {
         {} as ExecutionContext
       );
       expect(adminReg.status).toBe(201);
-      const adminCookie = extractSessionCookie(adminReg);
       const adminRegJson = (await adminReg.json()) as { user: { id: string } };
       db.prepare("UPDATE users SET role = 'SUPER_ADMIN', email_verified = 1 WHERE id = ?").run(adminRegJson.user.id);
+      const adminLogin = await workerEntry.fetch(
+        new Request('https://pi-app.farhanfaiz-author.workers.dev/api/v1/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: 'author.farhanfaiz@gmail.com', password: 'AdminPassword123!' }),
+        }),
+        env,
+        {} as ExecutionContext
+      );
+      expect(adminLogin.status).toBe(200);
+      const adminCookie = extractSessionCookie(adminLogin);
 
       // 3. Register Merchant, enroll SVG-QR TOTP MFA, test CSRF + MFA login
       const merchReg = await workerEntry.fetch(
@@ -332,8 +342,20 @@ describe('Cloudflare Workers + Hono + D1 Full-Stack Suite', () => {
         {} as ExecutionContext
       );
       expect(merchReg.status).toBe(201);
-      const merchRegData = (await merchReg.json()) as { csrfToken: string; user: { merchantId: string } };
-      const merchCookie = extractSessionCookie(merchReg);
+      const merchRegData = (await merchReg.json()) as { user: { id: string; merchantId: string } };
+      db.prepare('UPDATE users SET email_verified = 1 WHERE id = ?').run(merchRegData.user.id);
+      const merchLogin = await workerEntry.fetch(
+        new Request('https://pi-app.farhanfaiz-author.workers.dev/api/v1/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: 'merchant@pitradeconnect.test', password: 'MerchantPassword123!' }),
+        }),
+        env,
+        {} as ExecutionContext
+      );
+      expect(merchLogin.status).toBe(200);
+      const merchLoginData = (await merchLogin.json()) as { csrfToken: string };
+      const merchCookie = extractSessionCookie(merchLogin);
 
       // CSRF protection check (missing X-CSRF-Token must fail with 403)
       const noCsrfRes = await workerEntry.fetch(
@@ -351,7 +373,7 @@ describe('Cloudflare Workers + Hono + D1 Full-Stack Suite', () => {
       const mfaSetupRes = await workerEntry.fetch(
         new Request('https://pi-app.farhanfaiz-author.workers.dev/api/v1/auth/mfa/setup', {
           method: 'POST',
-          headers: { Cookie: merchCookie, 'X-CSRF-Token': merchRegData.csrfToken },
+          headers: { Cookie: merchCookie, 'X-CSRF-Token': merchLoginData.csrfToken },
         }),
         env,
         {} as ExecutionContext
@@ -367,7 +389,7 @@ describe('Cloudflare Workers + Hono + D1 Full-Stack Suite', () => {
           headers: {
             'Content-Type': 'application/json',
             Cookie: merchCookie,
-            'X-CSRF-Token': merchRegData.csrfToken,
+            'X-CSRF-Token': merchLoginData.csrfToken,
           },
           body: JSON.stringify({ code: totpCode }),
         }),
@@ -383,7 +405,7 @@ describe('Cloudflare Workers + Hono + D1 Full-Stack Suite', () => {
           headers: {
             'Content-Type': 'application/json',
             Cookie: merchCookie,
-            'X-CSRF-Token': merchRegData.csrfToken,
+            'X-CSRF-Token': merchLoginData.csrfToken,
           },
           body: JSON.stringify({ label: 'WooCommerce Key', environment: 'TESTNET' }),
         }),
@@ -400,7 +422,7 @@ describe('Cloudflare Workers + Hono + D1 Full-Stack Suite', () => {
           headers: {
             'Content-Type': 'application/json',
             Cookie: merchCookie,
-            'X-CSRF-Token': merchRegData.csrfToken,
+            'X-CSRF-Token': merchLoginData.csrfToken,
           },
           body: JSON.stringify({ url: 'https://merchant-store.example.com/wc-api/pi_trade_connect' }),
         }),

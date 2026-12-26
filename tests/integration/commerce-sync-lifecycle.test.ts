@@ -157,6 +157,17 @@ describe('In-App Cart Checkout, Inventory Sync & Order Lifecycle / Returns (Work
 
     const wFetch = (pathUrl: string, init?: RequestInit) =>
       workerEntry.fetch(new Request(`${origin}${pathUrl}`, init), env, {} as ExecutionContext);
+    const verifyAndLoginWorker = async (email: string, password: string, userId: string) => {
+      db.prepare('UPDATE users SET email_verified = 1 WHERE id = ?').run(userId);
+      const response = await wFetch('/api/v1/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password }),
+      });
+      expect(response.status).toBe(200);
+      const data = (await response.json()) as { csrfToken: string };
+      return { cookie: extractCookie(response), csrfToken: data.csrfToken };
+    };
 
     try {
       // 1. Register two independent merchants + admin
@@ -171,9 +182,10 @@ describe('In-App Cart Checkout, Inventory Sync & Order Lifecycle / Returns (Work
         }),
       });
       expect(regAdmin.status).toBe(201);
-      const adminCookie = extractCookie(regAdmin);
       const adminJson = (await regAdmin.json()) as { user: { id: string } };
       db.prepare("UPDATE users SET role = 'SUPER_ADMIN', email_verified = 1 WHERE id = ?").run(adminJson.user.id);
+      const adminSession = await verifyAndLoginWorker('author.farhanfaiz@gmail.com', 'AdminPassword123!', adminJson.user.id);
+      const adminCookie = adminSession.cookie;
 
       const regM1 = await wFetch('/api/v1/auth/register', {
         method: 'POST',
@@ -188,8 +200,9 @@ describe('In-App Cart Checkout, Inventory Sync & Order Lifecycle / Returns (Work
         }),
       });
       expect(regM1.status).toBe(201);
-      const m1Cookie = extractCookie(regM1);
-      const m1Json = (await regM1.json()) as { csrfToken: string; user: { merchantId: string } };
+      const m1Json = (await regM1.json()) as { user: { id: string; merchantId: string } };
+      const m1Session = await verifyAndLoginWorker('seller1@example.com', 'Seller1Password!', m1Json.user.id);
+      const m1Cookie = m1Session.cookie;
 
       const regM2 = await wFetch('/api/v1/auth/register', {
         method: 'POST',
@@ -204,13 +217,14 @@ describe('In-App Cart Checkout, Inventory Sync & Order Lifecycle / Returns (Work
         }),
       });
       expect(regM2.status).toBe(201);
-      const m2Cookie = extractCookie(regM2);
-      const m2Json = (await regM2.json()) as { csrfToken: string; user: { merchantId: string } };
+      const m2Json = (await regM2.json()) as { user: { id: string; merchantId: string } };
+      const m2Session = await verifyAndLoginWorker('seller2@example.com', 'Seller2Password!', m2Json.user.id);
+      const m2Cookie = m2Session.cookie;
 
       // 2. Connect stores & test CSV dry-run + UPDATE / SKIP conflict behavior
       const s1Res = await wFetch('/api/v1/merchants/stores', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Cookie: m1Cookie, 'X-CSRF-Token': m1Json.csrfToken },
+        headers: { 'Content-Type': 'application/json', Cookie: m1Cookie, 'X-CSRF-Token': m1Session.csrfToken },
         body: JSON.stringify({
           storeName: 'Alpine Storefront',
           platform: 'WOOCOMMERCE',
@@ -222,7 +236,7 @@ describe('In-App Cart Checkout, Inventory Sync & Order Lifecycle / Returns (Work
 
       const s2Res = await wFetch('/api/v1/merchants/stores', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Cookie: m2Cookie, 'X-CSRF-Token': m2Json.csrfToken },
+        headers: { 'Content-Type': 'application/json', Cookie: m2Cookie, 'X-CSRF-Token': m2Session.csrfToken },
         body: JSON.stringify({
           storeName: 'Nordic Storefront',
           platform: 'SHOPIFY',
@@ -239,7 +253,7 @@ describe('In-App Cart Checkout, Inventory Sync & Order Lifecycle / Returns (Work
 
       const dryRunRes = await wFetch(`/api/v1/merchants/stores/${store1Id}/import-csv`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Cookie: m1Cookie, 'X-CSRF-Token': m1Json.csrfToken },
+        headers: { 'Content-Type': 'application/json', Cookie: m1Cookie, 'X-CSRF-Token': m1Session.csrfToken },
         body: JSON.stringify({ csvContent: csvSample, conflictMode: 'UPDATE', dryRun: true }),
       });
       expect(dryRunRes.status).toBe(200);
@@ -249,7 +263,7 @@ describe('In-App Cart Checkout, Inventory Sync & Order Lifecycle / Returns (Work
 
       const csvImportRes = await wFetch(`/api/v1/merchants/stores/${store1Id}/import-csv`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Cookie: m1Cookie, 'X-CSRF-Token': m1Json.csrfToken },
+        headers: { 'Content-Type': 'application/json', Cookie: m1Cookie, 'X-CSRF-Token': m1Session.csrfToken },
         body: JSON.stringify({ csvContent: csvSample, conflictMode: 'UPDATE', dryRun: false }),
       });
       expect(csvImportRes.status).toBe(200);
@@ -260,7 +274,7 @@ describe('In-App Cart Checkout, Inventory Sync & Order Lifecycle / Returns (Work
       // SKIP conflict rule leaves existing SKU unmodified
       const csvSkipRes = await wFetch(`/api/v1/merchants/stores/${store1Id}/import-csv`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Cookie: m1Cookie, 'X-CSRF-Token': m1Json.csrfToken },
+        headers: { 'Content-Type': 'application/json', Cookie: m1Cookie, 'X-CSRF-Token': m1Session.csrfToken },
         body: JSON.stringify({
           csvContent: 'sku,title,price_pi,stock,category,description\nALP-CAM-01,"Should Not Overwrite",99.9,1,hardware,"Should skip duplicate SKU"',
           conflictMode: 'SKIP',
@@ -273,7 +287,7 @@ describe('In-App Cart Checkout, Inventory Sync & Order Lifecycle / Returns (Work
       // Sync item into Merchant 2 store via /sync items payload
       const m2SyncRes = await wFetch(`/api/v1/merchants/stores/${store2Id}/sync`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Cookie: m2Cookie, 'X-CSRF-Token': m2Json.csrfToken },
+        headers: { 'Content-Type': 'application/json', Cookie: m2Cookie, 'X-CSRF-Token': m2Session.csrfToken },
         body: JSON.stringify({
           syncType: 'FULL_IMPORT',
           items: [
@@ -293,7 +307,7 @@ describe('In-App Cart Checkout, Inventory Sync & Order Lifecycle / Returns (Work
       // 3. Configure Connector + test HMAC Webhook Delta Sync + Bounded Retry
       const connRes = await wFetch(`/api/v1/merchants/stores/${store1Id}/connector`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json', Cookie: m1Cookie, 'X-CSRF-Token': m1Json.csrfToken },
+        headers: { 'Content-Type': 'application/json', Cookie: m1Cookie, 'X-CSRF-Token': m1Session.csrfToken },
         body: JSON.stringify({
           connectorType: 'WOOCOMMERCE',
           syncMode: 'WEBHOOK',
@@ -347,13 +361,13 @@ describe('In-App Cart Checkout, Inventory Sync & Order Lifecycle / Returns (Work
       for (let attempt = 1; attempt <= 3; attempt++) {
         const r = await wFetch(`/api/v1/merchants/sync-jobs/${retryJobId}/retry`, {
           method: 'POST',
-          headers: { Cookie: m1Cookie, 'X-CSRF-Token': m1Json.csrfToken },
+          headers: { Cookie: m1Cookie, 'X-CSRF-Token': m1Session.csrfToken },
         });
         expect(r.status).toBe(200);
       }
       const blockedRetry = await wFetch(`/api/v1/merchants/sync-jobs/${retryJobId}/retry`, {
         method: 'POST',
-        headers: { Cookie: m1Cookie, 'X-CSRF-Token': m1Json.csrfToken },
+        headers: { Cookie: m1Cookie, 'X-CSRF-Token': m1Session.csrfToken },
       });
       expect(blockedRetry.status).toBe(409);
       expect(((await blockedRetry.json()) as { error: string }).error).toBe('RETRY_LIMIT_REACHED');
@@ -418,15 +432,16 @@ describe('In-App Cart Checkout, Inventory Sync & Order Lifecycle / Returns (Work
           accountType: 'BUYER',
         }),
       });
-      const buyerCookie = extractCookie(buyerReg);
-      const buyerJson = (await buyerReg.json()) as { csrfToken: string };
+      const buyerRegJson = (await buyerReg.json()) as { user: { id: string } };
+      const buyerSession = await verifyAndLoginWorker('buyer-lifecycle@example.com', 'BuyerPassword123!', buyerRegJson.user.id);
+      const buyerCookie = buyerSession.cookie;
 
       const checkoutRes = await wFetch('/api/v1/commerce/orders/checkout-cart', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Cookie: buyerCookie,
-          'X-CSRF-Token': buyerJson.csrfToken,
+          'X-CSRF-Token': buyerSession.csrfToken,
           'X-Cart-Session': cartSession,
         },
         body: JSON.stringify({
@@ -460,7 +475,7 @@ describe('In-App Cart Checkout, Inventory Sync & Order Lifecycle / Returns (Work
       const buyerPayHeaders = {
         'Content-Type': 'application/json',
         Cookie: buyerCookie,
-        'X-CSRF-Token': buyerJson.csrfToken,
+        'X-CSRF-Token': buyerSession.csrfToken,
       };
       const pid = `pi_cart_${crypto.randomBytes(6).toString('hex')}`;
       expect(
@@ -500,7 +515,7 @@ describe('In-App Cart Checkout, Inventory Sync & Order Lifecycle / Returns (Work
       expect(invAfterPay.reserved_quantity).toBe(0);
 
       // Merchant progresses order: PAID -> CONFIRMED -> SHIPPED (with carrier + tracking) -> DELIVERED
-      const m1Headers = { 'Content-Type': 'application/json', Cookie: m1Cookie, 'X-CSRF-Token': m1Json.csrfToken };
+      const m1Headers = { 'Content-Type': 'application/json', Cookie: m1Cookie, 'X-CSRF-Token': m1Session.csrfToken };
       expect(
         (
           await wFetch(`/api/v1/merchants/orders/${alpineOrder.id}/lifecycle`, {

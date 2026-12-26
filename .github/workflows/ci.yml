@@ -4,10 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
 
 jobs:
   verify:
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -15,7 +16,33 @@ jobs:
         with:
           node-version: "22"
           cache: "npm"
+      - uses: oven-sh/setup-bun@v2
+      - name: Regenerate npm and Bun lockfiles for security overrides
+        run: |
+          npm install --package-lock-only --ignore-scripts
+          bun install --lockfile-only
+      - name: Commit regenerated lockfile to PR head
+        if: github.event_name == 'pull_request'
+        run: |
+          if ! git diff --quiet -- package-lock.json bun.lock; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add package-lock.json bun.lock
+            git commit -m "chore(deps): regenerate lockfile for security overrides"
+            generated_commit="$(git rev-parse HEAD)"
+            target_branch="${GITHUB_HEAD_REF}"
+            git fetch origin "${target_branch}"
+            git checkout -B "${target_branch}" "origin/${target_branch}"
+            git cherry-pick "${generated_commit}"
+            git push origin "HEAD:refs/heads/${target_branch}"
+          fi
       - run: npm ci
+      - name: Report dependency advisories
+        run: |
+          npm audit --json > npm-audit.json || true
+          node --input-type=commonjs -e 'const a=require("./npm-audit.json"); for (const [name,v] of Object.entries(a.vulnerabilities || {})) console.log(JSON.stringify({name,severity:v.severity,isDirect:v.isDirect,range:v.range,via:v.via,fixAvailable:v.fixAvailable,nodes:v.nodes})); console.log("Audit totals:", JSON.stringify(a.metadata?.vulnerabilities || {}));'
+      - name: Block known vulnerable dependencies
+        run: npm audit
       - run: npm run lint
       - run: npm test
       - run: npm run security:scan

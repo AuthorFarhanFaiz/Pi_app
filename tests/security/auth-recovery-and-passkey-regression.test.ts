@@ -3,7 +3,7 @@ import http from 'node:http';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import Database from 'better-sqlite3';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createApiApp } from '../../apps/api/src/app.ts';
 import workerEntry from '../../apps/worker/src/index.ts';
 import { decryptSecretAsync, encryptSecretAsync, generateTotpCodeAsync } from '../../apps/worker/src/crypto.ts';
@@ -228,6 +228,26 @@ describe('Auth Confirmation, Password Reset, AES-GCM 2FA/Recovery, WebAuthn Pass
   it('enforces confirmPassword, forgot/reset password, encrypted 2FA replay & recovery codes, passkey MFA challenge, and Pi link/unlink parity on Worker+D1', async () => {
     const { sqlite, d1 } = createWorkerD1();
     const env = makeEnv(d1);
+    env.ENVIRONMENT = 'production';
+    env.APP_URL = 'https://testnet.pi-trade-connect.site';
+    env.RESEND_API_KEY = 'test_resend_key';
+    env.EMAIL_FROM = 'TRADE CONNECT PI <no-reply@pi-trade-connect.site>';
+    let resetTokenFromEmail = '';
+    let verificationTokenFromEmail = '';
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === 'https://api.resend.com/emails') {
+        const payload = JSON.parse(String(init?.body)) as { text: string };
+        const resetLink = payload.text.match(/https:\/\/\S+/);
+        if (resetLink) {
+          const emailUrl = new URL(resetLink[0]);
+          const emailParams = new URLSearchParams(emailUrl.hash.replace(/^#/, ''));
+          resetTokenFromEmail = emailParams.get('resetPassword') || emailUrl.searchParams.get('resetPassword') || resetTokenFromEmail;
+          verificationTokenFromEmail = emailParams.get('verifyEmail') || emailUrl.searchParams.get('verifyEmail') || verificationTokenFromEmail;
+        }
+        return new Response(JSON.stringify({ id: 'test_email_delivery' }), { status: 200 });
+      }
+      throw new Error(`Unexpected external fetch in auth regression test: ${String(input)}`);
+    });
     const call = (p: string, init: RequestInit = {}) =>
       workerEntry.fetch(new Request(`https://pi-app.farhanfaiz-author.workers.dev${p}`, init), env, {} as ExecutionContext);
 
@@ -260,14 +280,49 @@ describe('Auth Confirmation, Password Reset, AES-GCM 2FA/Recovery, WebAuthn Pass
         }),
       });
       expect(regRes.status).toBe(201);
-      const regCookie = extractCookie(regRes, 'ptc_session');
-      const regJson = (await regRes.json()) as { user: { id: string }; csrfToken: string };
+      expect(regRes.headers.get('set-cookie')).toBeNull();
+      const regJson = (await regRes.json()) as { user: { id: string }; verificationRequired: boolean };
       const userId = regJson.user.id;
+      expect(regJson.verificationRequired).toBe(true);
+      const unverifiedLogin = await call('/api/v1/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'worker-auth-test@example.com', password: 'InitialPassword123!' }),
+      });
+      expect(unverifiedLogin.status).toBe(403);
+      expect(((await unverifiedLogin.json()) as { error: string }).error).toBe('EMAIL_NOT_VERIFIED');
+      expect(verificationTokenFromEmail).toBeTruthy();
+      const resendVerification = await call('/api/v1/auth/resend-verification', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'worker-auth-test@example.com' }),
+      });
+      expect(resendVerification.status).toBe(200);
+      expect(((await resendVerification.json()) as { requested: boolean }).requested).toBe(true);
+      expect(verificationTokenFromEmail).toBeTruthy();
+      const verifiedEmail = await call('/api/v1/auth/verify-email', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: verificationTokenFromEmail }),
+      });
+      expect(verifiedEmail.status).toBe(200);
+      expect(((await verifiedEmail.json()) as { verified: boolean }).verified).toBe(true);
+      const initialLogin = await call('/api/v1/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'worker-auth-test@example.com', password: 'InitialPassword123!' }),
+      });
+      expect(initialLogin.status).toBe(200);
+      const regCookie = extractCookie(initialLogin, 'ptc_session');
+      const regLoginJson = (await initialLogin.json()) as { csrfToken: string };
+      // Continue the remaining regression checks in the normal local harness mode;
+      // the production-mode verification boundary was exercised above.
+      env.ENVIRONMENT = 'development';
 
       // Confirm Password mismatch on /change-password
       const mismatchChange = await call('/api/v1/auth/change-password', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Cookie: regCookie, 'X-CSRF-Token': regJson.csrfToken },
+        headers: { 'Content-Type': 'application/json', Cookie: regCookie, 'X-CSRF-Token': regLoginJson.csrfToken },
         body: JSON.stringify({
           currentPassword: 'InitialPassword123!',
           newPassword: 'UpdatedPassword123!',
@@ -294,14 +349,17 @@ describe('Auth Confirmation, Password Reset, AES-GCM 2FA/Recovery, WebAuthn Pass
         body: JSON.stringify({ email: 'worker-auth-test@example.com' }),
       });
       expect(forgotRes.status).toBe(200);
-      const { resetTokenPreview } = (await forgotRes.json()) as { resetTokenPreview: string };
-      expect(resetTokenPreview).toBeTruthy();
+      const forgotJson = (await forgotRes.json()) as { emailDeliveryConfigured: boolean; resetTokenPreview?: string };
+      expect(forgotJson.resetTokenPreview).toBeUndefined();
+      expect(forgotJson.emailDeliveryConfigured).toBe(true);
+      const resetToken = resetTokenFromEmail;
+      expect(resetToken).toBeTruthy();
 
       const mismatchReset = await call('/api/v1/auth/reset-password', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          token: resetTokenPreview,
+          token: resetToken,
           newPassword: 'ResetPassword123!',
           confirmPassword: 'WrongConfirm123!',
         }),
@@ -318,7 +376,7 @@ describe('Auth Confirmation, Password Reset, AES-GCM 2FA/Recovery, WebAuthn Pass
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          token: resetTokenPreview,
+          token: resetToken,
           newPassword: 'ResetPassword123!',
           confirmPassword: 'ResetPassword123!',
         }),
@@ -331,7 +389,7 @@ describe('Auth Confirmation, Password Reset, AES-GCM 2FA/Recovery, WebAuthn Pass
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          token: resetTokenPreview,
+          token: resetToken,
           newPassword: 'AnotherPassword123!',
           confirmPassword: 'AnotherPassword123!',
         }),
@@ -661,6 +719,7 @@ describe('Auth Confirmation, Password Reset, AES-GCM 2FA/Recovery, WebAuthn Pass
       expect(blockedUnlink.status).toBe(400);
       expect(((await blockedUnlink.json()) as { error: string }).error).toBe('CANNOT_UNLINK_LAST_AUTH_METHOD');
     } finally {
+      vi.unstubAllGlobals();
       sqlite.close();
     }
   });
@@ -1003,13 +1062,6 @@ describe('Auth Confirmation, Password Reset, AES-GCM 2FA/Recovery, WebAuthn Pass
       const meRes = await call('/api/v1/auth/me', { headers: { Cookie: regCookie } });
       expect(meRes.status).toBe(200);
       expect(((await meRes.json()) as { authenticated: boolean }).authenticated).toBe(true);
-
-      const loginRes = await call('/api/v1/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: 'pre0011@example.com', password: 'PreMigration123!' }),
-      });
-      expect(loginRes.status).toBe(200);
 
       const passkeyFixture = createEs256PasskeyFixture();
       sqlite

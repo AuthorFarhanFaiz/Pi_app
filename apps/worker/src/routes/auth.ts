@@ -49,6 +49,7 @@ import {
 } from '../security.ts';
 import type { WorkerEnv, WorkerVariables } from '../types.ts';
 import { createWebAuthnRoutes } from './webauthn.ts';
+import { buildPasswordResetEmail, buildVerificationEmail, sendTransactionalEmail } from '../email.ts';
 
 function parseSqliteUtcMs(ts: string | null | undefined): number {
   if (!ts) return NaN;
@@ -289,6 +290,7 @@ export function createAuthRoutes(
 ) {
   const app = new Hono<{ Bindings: WorkerEnv; Variables: WorkerVariables }>();
   const authLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, maxRequests: 40, keyPrefix: 'auth' });
+  const verificationResendLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, maxRequests: 3, keyPrefix: 'email-verification-resend' });
 
   app.route('/webauthn', createWebAuthnRoutes());
 
@@ -323,6 +325,7 @@ export function createAuthRoutes(
       );
     }
 
+    const requiresEmailVerification = cfg.isProduction;
     const db = c.env.DB;
     const normalizedEmail = data.email.trim().toLowerCase();
     if (isInternalPiOauthEmail(normalizedEmail)) {
@@ -354,7 +357,9 @@ export function createAuthRoutes(
 
     const userId = generateId('usr');
     const passwordHash = await hashPasswordAsync(data.password);
-    const verificationToken = generateOpaqueToken(16);
+    const verificationToken = generateOpaqueToken(24);
+    const verificationTokenHash = await sha256HexAsync(verificationToken);
+    const verificationTokenId = generateId('evt');
     let merchantId: string | undefined;
 
     const ip = getClientIp(c.req.raw.headers);
@@ -362,9 +367,13 @@ export function createAuthRoutes(
       db
         .prepare(
           `INSERT INTO users (id, email, password_hash, role, full_name, email_verified, email_verification_token)
-           VALUES (?, ?, ?, ?, ?, 0, ?)`
+           VALUES (?, ?, ?, ?, ?, ?, NULL)`
         )
-        .bind(userId, normalizedEmail, passwordHash, role, data.fullName.trim(), verificationToken),
+        .bind(userId, normalizedEmail, passwordHash, role, data.fullName.trim(), requiresEmailVerification ? 0 : 1),
+      db.prepare(
+        `INSERT INTO email_verification_tokens (id, user_id, token_hash, expires_at)
+         VALUES (?, ?, ?, datetime('now', '+30 minutes'))`
+      ).bind(verificationTokenId, userId, verificationTokenHash),
     ];
 
     if (role === UserRole.BUYER) {
@@ -401,19 +410,20 @@ export function createAuthRoutes(
       );
     }
 
-    const sessionToken = generateOpaqueToken(32);
-    const sessionId = generateId('ses');
-    const csrfToken = await generateSessionCsrfTokenAsync(sessionId, cfg.sessionSecret);
-    const tokenHash = await sha256HexAsync(sessionToken);
-
-    statements.push(
-      db
-        .prepare(
+    let devSessionToken: string | null = null;
+    let devCsrfToken: string | null = null;
+    if (!requiresEmailVerification) {
+      devSessionToken = generateOpaqueToken(32);
+      const devSessionId = generateId('ses');
+      devCsrfToken = await generateSessionCsrfTokenAsync(devSessionId, cfg.sessionSecret);
+      const devSessionHash = await sha256HexAsync(devSessionToken);
+      statements.push(
+        db.prepare(
           `INSERT INTO sessions (id, user_id, token_hash, csrf_token, ip_address, user_agent, last_activity_at, expires_at)
            VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now', '+7 days'))`
-        )
-        .bind(sessionId, userId, tokenHash, csrfToken, ip, c.req.header('user-agent') || null)
-    );
+        ).bind(devSessionId, userId, devSessionHash, devCsrfToken, ip, c.req.header('user-agent') || null)
+      );
+    }
 
     const auditStmt = await buildAuditInsertStatement(db, {
       actorUserId: userId,
@@ -427,10 +437,50 @@ export function createAuthRoutes(
     });
     statements.push(auditStmt.statement);
 
-    await db.batch(statements);
-    setSessionCookie(c, sessionToken, cfg.isProduction);
-
-    const webviewSessionToken = isEmbeddedWebViewRequest(c.req.raw) ? sessionToken : undefined;
+    try {
+      await db.batch(statements);
+    } catch (err) {
+      if (!isMissingSchemaError(err)) throw err;
+      // Older D1 databases do not have migration 0015 yet. Preserve the
+      // legacy verification-token column until the additive migration lands.
+      const legacyStatements = [...statements];
+      legacyStatements.splice(1, 1);
+      legacyStatements[0] = db
+        .prepare(
+          `INSERT INTO users (id, email, password_hash, role, full_name, email_verified, email_verification_token)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(userId, normalizedEmail, passwordHash, role, data.fullName.trim(), requiresEmailVerification ? 0 : 1, requiresEmailVerification ? verificationToken : null);
+      await db.batch(legacyStatements);
+    }
+    let verificationEmailSent = !requiresEmailVerification;
+    if (requiresEmailVerification) {
+      try {
+        const verificationEmail = buildVerificationEmail(c.env, verificationToken, data.fullName.trim());
+        verificationEmail.to = normalizedEmail;
+        verificationEmailSent = await sendTransactionalEmail(c.env, verificationEmail);
+      } catch (err) {
+        logStructured('error', 'registration_verification_email_failed', {
+          userId,
+          message: err instanceof Error ? err.message.slice(0, 200) : 'unknown',
+        });
+      }
+    }
+    if (requiresEmailVerification && !verificationEmailSent) {
+      try {
+        await db.prepare(
+          "UPDATE email_verification_tokens SET used_at = datetime('now') WHERE id = ? AND used_at IS NULL"
+        ).bind(verificationTokenId).run();
+      } catch (err) {
+        if (!isMissingSchemaError(err)) throw err;
+        await db.prepare(
+          "UPDATE users SET email_verification_token = NULL WHERE id = ? AND email_verification_token = ?"
+        ).bind(userId, verificationToken).run();
+      }
+    }
+    if (devSessionToken) setSessionCookie(c, devSessionToken, cfg.isProduction);
+    const devWebviewSessionToken =
+      devSessionToken && isEmbeddedWebViewRequest(c.req.raw) ? devSessionToken : undefined;
     return c.json(
       {
         user: {
@@ -438,7 +488,7 @@ export function createAuthRoutes(
           email: normalizedEmail,
           fullName: data.fullName.trim(),
           role,
-          emailVerified: false,
+          emailVerified: !requiresEmailVerification,
           mfaEnabled: false,
           mfaSetupRequired: role === UserRole.MERCHANT,
           recoveryCodesRemaining: 0,
@@ -449,13 +499,76 @@ export function createAuthRoutes(
           piLinkedAt: null,
           merchantId,
         },
-        csrfToken,
-        ...(webviewSessionToken ? { webviewSessionToken } : {}),
-        idlePolicy: await getIdleSessionPolicy(db),
-        verificationTokenPreview: !cfg.isProduction ? verificationToken : undefined,
+        verificationRequired: requiresEmailVerification,
+        verificationEmailSent,
+        ...(devCsrfToken ? { csrfToken: devCsrfToken } : {}),
+        ...(devWebviewSessionToken ? { webviewSessionToken: devWebviewSessionToken } : {}),
+        ...(!requiresEmailVerification ? { idlePolicy: await getIdleSessionPolicy(db) } : {}),
       },
       201
     );
+  });
+
+  app.post('/resend-verification', verificationResendLimiter, async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = z.object({ email: z.string().email().max(254) }).safeParse(body);
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
+
+    const db = c.env.DB;
+    const normalizedEmail = parsed.data.email.trim().toLowerCase();
+    const genericMessage = 'If an unverified account exists for that email, a new verification link will be sent.';
+    if (isInternalPiOauthEmail(normalizedEmail)) {
+      return c.json({ requested: true, message: genericMessage });
+    }
+
+    const user = await db.prepare(
+      'SELECT id, role, full_name, email_verified FROM users WHERE email = ?'
+    ).bind(normalizedEmail).first<{ id: string; role: string; full_name: string; email_verified: number }>();
+    if (!user || user.email_verified) return c.json({ requested: true, message: genericMessage });
+
+    const rawToken = generateOpaqueToken(24);
+    const tokenHash = await sha256HexAsync(rawToken);
+    const tokenId = generateId('evt');
+    try {
+      await db.batch([
+        db.prepare(
+          "UPDATE email_verification_tokens SET used_at = datetime('now') WHERE user_id = ? AND used_at IS NULL"
+        ).bind(user.id),
+        db.prepare(
+          "INSERT INTO email_verification_tokens (id, user_id, token_hash, expires_at) VALUES (?, ?, ?, datetime('now', '+30 minutes'))"
+        ).bind(tokenId, user.id, tokenHash),
+      ]);
+    } catch (err) {
+      if (!isMissingSchemaError(err)) throw err;
+      await db.prepare(
+        "UPDATE users SET email_verification_token = ? WHERE id = ? AND email_verified = 0"
+      ).bind(rawToken, user.id).run();
+    }
+
+    let sent = false;
+    try {
+      const email = buildVerificationEmail(c.env, rawToken, user.full_name || 'there');
+      email.to = normalizedEmail;
+      sent = await sendTransactionalEmail(c.env, email);
+    } catch (err) {
+      logStructured('error', 'verification_resend_email_failed', {
+        userId: user.id,
+        message: err instanceof Error ? err.message.slice(0, 160) : 'unknown',
+      });
+    }
+    if (!sent) {
+      try {
+        await db.prepare(
+          "UPDATE email_verification_tokens SET used_at = datetime('now') WHERE id = ? AND used_at IS NULL"
+        ).bind(tokenId).run();
+      } catch (err) {
+        if (!isMissingSchemaError(err)) throw err;
+        await db.prepare(
+          "UPDATE users SET email_verification_token = NULL WHERE id = ? AND email_verification_token = ?"
+        ).bind(user.id, rawToken).run();
+      }
+    }
+    return c.json({ requested: true, message: genericMessage });
   });
 
   app.post('/verify-email', authLimiter, async (c) => {
@@ -464,10 +577,26 @@ export function createAuthRoutes(
     if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
 
     const db = c.env.DB;
-    const user = await db
-      .prepare('SELECT id, role FROM users WHERE email_verification_token = ?')
-      .bind(parsed.data.token)
-      .first<{ id: string; role: string }>();
+    const tokenHash = await sha256HexAsync(parsed.data.token.trim());
+    let user: { id: string; role: string; token_id: string | null } | null = null;
+    try {
+      user = await db
+        .prepare(
+          `SELECT u.id, u.role, evt.id AS token_id
+           FROM email_verification_tokens evt
+           JOIN users u ON u.id = evt.user_id
+           WHERE evt.token_hash = ? AND evt.used_at IS NULL AND evt.expires_at > datetime('now')`
+        )
+        .bind(tokenHash)
+        .first<{ id: string; role: string; token_id: string }>();
+    } catch (err) {
+      if (!isMissingSchemaError(err)) throw err;
+      const legacyUser = await db
+        .prepare('SELECT id, role FROM users WHERE email_verification_token = ?')
+        .bind(parsed.data.token.trim())
+        .first<{ id: string; role: string }>();
+      if (legacyUser) user = { ...legacyUser, token_id: null };
+    }
 
     if (!user) {
       return c.json({ error: 'INVALID_TOKEN', message: 'Invalid or expired verification token' }, 400);
@@ -482,12 +611,28 @@ export function createAuthRoutes(
       ipAddress: getClientIp(c.req.raw.headers),
     });
 
-    await db.batch([
-      db
-        .prepare("UPDATE users SET email_verified = 1, email_verification_token = NULL, updated_at = datetime('now') WHERE id = ?")
-        .bind(user.id),
-      auditStmt.statement,
-    ]);
+    if (user.token_id) {
+      const consumeMarker = `${new Date().toISOString()}#${generateId('consume')}`;
+      const results = await db.batch([
+        db.prepare(
+          "UPDATE email_verification_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL AND expires_at > datetime('now')"
+        ).bind(consumeMarker, user.token_id),
+        db.prepare(
+          "UPDATE users SET email_verified = 1, email_verification_token = NULL, updated_at = datetime('now') WHERE id = ? AND email_verified = 0 AND EXISTS (SELECT 1 FROM email_verification_tokens WHERE id = ? AND used_at = ?)"
+        ).bind(user.id, user.token_id, consumeMarker),
+      ]);
+      if ((results[0]?.meta.changes || 0) !== 1 || (results[1]?.meta.changes || 0) !== 1) {
+        return c.json({ error: 'INVALID_TOKEN', message: 'Invalid or expired verification token' }, 400);
+      }
+    } else {
+      const legacyResult = await db.prepare(
+        "UPDATE users SET email_verified = 1, email_verification_token = NULL, updated_at = datetime('now') WHERE id = ? AND email_verified = 0 AND email_verification_token = ?"
+      ).bind(user.id, parsed.data.token.trim()).run();
+      if ((legacyResult.meta.changes || 0) !== 1) {
+        return c.json({ error: 'INVALID_TOKEN', message: 'Invalid or expired verification token' }, 400);
+      }
+    }
+    await db.batch([auditStmt.statement]);
 
     return c.json({ verified: true });
   });
@@ -506,18 +651,19 @@ export function createAuthRoutes(
 
     const genericMessage =
       'If an active account exists for that email, a password reset link or code has been prepared.';
+    const deliveryConfigured = Boolean(c.env.RESEND_API_KEY?.trim() && c.env.EMAIL_FROM?.trim());
 
     if (isInternalPiOauthEmail(normalizedEmail)) {
-      return c.json({ requested: true, emailDeliveryConfigured: false, message: genericMessage });
+      return c.json({ requested: true, emailDeliveryConfigured: deliveryConfigured, message: genericMessage });
     }
 
     const user = await db
-      .prepare('SELECT id, role, status FROM users WHERE email = ?')
+      .prepare('SELECT id, role, status, full_name FROM users WHERE email = ?')
       .bind(normalizedEmail)
-      .first<{ id: string; role: string; status: string }>();
+      .first<{ id: string; role: string; status: string; full_name: string }>();
 
     if (!user || user.status !== 'ACTIVE') {
-      return c.json({ requested: true, emailDeliveryConfigured: false, message: genericMessage });
+      return c.json({ requested: true, emailDeliveryConfigured: deliveryConfigured, message: genericMessage });
     }
 
     const rawResetToken = generateOpaqueToken(24);
@@ -560,12 +706,22 @@ export function createAuthRoutes(
       throw err;
     }
 
-    return c.json({
-      requested: true,
-      emailDeliveryConfigured: false,
-      message: genericMessage,
-      resetTokenPreview: !cfg.isProduction ? rawResetToken : undefined,
-    });
+    let emailDeliveryConfigured = false;
+    try {
+      const resetEmail = buildPasswordResetEmail(c.env, rawResetToken, user.full_name || 'there');
+      resetEmail.to = normalizedEmail;
+      emailDeliveryConfigured = await sendTransactionalEmail(c.env, resetEmail);
+    } catch (err) {
+      await db.prepare("UPDATE password_reset_tokens SET used_at = datetime('now') WHERE id = ? AND used_at IS NULL").bind(resetId).run();
+      logStructured('error', 'password_reset_email_failed', {
+        userId: user.id,
+        message: err instanceof Error ? err.message.slice(0, 200) : 'unknown',
+      });
+    }
+    if (!emailDeliveryConfigured) {
+      await db.prepare("UPDATE password_reset_tokens SET used_at = datetime('now') WHERE id = ? AND used_at IS NULL").bind(resetId).run();
+    }
+    return c.json({ requested: true, emailDeliveryConfigured, message: genericMessage });
   });
 
   app.post('/reset-password', authLimiter, async (c) => {
@@ -647,41 +803,43 @@ export function createAuthRoutes(
     const newHash = await hashPasswordAsync(parsed.data.newPassword);
     const ip = getClientIp(c.req.raw.headers);
 
-    const consumeRes = await db
-      .prepare(
-        "UPDATE password_reset_tokens SET used_at = datetime('now') WHERE id = ? AND used_at IS NULL"
-      )
-      .bind(resetRow.id)
-      .run();
-    if ((consumeRes.meta.changes || 0) === 0) {
+    const consumeMarker = `${new Date().toISOString()}#${generateId('consume')}`;
+    const resetResults = await db.batch([
+      db.prepare(
+        "UPDATE password_reset_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL AND expires_at > datetime('now')"
+      ).bind(consumeMarker, resetRow.id),
+      db.prepare(
+        "UPDATE users SET password_hash = ?, failed_login_attempts = 0, locked_until = NULL, updated_at = datetime('now') WHERE id = ? AND EXISTS (SELECT 1 FROM password_reset_tokens WHERE id = ? AND used_at = ?)"
+      ).bind(newHash, resetRow.user_id, resetRow.id, consumeMarker),
+      db.prepare(
+        "DELETE FROM sessions WHERE user_id = ? AND EXISTS (SELECT 1 FROM password_reset_tokens WHERE id = ? AND used_at = ?)"
+      ).bind(resetRow.user_id, resetRow.id, consumeMarker),
+    ]);
+    if ((resetResults[0]?.meta.changes || 0) !== 1 || (resetResults[1]?.meta.changes || 0) !== 1) {
       return c.json(
-        {
-          error: 'INVALID_OR_EXPIRED_RESET_TOKEN',
-          message: 'This password reset token has already been used.',
-        },
+        { error: 'INVALID_OR_EXPIRED_RESET_TOKEN', message: 'This password reset token is invalid, expired, or has already been used.' },
         400
       );
     }
 
-    const auditStmt = await buildAuditInsertStatement(db, {
-      actorUserId: resetRow.user_id,
-      actorRole: resetRow.role,
-      action: 'PASSWORD_RESET_COMPLETED',
-      entityType: 'user',
-      entityId: resetRow.user_id,
-      natureOfChange: 'Reset account password and revoked all existing sessions',
-      ipAddress: ip,
-    });
-
-    await db.batch([
-      db
-        .prepare(
-          "UPDATE users SET password_hash = ?, failed_login_attempts = 0, locked_until = NULL, updated_at = datetime('now') WHERE id = ?"
-        )
-        .bind(newHash, resetRow.user_id),
-      db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(resetRow.user_id),
-      auditStmt.statement,
-    ]);
+    const auditStmt = await buildAuditInsertStatement(
+      db,
+      {
+        actorUserId: resetRow.user_id,
+        actorRole: resetRow.role,
+        action: 'PASSWORD_RESET_COMPLETED',
+        entityType: 'user',
+        entityId: resetRow.user_id,
+        natureOfChange: 'Reset account password and revoked all existing sessions',
+        ipAddress: ip,
+      },
+      undefined,
+      {
+        clause: 'EXISTS (SELECT 1 FROM password_reset_tokens WHERE id = ? AND used_at = ?)',
+        bindings: [resetRow.id, consumeMarker],
+      }
+    );
+    await db.batch([auditStmt.statement]);
 
     clearSessionCookie(c);
     return c.json({
@@ -782,6 +940,13 @@ export function createAuthRoutes(
       ]);
 
       return c.json({ error: 'INVALID_CREDENTIALS', message: 'Invalid email or password' }, 401);
+    }
+
+    if (cfg.isProduction && !user.email_verified) {
+      return c.json({
+        error: 'EMAIL_NOT_VERIFIED',
+        message: 'Verify your email address before signing in. Request a new verification link if needed.',
+      }, 403);
     }
 
     let nextMfaLastStep = user.mfa_last_used_step;

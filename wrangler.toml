@@ -26,6 +26,7 @@ migrations_dir = "database/d1/migrations"
 
 # Public, non-secret runtime configuration variables
 [vars]
+EMAIL_FROM = "TRADE CONNECT PI <no-reply@pi-trade-connect.site>"
 ENVIRONMENT = "production"
 APP_URL = "https://testnet.pi-trade-connect.site"
 ALLOWED_ORIGINS = "https://testnet.pi-trade-connect.site,https://pi-app.farhanfaiz-author.workers.dev"
@@ -46,6 +47,7 @@ AI_MODEL = "gemini-4-hydrogen"
 
 # Isolated Cloudflare preview configuration. Never points to production D1.
 [previews.vars]
+EMAIL_FROM = "TRADE CONNECT PI <no-reply@pi-trade-connect.site>"
 ENVIRONMENT = "preview"
 APP_URL = "https://testnet.pi-trade-connect.site"
 ALLOWED_ORIGINS = "https://testnet.pi-trade-connect.site,https://pi-app.farhanfaiz-author.workers.dev"

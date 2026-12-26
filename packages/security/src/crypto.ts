@@ -462,8 +462,8 @@ function getEncryptionKeyCandidates(): { primary: Buffer; fallbacks: Buffer[] } 
 
   const legacyList = (process.env.CREDENTIAL_ENCRYPTION_LEGACY_KEYS || '')
     .split(',')
-    .map((k) => k.trim())
-    .filter((k) => Boolean(k) && !isPlaceholderSecretValue(k));
+    .map((k: string) => k.trim())
+    .filter((k: string) => Boolean(k) && !isPlaceholderSecretValue(k));
 
   const deriveDedicated = (raw: string) =>
     crypto.createHash('sha256').update(`ptc:cred-enc:v1:${raw}`, 'utf8').digest();

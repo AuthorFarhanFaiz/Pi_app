@@ -112,6 +112,8 @@ export function AuthRegisterPage({
   const [country, setCountry] = useState('US');
   const [websiteUrl, setWebsiteUrl] = useState('');
   const [supportEmail, setSupportEmail] = useState('');
+  const [verificationPendingEmail, setVerificationPendingEmail] = useState('');
+  const [verificationResendBusy, setVerificationResendBusy] = useState(false);
 
   // Login state
   const [loginEmail, setLoginEmail] = useState('');
@@ -211,6 +213,33 @@ export function AuthRegisterPage({
     }
   }, [initialTab]);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+    const verificationToken = hashParams.get('verifyEmail') || params.get('verifyEmail');
+    const resetToken = hashParams.get('resetPassword') || params.get('resetPassword');
+    if (!verificationToken && !resetToken) return;
+
+    window.history.replaceState(null, '', window.location.pathname);
+    if (verificationToken) {
+      void apiRequest<{ verified: boolean }>('/api/v1/auth/verify-email', {
+        method: 'POST',
+        body: JSON.stringify({ token: verificationToken }),
+      }).then(() => {
+        setTab('login');
+        setMessage('Your email address has been verified. Sign in to continue.');
+      }).catch((err) => {
+        setError(formatUserError(err));
+      });
+    }
+    if (resetToken) {
+      setResetTokenInput(resetToken);
+      setForgotOpen(true);
+      setForgotSentMsg('Reset link confirmed. Choose a new password below.');
+    }
+  }, []);
+
   const refreshMe = useCallback(async () => {
     const me = await apiRequest<{ user: AuthUser | null; csrfToken?: string }>('/api/v1/auth/me');
     if (me.csrfToken) setCsrfToken(me.csrfToken);
@@ -253,9 +282,10 @@ export function AuthRegisterPage({
     try {
       const res = await apiRequest<{
         user: AuthUser;
-        csrfToken: string;
+        verificationRequired: boolean;
+        verificationEmailSent?: boolean;
+        csrfToken?: string;
         webviewSessionToken?: string;
-        nextStep?: string;
       }>('/api/v1/auth/register', {
         method: 'POST',
         body: JSON.stringify({
@@ -271,15 +301,26 @@ export function AuthRegisterPage({
           supportEmail: accountType === 'MERCHANT' ? supportEmail : undefined,
         }),
       });
-      if (res.webviewSessionToken) setWebViewSessionToken(res.webviewSessionToken);
-      setCsrfToken(res.csrfToken);
-      onAuthChange(res.user);
-      setMessage('Account created. Signing you in...');
-      if (res.user.role === 'MERCHANT') {
-        onNavigate('merchant-dashboard');
-      } else {
-        onNavigate('listings');
+      if (!res.verificationRequired && res.csrfToken) {
+        if (res.webviewSessionToken) setWebViewSessionToken(res.webviewSessionToken);
+        setCsrfToken(res.csrfToken);
+        onAuthChange(res.user);
+        setVerificationPendingEmail('');
+        setMessage('Account created successfully.');
+        if (res.user.role === 'MERCHANT') onNavigate('merchant-dashboard');
+        else onNavigate('listings');
+        return;
       }
+      setVerificationPendingEmail(email.trim().toLowerCase());
+      setLoginEmail(email.trim());
+      setTab('login');
+      setPassword('');
+      setConfirmPassword('');
+      setMessage(
+        res.verificationEmailSent
+          ? 'Account created. Check your inbox and verify your email before signing in.'
+          : 'Account created, but the verification email could not be sent. Use Resend verification below when email delivery is available.'
+      );
     } catch (err) {
       setError(formatUserError(err));
     } finally {
@@ -333,9 +374,34 @@ export function AuthRegisterPage({
       ) {
         setMfaPromptNeeded(true);
       }
+      if (err instanceof ApiError && err.code === 'EMAIL_NOT_VERIFIED') {
+        setVerificationPendingEmail(loginEmail.trim().toLowerCase());
+      }
       setError(formatUserError(err));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleResendVerification = async () => {
+    const targetEmail = (verificationPendingEmail || loginEmail || email).trim().toLowerCase();
+    if (!targetEmail) {
+      setError('Enter your email address first.');
+      return;
+    }
+    setError('');
+    setVerificationResendBusy(true);
+    try {
+      const res = await apiRequest<{ requested: boolean; message: string }>('/api/v1/auth/resend-verification', {
+        method: 'POST',
+        body: JSON.stringify({ email: targetEmail }),
+      });
+      setVerificationPendingEmail(targetEmail);
+      setMessage(res.message);
+    } catch (err) {
+      setError(formatUserError(err));
+    } finally {
+      setVerificationResendBusy(false);
     }
   };
 
@@ -349,16 +415,12 @@ export function AuthRegisterPage({
       const res = await apiRequest<{
         requested: boolean;
         message: string;
-        resetTokenPreview?: string;
         emailDeliveryConfigured?: boolean;
       }>('/api/v1/auth/forgot-password', {
         method: 'POST',
         body: JSON.stringify({ email: forgotEmail.trim() }),
       });
-      if (res.resetTokenPreview) {
-        setForgotSentMsg(`${res.message} Sandbox preview reset code populated below.`);
-        setResetTokenInput(res.resetTokenPreview);
-      } else if (res.emailDeliveryConfigured === false) {
+      if (res.emailDeliveryConfigured === false) {
         setForgotEmailUnavailable(true);
         setForgotSentMsg(
           'Outbound password-reset email delivery is currently unavailable on this server (no email was sent). Use a recovery code, passkey, or contact administrator support if you do not have your reset token.'
@@ -1703,6 +1765,17 @@ export function AuthRegisterPage({
 
       {error && <AlertBanner variant="error" message={error} onDismiss={() => setError('')} />}
       {message && <AlertBanner variant="success" message={message} onDismiss={() => setMessage('')} />}
+      {verificationPendingEmail && (
+        <Card className="space-y-3">
+          <div className="font-display text-sm font-semibold text-ink">Email verification required</div>
+          <p className="text-sm text-ink-2">
+            Verify {verificationPendingEmail} before signing in. Check your inbox and spam folder.
+          </p>
+          <Button type="button" variant="secondary" disabled={verificationResendBusy} onClick={() => void handleResendVerification()}>
+            {verificationResendBusy ? 'Sending...' : 'Resend verification email'}
+          </Button>
+        </Card>
+      )}
 
       <SegmentedTabs
         ariaLabel="Authentication mode"

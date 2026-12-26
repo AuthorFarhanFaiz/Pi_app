@@ -654,13 +654,14 @@ function runCli(): void {
     process.exit(1);
   }
 
-  const envErrors = checkDisallowedEnvOverrides(parsedArgs.target, process.env);
+  const target = parsedArgs.target as 'testnet' | 'mainnet' | 'migrate-mainnet';
+  const envErrors = checkDisallowedEnvOverrides(target, process.env);
   if (envErrors.length > 0) {
     console.error(`SECURITY GUARD FAILED:\n- ${envErrors.join('\n- ')}`);
     process.exit(1);
   }
 
-  if (parsedArgs.target === 'migrate-mainnet') {
+  if (target === 'migrate-mainnet') {
     const configPath = path.resolve(process.cwd(), 'wrangler.mainnet.toml');
     if (!fs.existsSync(configPath)) {
       console.error('MIGRATION GUARD FAILED: Missing wrangler.mainnet.toml');
@@ -708,7 +709,7 @@ function runCli(): void {
     process.exit(res.status ?? 1);
   }
 
-  const configFile = parsedArgs.target === 'testnet' ? 'wrangler.toml' : 'wrangler.mainnet.toml';
+  const configFile = target === 'testnet' ? 'wrangler.toml' : 'wrangler.mainnet.toml';
   const configPath = path.resolve(process.cwd(), configFile);
   if (!fs.existsSync(configPath)) {
     console.error(`DEPLOY GUARD FAILED: Missing ${configFile}`);
@@ -717,7 +718,7 @@ function runCli(): void {
 
   const tomlText = fs.readFileSync(configPath, 'utf8');
   const result =
-    parsedArgs.target === 'testnet'
+    target === 'testnet'
       ? validateTestnetWranglerConfig(tomlText)
       : validateMainnetWranglerConfig(tomlText, {
           dryRun: parsedArgs.checkOnly,
@@ -725,12 +726,12 @@ function runCli(): void {
         });
 
   if (!result.valid) {
-    console.error(`DEPLOY GUARD FAILED (${parsedArgs.target} / ${configFile}):\n- ${result.errors.join('\n- ')}`);
+    console.error(`DEPLOY GUARD FAILED (${target} / ${configFile}):\n- ${result.errors.join('\n- ')}`);
     process.exit(1);
   }
 
   console.log(
-    `DEPLOY GUARD PASSED (${parsedArgs.target} / ${configFile}): worker="${result.extracted.name}", mode="${result.extracted.PI_NETWORK_MODE}", db="${result.extracted.database_name}" (${result.extracted.database_id}).`
+    `DEPLOY GUARD PASSED (${target} / ${configFile}): worker="${result.extracted.name}", mode="${result.extracted.PI_NETWORK_MODE}", db="${result.extracted.database_name}" (${result.extracted.database_id}).`
   );
 
   if (parsedArgs.checkOnly) {
