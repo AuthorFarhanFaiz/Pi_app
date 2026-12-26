@@ -479,9 +479,16 @@ export function createAdminRouter(
     const schema = z.object({
       decision: z.enum(['VERIFIED', 'REJECTED', 'SUSPENDED']),
       notes: z.string().min(3).max(500),
+      mfaCode: z.string().trim().min(6).max(12).optional(),
+      reauthPassword: z.string().min(1).max(128).optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'VALIDATION_ERROR' });
+    const stepUp = requireAdminStepUp(db, req.auth!, {
+      mfaCode: parsed.data.mfaCode,
+      reauthPassword: parsed.data.reauthPassword,
+    });
+    if (!stepUp.ok) return res.status(stepUp.status).json({ error: stepUp.error, message: stepUp.message });
 
     const merchant = db.prepare('SELECT * FROM merchants WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
     if (!merchant) return res.status(404).json({ error: 'MERCHANT_NOT_FOUND' });
