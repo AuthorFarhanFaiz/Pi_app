@@ -818,6 +818,12 @@ export function createMerchantsRoutes(
     if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
 
     const db = c.env.DB;
+    let encryptedDocumentReference: string;
+    try {
+      encryptedDocumentReference = await encryptSecretAsync(parsed.data.documentReference.trim(), c.env as Record<string, unknown>);
+    } catch {
+      return c.json({ error: 'VERIFICATION_STORAGE_UNAVAILABLE' }, 503);
+    }
     const verId = generateId('ver');
     const auditStmt = await buildAuditInsertStatement(db, {
       actorUserId: auth.userId,
@@ -836,7 +842,7 @@ export function createMerchantsRoutes(
           `INSERT INTO merchant_verifications (id, merchant_id, submission_type, document_reference, jurisdiction, status)
            VALUES (?, ?, ?, ?, ?, 'PENDING_REVIEW')`
         )
-        .bind(verId, merchantId, parsed.data.submissionType, parsed.data.documentReference, parsed.data.jurisdiction),
+        .bind(verId, merchantId, parsed.data.submissionType, encryptedDocumentReference, parsed.data.jurisdiction),
       db
         .prepare("UPDATE merchants SET verification_status = 'PENDING_REVIEW', updated_at = datetime('now') WHERE id = ?")
         .bind(merchantId),
