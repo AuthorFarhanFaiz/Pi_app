@@ -15,6 +15,7 @@ import { buildConfigDiagnostics, resolveEffectivePiMode } from '../config.ts';
 import {
   AUTHORIZED_SUPER_ADMIN_EMAIL,
   decryptMfaSecretAsync,
+  encryptSecretAsync,
   generateId,
   verifyPasswordAsync,
   verifyTotpCodeWithStepAsync,
@@ -947,6 +948,83 @@ export function createAdminRoutes(
     ]);
 
     return c.json({ updated: true, key, value });
+  });
+
+  // Privacy-safe, step-up protected migration of legacy manual KYB references.
+  app.get('/kyb/legacy-encryption/status', async (c) => {
+    const auth = c.get('auth')!;
+    const db = c.env.DB;
+    const govCheck = await requireSuperAdminGovernance(db, auth, c.env, { requireStepUp: false });
+    if (!govCheck.ok) return c.json({ error: govCheck.error, message: govCheck.message }, govCheck.status);
+    const [legacy, encrypted] = await Promise.all([
+      db.prepare("SELECT COUNT(*) AS count FROM merchant_verifications WHERE document_reference NOT LIKE 'v1.%'").first<{ count: number }>(),
+      db.prepare("SELECT COUNT(*) AS count FROM merchant_verifications WHERE document_reference LIKE 'v1.%'").first<{ count: number }>(),
+    ]);
+    return c.json({ legacyPlaintextReferences: Number(legacy?.count || 0), encryptedReferences: Number(encrypted?.count || 0) });
+  });
+
+  app.post('/kyb/legacy-encryption/run', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = z.object({
+      reason: z.string().trim().min(8).max(300),
+      mfaCode: z.string().trim().min(6).max(12).optional(),
+      reauthPassword: z.string().min(1).max(128).optional(),
+      limit: z.number().int().min(1).max(25).default(25),
+    }).safeParse(body);
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
+    const auth = c.get('auth')!;
+    const db = c.env.DB;
+    const govCheck = await requireSuperAdminGovernance(db, auth, c.env, {
+      requireStepUp: true,
+      mfaCode: parsed.data.mfaCode,
+      reauthPassword: parsed.data.reauthPassword,
+    });
+    if (!govCheck.ok) return c.json({ error: govCheck.error, message: govCheck.message }, govCheck.status);
+
+    const pending = await db.prepare(
+      "SELECT id, document_reference FROM merchant_verifications WHERE document_reference NOT LIKE 'v1.%' ORDER BY rowid ASC LIMIT ?"
+    ).bind(parsed.data.limit).all<{ id: string; document_reference: string }>();
+    const rows = pending.results || [];
+    if (rows.length === 0) return c.json({ migrated: 0, remaining: 0, complete: true });
+
+    await writeAuditLog(db, {
+      actorUserId: auth.userId,
+      actorRole: auth.role,
+      action: 'KYB_LEGACY_ENCRYPTION_STARTED',
+      entityType: 'merchant_verifications',
+      entityId: 'legacy-reference-backfill',
+      natureOfChange: 'Started encrypted-at-rest migration of legacy business verification references',
+      metadata: { requestedLimit: parsed.data.limit, selectedCount: rows.length, reason: parsed.data.reason },
+      ipAddress: getClientIp(c.req.raw.headers),
+    });
+
+    const statements: D1PreparedStatement[] = [];
+    for (const row of rows) {
+      const encryptedReference = await encryptSecretAsync(row.document_reference, c.env as Record<string, unknown>);
+      statements.push(
+        db.prepare(
+          "UPDATE merchant_verifications SET document_reference = ? WHERE id = ? AND document_reference = ? AND document_reference NOT LIKE 'v1.%'"
+        ).bind(encryptedReference, row.id, row.document_reference)
+      );
+    }
+    const results = await db.batch(statements);
+    const migrated = results.reduce((sum, result) => sum + Number(result.meta?.changes || 0), 0);
+    const remaining = await db.prepare(
+      "SELECT COUNT(*) AS count FROM merchant_verifications WHERE document_reference NOT LIKE 'v1.%'"
+    ).first<{ count: number }>();
+
+    await writeAuditLog(db, {
+      actorUserId: auth.userId,
+      actorRole: auth.role,
+      action: 'KYB_LEGACY_ENCRYPTION_COMPLETED',
+      entityType: 'merchant_verifications',
+      entityId: 'legacy-reference-backfill',
+      natureOfChange: 'Completed a bounded encrypted-at-rest migration batch for legacy business verification references',
+      metadata: { migrated, remaining: Number(remaining?.count || 0), reason: parsed.data.reason },
+      ipAddress: getClientIp(c.req.raw.headers),
+    });
+
+    return c.json({ migrated, remaining: Number(remaining?.count || 0), complete: Number(remaining?.count || 0) === 0 });
   });
 
   // =========================================================================
