@@ -505,7 +505,7 @@ export function AdminDashboardPage({
     try {
       const res = await apiRequest<{
         user: { id: string; email: string | null; fullName: string };
-        sessions: Array<{ id: string; ip_address: string | null; user_agent: string | null; created_at: string; expires_at: string }>;
+        sessions: Array<{ ip_address: string | null; user_agent: string | null; created_at: string; expires_at: string }>;
       }>(
         `/api/v1/admin/users/${encodeURIComponent(targetUser.id)}/sessions`,
         {
