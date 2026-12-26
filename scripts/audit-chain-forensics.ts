@@ -38,59 +38,97 @@ function hashRow(row: AuditRow): string {
 }
 
 function analyze(rows: AuditRow[]) {
-  let expectedPrevHash = GENESIS;
-  let verifiedEntries = 0;
-  let firstBreak: Record<string, unknown> | null = null;
-  const hashOwners = new Map<string, string[]>();
-  const childrenByPrevHash = new Map<string, string[]>();
+  const hashOwners = new Map<string, number[]>();
+  const childrenByPrevHash = new Map<string, number[]>();
 
-  for (const row of rows) {
+  rows.forEach((row, index) => {
     if (row.entry_hash) {
       const owners = hashOwners.get(row.entry_hash) ?? [];
-      owners.push(row.id);
+      owners.push(index + 1);
       hashOwners.set(row.entry_hash, owners);
     }
     const children = childrenByPrevHash.get(row.prev_hash ?? '') ?? [];
-    children.push(row.id);
+    children.push(index + 1);
     childrenByPrevHash.set(row.prev_hash ?? '', children);
+  });
 
-    let reason: string | null = null;
-    if (!row.entry_hash) reason = 'MISSING_ENTRY_HASH';
-    else if (!/^[a-f0-9]{64}$/i.test(row.entry_hash)) reason = 'INVALID_ENTRY_HASH_FORMAT';
-    else if (row.prev_hash !== expectedPrevHash) reason = 'PREV_HASH_MISMATCH';
-    else if (hashRow(row) !== row.entry_hash) reason = 'ENTRY_HASH_MISMATCH';
+  let expectedPrevHash = GENESIS;
+  let verifiedLinearEntries = 0;
+  let firstBreak: Record<string, unknown> | null = null;
+  let payloadHashValidCount = 0;
 
-    if (reason) {
-      if (!firstBreak) {
-        firstBreak = {
-          rowId: row.id,
-          reason,
-          rowNumber: rows.indexOf(row) + 1,
-          expectedPrevHash,
-          actualPrevHash: row.prev_hash,
-        };
-      }
-      // Continue structural analysis, but do not pretend the linear chain recovered.
-    } else {
+  const entryDiagnostics = rows.map((row, index) => {
+    const calculatedHash = row.entry_hash ? hashRow(row) : null;
+    const payloadHashValid = Boolean(
+      row.entry_hash &&
+      /^[a-f0-9]{64}$/i.test(row.entry_hash) &&
+      calculatedHash === row.entry_hash
+    );
+    if (payloadHashValid) payloadHashValidCount += 1;
+
+    let chainReason: string | null = null;
+    if (!row.entry_hash) chainReason = 'MISSING_ENTRY_HASH';
+    else if (!/^[a-f0-9]{64}$/i.test(row.entry_hash)) chainReason = 'INVALID_ENTRY_HASH_FORMAT';
+    else if (row.prev_hash !== expectedPrevHash) chainReason = 'PREV_HASH_MISMATCH';
+    else if (!payloadHashValid) chainReason = 'ENTRY_HASH_MISMATCH';
+
+    if (chainReason && !firstBreak) {
+      firstBreak = {
+        rowId: row.id,
+        reason: chainReason,
+        rowNumber: index + 1,
+        expectedPrevHash,
+        actualPrevHash: row.prev_hash,
+      };
+    } else if (!chainReason) {
       expectedPrevHash = row.entry_hash!;
-      verifiedEntries += 1;
+      verifiedLinearEntries += 1;
     }
-  }
+
+    return {
+      rowNumber: index + 1,
+      id: row.id,
+      action: row.action,
+      entityType: row.entity_type,
+      entityId: row.entity_id,
+      createdAt: row.created_at,
+      prevHash: row.prev_hash,
+      entryHash: row.entry_hash,
+      payloadHashValid,
+      parentHashOwnerRows: row.prev_hash
+        ? (hashOwners.get(row.prev_hash) ?? [])
+        : [],
+      chainReason,
+    };
+  });
 
   const forks = [...childrenByPrevHash.entries()]
-    .filter(([, ids]) => ids.length > 1)
-    .map(([prevHash, childIds]) => ({ prevHash, childIds }));
+    .filter(([, rowNumbers]) => rowNumbers.length > 1)
+    .map(([prevHash, rowNumbers]) => ({
+      prevHash,
+      childRows: rowNumbers.map((rowNumber) => ({
+        rowNumber,
+        id: rows[rowNumber - 1].id,
+        action: rows[rowNumber - 1].action,
+        entityType: rows[rowNumber - 1].entity_type,
+        createdAt: rows[rowNumber - 1].created_at,
+      })),
+    }));
+
   const missingParents = [...childrenByPrevHash.entries()]
     .filter(([prevHash]) => prevHash !== GENESIS && !hashOwners.has(prevHash))
-    .map(([prevHash, childIds]) => ({ prevHash, childIds }));
+    .map(([prevHash, rowNumbers]) => ({ prevHash, childRows: rowNumbers }));
+
   const duplicateHashes = [...hashOwners.entries()]
-    .filter(([, ids]) => ids.length > 1)
-    .map(([entryHash, rowIds]) => ({ entryHash, rowIds }));
+    .filter(([, rowNumbers]) => rowNumbers.length > 1)
+    .map(([entryHash, rowNumbers]) => ({ entryHash, ownerRows: rowNumbers }));
 
   return {
     readOnly: true,
     totalEntries: rows.length,
-    verifiedLinearEntries: verifiedEntries,
+    payloadHashValidCount,
+    payloadHashInvalidCount: rows.length - payloadHashValidCount,
+    verifiedLinearEntries,
     linearChainValid: firstBreak === null,
     firstBreak,
     forkCount: forks.length,
@@ -99,7 +137,8 @@ function analyze(rows: AuditRow[]) {
     missingParents,
     duplicateHashCount: duplicateHashes.length,
     duplicateHashes,
-    note: 'Forensic report only. No audit row is modified, deleted, re-hashed, or repaired.',
+    entryDiagnostics,
+    note: 'Forensic report only. No audit row is modified, deleted, re-hashed, or repaired. Row diagnostics omit actor identities, IP addresses, and metadata contents.',
   };
 }
 
