@@ -24,7 +24,8 @@
     "db:migrate": "tsx packages/payment-core/src/migrate.ts",
     "package:zips": "tsx scripts/package-zips.ts",
     "security:scan": "tsx scripts/security-scan.ts",
-    "env:check": "tsx scripts/env-check.ts"
+    "env:check": "tsx scripts/env-check.ts",
+    "audit:forensics": "tsx scripts/audit-chain-forensics.ts"
   },
   "dependencies": {
     "@cloudflare/workers-types": "^5.20261121.1",

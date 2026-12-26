@@ -453,6 +453,46 @@ describe('Cloudflare Workers + Hono + D1 Full-Stack Suite', () => {
       expect(storedKyb.document_reference.startsWith('v1.')).toBe(true);
       expect(storedKyb.document_reference).not.toContain('US-WORKER-REG-88421');
 
+      const personalIdRes = await workerEntry.fetch(
+        new Request('https://pi-app.farhanfaiz-author.workers.dev/api/v1/merchants/verification', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Cookie: merchCookie,
+            'X-CSRF-Token': merchLoginData.csrfToken,
+          },
+          body: JSON.stringify({
+            submissionType: 'INDIVIDUAL_KYC',
+            documentReference: 'PERSONAL-ID-123456',
+            jurisdiction: 'US',
+          }),
+        }),
+        env,
+        {} as ExecutionContext
+      );
+      expect(personalIdRes.status).toBe(503);
+      expect(((await personalIdRes.json()) as { error: string }).error).toBe('IDENTITY_PROVIDER_NOT_CONFIGURED');
+
+      const documentUrlRes = await workerEntry.fetch(
+        new Request('https://pi-app.farhanfaiz-author.workers.dev/api/v1/merchants/verification', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Cookie: merchCookie,
+            'X-CSRF-Token': merchLoginData.csrfToken,
+          },
+          body: JSON.stringify({
+            submissionType: 'BUSINESS_KYB',
+            documentReference: 'https://example.com/passport-scan.pdf',
+            jurisdiction: 'US',
+          }),
+        }),
+        env,
+        {} as ExecutionContext
+      );
+      expect(documentUrlRes.status).toBe(400);
+      expect(((await documentUrlRes.json()) as { error: string }).error).toBe('DOCUMENT_UPLOAD_NOT_SUPPORTED');
+
       // Create API key + Webhook + Product
       const keyRes = await workerEntry.fetch(
         new Request('https://pi-app.farhanfaiz-author.workers.dev/api/v1/merchants/api-keys', {

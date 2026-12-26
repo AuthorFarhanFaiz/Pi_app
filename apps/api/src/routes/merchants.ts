@@ -713,6 +713,19 @@ export function createMerchantsRouter(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'VALIDATION_ERROR' });
+    if (parsed.data.submissionType !== 'BUSINESS_KYB') {
+      return res.status(503).json({
+        error: 'IDENTITY_PROVIDER_NOT_CONFIGURED',
+        message: 'Individual identity verification is unavailable until an approved provider and signed callback integration are configured. Do not submit personal ID numbers, scans, selfies, or document URLs.',
+      });
+    }
+    const reference = parsed.data.documentReference.trim();
+    if (/^(?:https?:|data:|blob:|file:|javascript:)/i.test(reference) || reference.includes('://')) {
+      return res.status(400).json({
+        error: 'DOCUMENT_UPLOAD_NOT_SUPPORTED',
+        message: 'Submit only a business registry reference. Do not submit document images, personal identity numbers, signed URLs, or file links.',
+      });
+    }
 
     let encryptedDocumentReference: string;
     try {

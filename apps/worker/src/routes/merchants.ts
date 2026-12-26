@@ -816,6 +816,19 @@ export function createMerchantsRoutes(
       })
       .safeParse(body);
     if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
+    if (parsed.data.submissionType !== 'BUSINESS_KYB') {
+      return c.json({
+        error: 'IDENTITY_PROVIDER_NOT_CONFIGURED',
+        message: 'Individual identity verification is unavailable until an approved provider and signed callback integration are configured. Do not submit personal ID numbers, scans, selfies, or document URLs.',
+      }, 503);
+    }
+    const reference = parsed.data.documentReference.trim();
+    if (/^(?:https?:|data:|blob:|file:|javascript:)/i.test(reference) || reference.includes('://')) {
+      return c.json({
+        error: 'DOCUMENT_UPLOAD_NOT_SUPPORTED',
+        message: 'Submit only a business registry reference. Do not submit document images, personal identity numbers, signed URLs, or file links.',
+      }, 400);
+    }
 
     const db = c.env.DB;
     let encryptedDocumentReference: string;

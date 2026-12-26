@@ -213,6 +213,9 @@ export function AdminDashboardPage({
   const [configDiag, setConfigDiag] = useState<ConfigDiagnostics | null>(null);
   const [connectivityResult, setConnectivityResult] = useState<ConnectivityResult | null>(null);
   const [probingPi, setProbingPi] = useState(false);
+  const [kybLegacyCount, setKybLegacyCount] = useState<number | null>(null);
+  const [kybBackupReference, setKybBackupReference] = useState('');
+  const [kybBackfillBusy, setKybBackfillBusy] = useState(false);
   const [a2uStatus, setA2uStatus] = useState<TestnetA2uStatus | null>(null);
   const [a2uRecipientId, setA2uRecipientId] = useState('');
   const [a2uAmountPi, setA2uAmountPi] = useState('0.1');
@@ -244,15 +247,19 @@ export function AdminDashboardPage({
     setErr('');
     setLoading(true);
     try {
-      const [r, diagRes, usersRes, a2uRes] = await Promise.all([
+      const [r, diagRes, usersRes, a2uRes, kybRes] = await Promise.all([
         apiRequest<Record<string, unknown>>('/api/v1/admin/overview'),
         apiRequest<ConfigDiagnostics>('/api/v1/admin/config-status').catch(() => null),
         user?.role === 'SUPER_ADMIN'
           ? apiRequest<{ users?: GovernanceUserRow[] }>('/api/v1/admin/users').catch(() => null)
           : Promise.resolve(null),
         apiRequest<TestnetA2uStatus>('/api/v1/admin/a2u/testnet/status').catch(() => null),
+        user?.role === 'SUPER_ADMIN'
+          ? apiRequest<{ legacyPlaintextReferences: number }>('/api/v1/admin/kyb/legacy-encryption/status').catch(() => null)
+          : Promise.resolve(null),
       ]);
       setData(r);
+      if (kybRes) setKybLegacyCount(Number(kybRes.legacyPlaintextReferences || 0));
       setAuditLogsState(asArray<AuditLogEntry>(r.auditLogs));
       if (r.chainVerification && typeof r.chainVerification === 'object') {
         setChainStatus(r.chainVerification as ChainVerificationResult);
@@ -373,6 +380,44 @@ export function AdminDashboardPage({
   ).length;
   const openRiskCount = riskAlerts.filter((r) => !r.resolved).length;
 
+  const handleLegacyKybBackfill = async () => {
+    if (!kybBackupReference.trim()) {
+      setErr('Enter the verified Cloudflare D1 backup reference before starting the encryption migration.');
+      return;
+    }
+    if (!stepUpMfaCode.trim() && !stepUpPassword) {
+      setErr('Enter a fresh Super Admin MFA code or re-enter your password to authorize this migration.');
+      return;
+    }
+    setErr('');
+    setMsg('');
+    setKybBackfillBusy(true);
+    try {
+      const result = await apiRequest<{ migrated: number; remaining: number; complete: boolean }>(
+        '/api/v1/admin/kyb/legacy-encryption/run',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            reason: 'Encrypt legacy merchant business verification references at rest',
+            backupReference: kybBackupReference.trim(),
+            limit: 25,
+            ...(stepUpMfaCode.trim() ? { mfaCode: stepUpMfaCode.trim() } : {}),
+            ...(stepUpPassword ? { reauthPassword: stepUpPassword } : {}),
+          }),
+        }
+      );
+      setKybLegacyCount(result.remaining);
+      setStepUpMfaCode('');
+      setStepUpPassword('');
+      setMsg(`Encrypted ${result.migrated} legacy KYB references. ${result.remaining} remaining.`);
+      await loadOverview();
+    } catch (e) {
+      setErr(formatUserError(e));
+    } finally {
+      setKybBackfillBusy(false);
+    }
+  };
+
   const handleReviewMerchant = async (
     id: string,
     decision: 'VERIFIED' | 'REJECTED' | 'SUSPENDED'
@@ -382,8 +427,15 @@ export function AdminDashboardPage({
     try {
       await apiRequest(`/api/v1/admin/merchants/${id}/review`, {
         method: 'POST',
-        body: JSON.stringify({ decision, notes: `Admin ${decision} via Admin Console` }),
+        body: JSON.stringify({
+          decision,
+          notes: `Admin ${decision} via Admin Console`,
+          ...(stepUpMfaCode.trim() ? { mfaCode: stepUpMfaCode.trim() } : {}),
+          ...(stepUpPassword ? { reauthPassword: stepUpPassword } : {}),
+        }),
       });
+      setStepUpMfaCode('');
+      setStepUpPassword('');
       setMsg(`Merchant application updated to ${humanizeStatus(decision)}.`);
       await loadOverview();
     } catch (e) {
@@ -797,6 +849,51 @@ export function AdminDashboardPage({
                   {formatInteger(merchants.length)} registered merchants
                 </StatusText>
               </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 rounded-lg border border-subtle bg-surface-alt p-3">
+                  <InputField
+                    label="Step-Up 6-Digit 2FA Code"
+                    placeholder="Fresh authenticator code"
+                    value={stepUpMfaCode}
+                    onChange={(e) => setStepUpMfaCode(e.target.value)}
+                    className="font-mono"
+                  />
+                  <PasswordInput
+                    label="Or Re-enter Account Password"
+                    placeholder="Alternative step-up confirmation"
+                    value={stepUpPassword}
+                    onChange={(e) => setStepUpPassword(e.target.value)}
+                  />
+                </div>
+
+              {isSuperAdmin && (
+                <div className="rounded-lg border border-subtle bg-surface-alt p-3 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-semibold text-ink">Legacy KYB Reference Encryption</h3>
+                      <p className="text-xs text-ink-2">
+                        Encrypts existing business registry references in batches of 25. It does not verify personal identity.
+                      </p>
+                    </div>
+                    <StatusText tone={kybLegacyCount === 0 ? 'good' : 'warn'}>
+                      {kybLegacyCount === null ? 'Checking' : `${formatInteger(kybLegacyCount)} plaintext references`}
+                    </StatusText>
+                  </div>
+                  {kybLegacyCount !== null && kybLegacyCount > 0 && (
+                    <>
+                      <InputField
+                        label="D1 Backup Export Reference (backup must already exist)"
+                        placeholder="Backup export filename or backup ID"
+                        value={kybBackupReference}
+                        onChange={(e) => setKybBackupReference(e.target.value)}
+                      />
+                      <Button type="button" onClick={() => void handleLegacyKybBackfill()} disabled={kybBackfillBusy}>
+                        {kybBackfillBusy ? 'Encrypting…' : 'Encrypt Next 25 References'}
+                      </Button>
+                    </>
+                  )}
+                </div>
+              )}
 
               {merchants.length === 0 ? (
                 <EmptyState
@@ -2014,7 +2111,7 @@ export function AdminDashboardPage({
                     <StatusText tone={chainStatus.valid ? 'good' : 'bad'}>
                       {chainStatus.valid
                         ? `SHA-256 hash chain verified · ${chainStatus.verifiedEntries}/${chainStatus.totalEntries} entries intact`
-                        : `Integrity warning: broken hash chain at ${chainStatus.brokenEntryId}`}
+                        : `Integrity warning: ${chainStatus.brokenReason || 'chain mismatch'} at ${chainStatus.brokenEntryId}`}
                     </StatusText>
                   )}
                 </div>

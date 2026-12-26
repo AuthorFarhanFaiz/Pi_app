@@ -2,47 +2,46 @@
 
 ## Product rule
 
-TRADE CONNECT PI must verify identity without retaining identity-document images, scans, document numbers, or biometric templates in its own application database, object storage, logs, analytics, or support tools.
+TRADE CONNECT PI must not retain identity-document images, scans, full personal document numbers, MRZ/OCR text, selfies, biometric templates, signed download URLs, or raw provider payloads in its own database, object storage, logs, analytics, or support tools.
 
-A verification provider may temporarily process a document when legally and technically required. The provider's retention and deletion behavior must be contractually verified before production use; the platform must not promise zero provider retention unless the provider can prove it.
+A provider may temporarily process evidence only under documented contractual and legal terms. Do not promise zero provider retention unless the provider can prove it.
 
-## Intended verification flow
+## Current enforced behavior
 
-1. The user is told why verification is required, which provider will process the data, the jurisdiction, retention terms, and how to request deletion.
-2. The browser obtains a short-lived, single-use verification session from the backend.
-3. The user submits identity evidence directly to the provider's hosted capture flow. The application must not proxy, upload, cache, preview, or persist the document.
-4. The provider performs document authenticity, liveness (only where justified), and identity checks.
-5. The provider sends a signed, replay-protected result callback. The backend validates the signature, timestamp, nonce, provider session, and expected user binding.
-6. The platform stores only the minimum result: verification state, verification purpose/type, jurisdiction, provider name, opaque non-document reference, timestamps, expiry/recheck date, and a reason code that contains no document data.
-7. The provider reference must not be a URL that grants access to an image or downloadable document. Raw provider payloads must never be copied into audit logs.
+- The merchant submission API accepts BUSINESS_KYB only.
+- Individual INDIVIDUAL_KYC submissions fail closed with IDENTITY_PROVIDER_NOT_CONFIGURED until an approved provider and callback integration exist.
+- Business registry references are encrypted at rest using AES-256-GCM with the dedicated credential-encryption key.
+- Document URLs and file/data URLs are rejected. The field is for a business registry reference only; it is not an upload facility.
+- Admin review decisions require fresh step-up authentication.
+- The Admin Console exposes only whether a reference is encrypted or legacy; it never displays the stored reference.
+- Legacy plaintext references are not silently altered. A separate, audited, step-up-protected backfill is being added and requires an operator-provided D1 backup export reference before each bounded batch.
+
+This is manual business KYB review, not legal individual identity verification. Do not describe it as KYC, government-ID verification, biometric verification, or provider-verified identity.
+
+## Required provider integration before enabling individual identity verification
+
+1. Select a provider after jurisdiction, product, cost, security, and legal review.
+2. Complete provider due diligence and execute a DPA covering subprocessors, data residency, retention, deletion SLA, breach notification, and audit rights.
+3. Use a short-lived, single-use hosted verification session. The browser submits evidence directly to the provider; the application must not proxy or persist the evidence.
+4. Bind the provider session to the authenticated user, verification purpose, and jurisdiction.
+5. Validate signed callbacks, timestamp, nonce, provider session, user binding, idempotency, and replay protection.
+6. Store only the minimum result: state, purpose, jurisdiction, provider, opaque non-document reference, timestamps, expiry/recheck date, and a non-sensitive reason code.
+7. Redact provider payloads before logging. Never persist raw callback bodies or signed evidence URLs.
+8. Add tests for invalid signatures, replay, wrong-user binding, expired sessions, duplicate callbacks, provider outages, and deletion/retention behavior.
+9. Keep the feature disabled until credentials, contractual review, and end-to-end tests are complete.
 
 ## Data that must never be retained by TRADE CONNECT PI
 
-- ID card/passport/driver licence images or scans.
-- Full document numbers, MRZ, OCR text, address text extracted from documents, or document barcodes.
+- ID card, passport, or driver's licence images/scans.
+- Full document numbers, MRZ, OCR text, addresses extracted from documents, or barcodes.
 - Selfie images, face embeddings, liveness video, or biometric templates.
-- Provider request/response bodies that contain the above data.
-- Signed document-download URLs or access tokens.
+- Provider request/response bodies containing identity evidence.
+- Signed document-download URLs or provider access tokens.
 
-## Security requirements before enabling a provider
+## Historical data remediation
 
-- Provider due diligence, DPA, subprocessors, data residency, retention schedule, deletion SLA, breach notification terms, and applicable jurisdictional compliance review.
-- Hosted capture or direct-to-provider upload; no application-side file relay.
-- Signed callbacks, replay protection, idempotency, strict user/session binding, short expiry, and rate limits.
-- No document data in request logs, traces, error reports, analytics, browser storage, or audit metadata.
-- Automated tests proving request bodies and provider callbacks are redacted before logging and persistence.
-- Deletion verification and periodic provider retention audits.
-- Fail closed: no user or merchant is marked verified unless a valid provider result has been authenticated.
+Older rows in merchant_verifications.document_reference may contain plaintext business references from before encryption was enforced. A Super Admin-only migration endpoint encrypts these values in batches after the operator records an existing D1 backup export reference. It does not identify or classify personal data already entered by users. If historical rows may contain personal ID data or document URLs, handle them under a separate privacy incident review and deletion/retention decision; do not assume encryption alone makes unlawful collection acceptable.
 
-## Current implementation status
+## Rollout gate
 
-The repository has a legacy merchant KYB field named `document_reference`. New submissions are AES-256-GCM encrypted at rest using the dedicated credential-encryption key; Admin APIs expose only an encryption/legacy-status label and never return the reference value. Older rows created before this hardening may still contain plaintext references and are explicitly labeled as legacy until a separately backed-up, audited re-encryption job is run. This is manual business-reference review, not a hosted identity-verification integration. This legacy behavior must not be described as document-free KYC.
-
-No identity provider has been selected or configured yet. The current manual KYB queue does not legally verify an individual's identity. Until a provider is selected, contracted, configured, and its signed callback flow is integrated, TRADE CONNECT PI must not claim that customer identity has been legally verified. Provider selection and jurisdictional review are prerequisites for enabling the flow described above.
-
-## Recommended rollout
-
-- Testnet prototype with synthetic/test documents only.
-- Verify that no raw identity evidence reaches TRADE CONNECT PI storage or logs.
-- Security and privacy review, including deletion proof from the provider.
-- Explicit production approval before any Mainnet rollout.
+Individual identity verification remains unavailable until a provider is selected, contracted, configured, integrated, and independently tested. Testnet prototypes must use synthetic/test evidence only. Mainnet activation requires explicit legal, provider, and business approval.

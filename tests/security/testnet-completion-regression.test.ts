@@ -123,6 +123,33 @@ function makeEnv(d1: D1Database): WorkerEnv {
 }
 
 describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () => {
+  it('fails closed when an immutable audit row has no hash proof', async () => {
+    const { sqlite, d1 } = createWorkerD1();
+    try {
+      sqlite.prepare(
+        `INSERT INTO audit_logs
+          (id, action, entity_type, entity_id, metadata_json, nature_of_change, prev_hash, entry_hash, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        'aud_missing_hash',
+        'TEST_AUDIT',
+        'test',
+        'test',
+        '{}',
+        'test audit row',
+        'GENESIS_0000000000000000',
+        '',
+        '2026-12-26 00:00:00'
+      );
+      const result = await verifyAuditLogChain(d1);
+      expect(result.valid).toBe(false);
+      expect(result.brokenEntryId).toBe('aud_missing_hash');
+      expect(result.brokenReason).toBe('MISSING_ENTRY_HASH');
+    } finally {
+      sqlite.close();
+    }
+  });
+
   it('enforces single authorized Super Admin governance, step-up MFA/password, user role promotion/demotion with session revocation on Worker+D1', async () => {
     const { sqlite, d1 } = createWorkerD1();
     const env = makeEnv(d1);
@@ -780,7 +807,7 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       await fetch(`${baseUrl}/api/v1/admin/merchants/${merchJson.user.merchantId}/review`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Cookie: ownerCookie, 'X-CSRF-Token': ownerJson.csrfToken },
-        body: JSON.stringify({ decision: 'SUSPENDED', notes: 'Hide suspended storefront listings' }),
+        body: JSON.stringify({ decision: 'SUSPENDED', notes: 'Hide suspended storefront listings', reauthPassword: 'OwnerPassword123!' }),
       });
       const listingsRes = await fetch(`${baseUrl}/api/v1/commerce/listings`);
       const listingsJson = (await listingsRes.json()) as { products: Array<{ id: string }> };

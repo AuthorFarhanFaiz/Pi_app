@@ -365,6 +365,9 @@ export async function verifyAuditLogChain(db: D1Database): Promise<{
   totalEntries: number;
   verifiedEntries: number;
   brokenEntryId: string | null;
+  brokenReason: 'MISSING_ENTRY_HASH' | 'INVALID_ENTRY_HASH_FORMAT' | 'PREV_HASH_MISMATCH' | 'ENTRY_HASH_MISMATCH' | null;
+  expectedPrevHash: string | null;
+  actualPrevHash: string | null;
 }> {
   const res = await db
     .prepare(
@@ -383,7 +386,7 @@ export async function verifyAuditLogChain(db: D1Database): Promise<{
       metadata_json: string;
       nature_of_change: string;
       prev_hash: string;
-      entry_hash: string;
+      entry_hash: string | null;
       ip_address: string | null;
       created_at: string;
     }>();
@@ -393,9 +396,38 @@ export async function verifyAuditLogChain(db: D1Database): Promise<{
   let verifiedEntries = 0;
 
   for (const row of rows) {
-    if (!row.entry_hash) continue;
+    if (!row.entry_hash) {
+      return {
+        valid: false,
+        totalEntries: rows.length,
+        verifiedEntries,
+        brokenEntryId: row.id,
+        brokenReason: 'MISSING_ENTRY_HASH',
+        expectedPrevHash,
+        actualPrevHash: row.prev_hash || null,
+      };
+    }
+    if (!/^[a-f0-9]{64}$/i.test(row.entry_hash)) {
+      return {
+        valid: false,
+        totalEntries: rows.length,
+        verifiedEntries,
+        brokenEntryId: row.id,
+        brokenReason: 'INVALID_ENTRY_HASH_FORMAT',
+        expectedPrevHash,
+        actualPrevHash: row.prev_hash || null,
+      };
+    }
     if (row.prev_hash !== expectedPrevHash) {
-      return { valid: false, totalEntries: rows.length, verifiedEntries, brokenEntryId: row.id };
+      return {
+        valid: false,
+        totalEntries: rows.length,
+        verifiedEntries,
+        brokenEntryId: row.id,
+        brokenReason: 'PREV_HASH_MISMATCH',
+        expectedPrevHash,
+        actualPrevHash: row.prev_hash || null,
+      };
     }
     const recomputed = await computeAuditEntryHashAsync({
       prevHash: row.prev_hash,
@@ -411,13 +443,29 @@ export async function verifyAuditLogChain(db: D1Database): Promise<{
       createdAt: row.created_at,
     });
     if (recomputed !== row.entry_hash) {
-      return { valid: false, totalEntries: rows.length, verifiedEntries, brokenEntryId: row.id };
+      return {
+        valid: false,
+        totalEntries: rows.length,
+        verifiedEntries,
+        brokenEntryId: row.id,
+        brokenReason: 'ENTRY_HASH_MISMATCH',
+        expectedPrevHash,
+        actualPrevHash: row.prev_hash || null,
+      };
     }
     expectedPrevHash = row.entry_hash;
     verifiedEntries += 1;
   }
 
-  return { valid: true, totalEntries: rows.length, verifiedEntries, brokenEntryId: null };
+  return {
+    valid: true,
+    totalEntries: rows.length,
+    verifiedEntries,
+    brokenEntryId: null,
+    brokenReason: null,
+    expectedPrevHash: null,
+    actualPrevHash: null,
+  };
 }
 
 export const attachAuthMiddleware: AppMiddleware = async (c, next) => {
