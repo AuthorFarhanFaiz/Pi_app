@@ -18,7 +18,7 @@ TRADE CONNECT PI uses a **dual-parity modular monolith**:
 | `packages/matching-engine/` | Buyer purchase request <-> seller listing matching engine |
 | `packages/security/` | Shared risk scoring & Node cryptographic primitives |
 | `packages/ai-core/` | Read-only role-aware Commerce AI knowledge base & provider adapters |
-| `database/d1/migrations/` & `database/migrations/` | Forward-only additive SQL migrations `0001..0013_*.sql` |
+| `database/d1/migrations/` & `database/migrations/` | Forward-only additive SQL migrations `0001..0015_*.sql` |
 | `integrations/` | WooCommerce WordPress payment gateway plugin (`woocommerce/`) and TypeScript/PHP client SDKs (`sdk/`) |
 | `tests/` | Unit (`tests/unit/`), integration (`tests/integration/`), security regression (`tests/security/`), and E2E (`tests/e2e/`) suites |
 
