@@ -471,7 +471,7 @@ describe('Cloudflare Workers + Hono + D1 Full-Stack Suite', () => {
         {} as ExecutionContext
       );
       expect(personalIdRes.status).toBe(503);
-      expect((await personalIdRes.json()).error).toBe('IDENTITY_PROVIDER_NOT_CONFIGURED');
+      expect(((await personalIdRes.json()) as { error: string }).error).toBe('IDENTITY_PROVIDER_NOT_CONFIGURED');
 
       const documentUrlRes = await workerEntry.fetch(
         new Request('https://pi-app.farhanfaiz-author.workers.dev/api/v1/merchants/verification', {
@@ -491,7 +491,7 @@ describe('Cloudflare Workers + Hono + D1 Full-Stack Suite', () => {
         {} as ExecutionContext
       );
       expect(documentUrlRes.status).toBe(400);
-      expect((await documentUrlRes.json()).error).toBe('DOCUMENT_UPLOAD_NOT_SUPPORTED');
+      expect(((await documentUrlRes.json()) as { error: string }).error).toBe('DOCUMENT_UPLOAD_NOT_SUPPORTED');
 
       // Create API key + Webhook + Product
       const keyRes = await workerEntry.fetch(
