@@ -382,8 +382,15 @@ export function AdminDashboardPage({
     try {
       await apiRequest(`/api/v1/admin/merchants/${id}/review`, {
         method: 'POST',
-        body: JSON.stringify({ decision, notes: `Admin ${decision} via Admin Console` }),
+        body: JSON.stringify({
+          decision,
+          notes: `Admin ${decision} via Admin Console`,
+          ...(stepUpMfaCode.trim() ? { mfaCode: stepUpMfaCode.trim() } : {}),
+          ...(stepUpPassword ? { reauthPassword: stepUpPassword } : {}),
+        }),
       });
+      setStepUpMfaCode('');
+      setStepUpPassword('');
       setMsg(`Merchant application updated to ${humanizeStatus(decision)}.`);
       await loadOverview();
     } catch (e) {
