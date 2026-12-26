@@ -4377,6 +4377,13 @@ export function TransactionHistoryPage({
                         </StatusText>
                       </div>
                       <p className="text-ink-2">{String(d.description)}</p>
+                      {asArray<Record<string, unknown>>(d.events).map((event) => (
+                        <div key={String(event.id)} className="rounded border border-subtle bg-surface p-2 text-[11px]">
+                          <div className="font-semibold text-ink">{humanizeStatus(event.event_type)}</div>
+                          <p className="text-ink-2">{String(event.notes || '')}</p>
+                          <div className="text-[10px] text-ink-muted">{formatDateTime(event.created_at)} · {humanizeStatus(event.actor_type)}</div>
+                        </div>
+                      ))}
                       {Boolean(d.resolution_notes) && <p className="text-[11px] text-ink-muted">Resolution: {String(d.resolution_notes)}</p>}
                     </div>
                   ))}
