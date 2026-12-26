@@ -8,6 +8,7 @@ export interface TransactionalEmail {
   subject: string;
   html: string;
   text: string;
+  replyTo?: string;
 }
 
 function escapeHtml(value: string): string {
