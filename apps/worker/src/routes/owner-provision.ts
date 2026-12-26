@@ -183,9 +183,9 @@ export function createOwnerProvisionRoutes() {
         .bind(mfaCheck.matchedStep, OWNER_USER_ID, AUTHORIZED_SUPER_ADMIN_EMAIL),
       db
         .prepare(
-          "DELETE FROM sessions WHERE user_id = ? AND EXISTS (SELECT 1 FROM users WHERE id = ? AND role = 'BUYER')"
+          "DELETE FROM sessions WHERE user_id = ? AND ? = 1 AND EXISTS (SELECT 1 FROM users WHERE id = ? AND role = 'BUYER')"
         )
-        .bind(LEGACY_SUPER_ADMIN_USER_ID, LEGACY_SUPER_ADMIN_USER_ID),
+        .bind(LEGACY_SUPER_ADMIN_USER_ID, legacySuperAdmin ? 1 : 0, LEGACY_SUPER_ADMIN_USER_ID),
       db
         .prepare(
           "DELETE FROM sessions WHERE user_id = ? AND EXISTS (SELECT 1 FROM users WHERE id = ? AND role = 'SUPER_ADMIN') AND EXISTS (SELECT 1 FROM system_settings WHERE key = 'testnet_owner_provisioning_state' AND value = 'armed')"
@@ -193,7 +193,7 @@ export function createOwnerProvisionRoutes() {
         .bind(OWNER_USER_ID, OWNER_USER_ID),
       db
         .prepare(
-          "INSERT INTO admin_actions (id, admin_user_id, action_type, target_type, target_id, reason, previous_state_json, new_state_json) SELECT ?, ?, 'SUPER_ADMIN_LEGACY_DEMOTED', 'user', ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM users WHERE id = ? AND role = 'SUPER_ADMIN') AND EXISTS (SELECT 1 FROM users WHERE id = ? AND role = 'BUYER')"
+          "INSERT INTO admin_actions (id, admin_user_id, action_type, target_type, target_id, reason, previous_state_json, new_state_json) SELECT ?, ?, 'SUPER_ADMIN_LEGACY_DEMOTED', 'user', ?, ?, ?, ? WHERE ? = 1 AND EXISTS (SELECT 1 FROM users WHERE id = ? AND role = 'SUPER_ADMIN') AND EXISTS (SELECT 1 FROM users WHERE id = ? AND role = 'BUYER')"
         )
         .bind(
           generateId('adm'),
@@ -202,6 +202,7 @@ export function createOwnerProvisionRoutes() {
           'One-time recovery of the exact unverified legacy Testnet Super Admin account',
           JSON.stringify({ role: 'SUPER_ADMIN', emailVerified: false, mfaEnabled: false }),
           JSON.stringify({ role: 'BUYER', environment: 'TESTNET' }),
+          legacySuperAdmin ? 1 : 0,
           OWNER_USER_ID,
           LEGACY_SUPER_ADMIN_USER_ID
         ),
