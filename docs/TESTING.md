@@ -1,6 +1,6 @@
 # Testing & Verification Guide — TRADE CONNECT PI
 
-TRADE CONNECT PI uses Vitest (`17` test files, `91` automated tests) across four verification layers plus static TypeScript, secret scan, environment audit, Vite build, and Wrangler dry-run checks:
+TRADE CONNECT PI uses Vitest (`22` test files; exact test totals are reported by each CI run) across four verification layers plus static TypeScript, secret scan, environment audit, Vite build, and Wrangler dry-run checks:
 
 ## 1. Test Layers
 1. **Unit Tests (`tests/unit/`)**:
@@ -16,7 +16,7 @@ TRADE CONNECT PI uses Vitest (`17` test files, `91` automated tests) across four
    - `env-and-live-pi-config.test.ts`: Secret decoupling, sandbox/live mode guards, and Pi API host probing.
    - `ai-assistant.test.ts`: TRADE CONNECT AI knowledge base, RBAC isolation, and prompt sanitization.
 3. **Security & Regression Suites (`tests/security/`)**:
-   - `security-controls.test.ts`, `phase1-4-remediation.test.ts`, `auth-recovery-and-passkey-regression.test.ts`, `testnet-completion-regression.test.ts`, `testnet-readiness-e2e.test.ts`, `master-finalization-regression.test.ts`: CSRF, RBAC, IDOR, `txid` reuse, SSRF, TOTP replay & recovery codes, WebAuthn passkeys, Pi OAuth / SDK login, non-destructive D1 migrations (`0001..0013`), `seller_payouts`, and fail-closed production secrets.
+   - `security-controls.test.ts`, `phase1-4-remediation.test.ts`, `auth-recovery-and-passkey-regression.test.ts`, `testnet-completion-regression.test.ts`, `testnet-readiness-e2e.test.ts`, `master-finalization-regression.test.ts`: CSRF, RBAC, IDOR, `txid` reuse, SSRF, TOTP replay & recovery codes, WebAuthn passkeys, Pi OAuth / SDK login, non-destructive D1 migrations (`0001..0015`), `seller_payouts`, and fail-closed production secrets.
 4. **End-to-End Tests (`tests/e2e/`)**:
    - `merchant-buyer-flow.test.ts`: Merchant onboarding -> verification -> store connection -> product publish -> buyer purchase -> Testnet settlement ledger.
 
