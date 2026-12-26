@@ -192,99 +192,29 @@ function extractSessionCookie(res: Response): string {
   return raw.split(';')[0];
 }
 
-describe('Testnet owner provisioning end-to-end', () => {
-  it('requires the armed Testnet database marker and atomically promotes, audits, revokes sessions, and consumes the marker', async () => {
+describe('Retired Testnet owner provisioning endpoint', () => {
+  it('does not expose the consumed one-time owner recovery route', async () => {
     const { db, d1 } = createSqliteD1Adapter();
-    const token = 'testnet-owner-provisioning-token-'.padEnd(48, 'x');
-    const ownerId = 'usr_ad55f7ce4e034209ac11aa3f646561d5';
-    const totpSecret = 'JBSWY3DPEHPK3PXP';
-    const env = createTestEnv(d1, {
-      APP_URL: 'https://testnet.pi-trade-connect.site',
-      PI_APP_ID: 'trade-connect-pi-bcay',
-      PI_NETWORK_MODE: 'testnet_live',
-      TESTNET_OWNER_PROVISIONING_TOKEN: token,
-    });
-
-    db.prepare(
-      "INSERT INTO users (id, email, password_hash, role, full_name, email_verified, mfa_enabled, mfa_secret, status) VALUES (?, ?, ?, 'BUYER', ?, 1, 1, ?, 'ACTIVE')"
-    ).run(ownerId, 'author.farhanfaiz@gmail.com', 'test-password-hash', 'Platform Owner', totpSecret);
-
-    const legacyId = 'usr_9c4bda872b6b43589f30a6502b16072f';
-    db.prepare(
-      "INSERT INTO users (id, email, password_hash, role, full_name, email_verified, mfa_enabled, mfa_secret, status) VALUES (?, ?, ?, 'SUPER_ADMIN', ?, 1, 0, NULL, 'ACTIVE')"
-    ).run(legacyId, 'alp128916@gmail.com', 'legacy-test-password-hash', 'Legacy Testnet Admin');
-    db.prepare(
-      "INSERT INTO sessions (id, user_id, token_hash, csrf_token, expires_at) VALUES ('sess_legacy_admin_test', ?, 'legacy_admin_token_hash', 'legacy_admin_csrf', datetime('now', '+1 day'))"
-    ).run(legacyId);
-    db.prepare(
-      "INSERT INTO sessions (id, user_id, token_hash, csrf_token, expires_at) VALUES ('sess_owner_provision_test', ?, 'owner_provision_token_hash', 'owner_provision_csrf', datetime('now', '+1 day'))"
-    ).run(ownerId);
-
-    const endpoint = 'https://testnet.pi-trade-connect.site/api/v1/internal/owner-provision';
-    const send = (authorization: string, mfaCode: string) =>
-      workerEntry.fetch(
-        new Request(endpoint, {
+    try {
+      const env = createTestEnv(d1, {
+        APP_URL: 'https://testnet.pi-trade-connect.site',
+        PI_APP_ID: 'trade-connect-pi-bcay',
+        PI_NETWORK_MODE: 'testnet_live',
+        TESTNET_OWNER_PROVISIONING_TOKEN: 'retired-token-must-not-enable-route'.padEnd(48, 'x'),
+      });
+      const response = await workerEntry.fetch(
+        new Request('https://testnet.pi-trade-connect.site/api/v1/internal/owner-provision', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: authorization },
-          body: JSON.stringify({ mfaCode }),
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${'retired-token-must-not-enable-route'.padEnd(48, 'x')}`,
+          },
+          body: JSON.stringify({ mfaCode: '123456' }),
         }),
         env,
         {} as ExecutionContext
       );
-
-    try {
-      const validCode = await generateTotpCodeAsync(totpSecret);
-      const unarmed = await send(`Bearer ${token}`, validCode);
-      expect(unarmed.status).toBe(404);
-      expect(db.prepare('SELECT role FROM users WHERE id = ?').get(ownerId)).toMatchObject({ role: 'BUYER' });
-
-      db.prepare(
-        "INSERT INTO system_settings (key, value, description) VALUES ('testnet_owner_provisioning_state', 'armed', 'One-time owner provisioning marker for canonical Testnet D1 only')"
-      ).run();
-
-      const promoted = await send(`Bearer ${token}`, validCode);
-      expect(promoted.status).toBe(200);
-      expect(await promoted.json()).toMatchObject({
-        provisioned: true,
-        role: 'SUPER_ADMIN',
-        sessionsRevoked: 2,
-        legacySuperAdminDemoted: true,
-        legacyAccountId: legacyId,
-        provisioningMarker: 'consumed',
-      });
-      expect(db.prepare('SELECT role, mfa_enabled FROM users WHERE id = ?').get(ownerId)).toMatchObject({
-        role: 'SUPER_ADMIN',
-        mfa_enabled: 1,
-      });
-      expect(db.prepare('SELECT role, email_verified, mfa_enabled FROM users WHERE id = ?').get(legacyId)).toMatchObject({
-        role: 'BUYER',
-        email_verified: 1,
-        mfa_enabled: 0,
-      });
-      expect(db.prepare('SELECT COUNT(*) AS count FROM sessions WHERE user_id = ?').get(legacyId)).toMatchObject({
-        count: 0,
-      });
-      expect(db.prepare("SELECT COUNT(*) AS count FROM admin_actions WHERE action_type = 'SUPER_ADMIN_LEGACY_DEMOTED'").get()).toMatchObject({
-        count: 1,
-      });
-      expect(db.prepare('SELECT COUNT(*) AS count FROM sessions WHERE user_id = ?').get(ownerId)).toMatchObject({
-        count: 0,
-      });
-      expect(
-        db.prepare("SELECT COUNT(*) AS count FROM admin_actions WHERE action_type = 'SUPER_ADMIN_OWNER_PROVISIONED'").get()
-      ).toMatchObject({ count: 1 });
-      expect(
-        db.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'SUPER_ADMIN_OWNER_PROVISIONED'").get()
-      ).toMatchObject({ count: 1 });
-      expect(
-        db.prepare("SELECT value FROM system_settings WHERE key = 'testnet_owner_provisioning_state'").get()
-      ).toMatchObject({ value: 'consumed' });
-
-      const repeated = await send(`Bearer ${token}`, validCode);
-      expect(repeated.status).toBe(404);
-      expect(
-        db.prepare("SELECT COUNT(*) AS count FROM admin_actions WHERE action_type = 'SUPER_ADMIN_OWNER_PROVISIONED'").get()
-      ).toMatchObject({ count: 1 });
+      expect(response.status).toBe(404);
     } finally {
       db.close();
     }

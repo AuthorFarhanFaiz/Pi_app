@@ -24,7 +24,6 @@ import { createAiRoutes } from './routes/ai.ts';
 import { createAuthRoutes } from './routes/auth.ts';
 import { createCommerceRoutes } from './routes/commerce.ts';
 import { createMerchantsRoutes } from './routes/merchants.ts';
-import { createOwnerProvisionRoutes } from './routes/owner-provision.ts';
 import { createPaymentsRoutes } from './routes/payments.ts';
 import type { AiProviderAdapter } from '../../../packages/ai-core/src/providers.ts';
 import type { WebhookQueueMessage, WorkerEnv, WorkerVariables } from './types.ts';
@@ -267,7 +266,6 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
   });
 
   app.route('/api/v1/auth', createAuthRoutes(resolvePiClient));
-  app.route('/api/v1/internal/owner-provision', createOwnerProvisionRoutes());
   app.route('/api/v1/merchants', createMerchantsRoutes(resolvePiClient, options?.a2uFetch));
   app.route('/api/v1/commerce', createCommerceRoutes());
   app.route('/api/v1/payments', createPaymentsRoutes(resolvePiClient));
