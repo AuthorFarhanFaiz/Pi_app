@@ -202,7 +202,7 @@ export function AdminDashboardPage({
   const [sessionReview, setSessionReview] = useState<{
     userId: string;
     userLabel: string;
-    sessions: Array<{ id: string; ip_address: string | null; user_agent: string | null; created_at: string; expires_at: string }>;
+    sessions: Array<{ ip_address: string | null; user_agent: string | null; created_at: string; expires_at: string }>;
   } | null>(null);
   const [sessionReviewLoading, setSessionReviewLoading] = useState(false);
   const [auditLogsState, setAuditLogsState] = useState<AuditLogEntry[]>([]);
@@ -1685,8 +1685,8 @@ export function AdminDashboardPage({
                     <p className="text-xs text-ink-muted">No active sessions found.</p>
                   ) : (
                     <div className="space-y-2">
-                      {sessionReview.sessions.map((session) => (
-                        <div key={session.id} className="rounded border border-subtle bg-surface p-3 text-xs">
+                      {sessionReview.sessions.map((session, index) => (
+                        <div key={`${session.created_at}-${index}`} className="rounded border border-subtle bg-surface p-3 text-xs">
                           <div className="font-medium text-ink">{session.user_agent || 'Unknown device'}</div>
                           <div className="text-ink-2">IP: {session.ip_address || 'Unavailable'} · Created: {formatDateTime(session.created_at)}</div>
                           <div className="text-ink-muted">Expires: {formatDateTime(session.expires_at)}</div>
