@@ -75,7 +75,7 @@ describe('End-to-End Merchant Onboarding -> Buyer Purchase -> Commission Ledger'
     expect(verifyRes.status).toBe(200);
 
     // 3. Submit KYB and approve via Admin Console
-    await fetch(`${baseUrl}/api/v1/merchants/verification`, {
+    const verifyKybRes = await fetch(`${baseUrl}/api/v1/merchants/verification`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: merchCookie, 'X-CSRF-Token': merchRegBody.csrfToken },
       body: JSON.stringify({
@@ -84,6 +84,12 @@ describe('End-to-End Merchant Onboarding -> Buyer Purchase -> Commission Ledger'
         jurisdiction: 'US',
       }),
     });
+    expect(verifyKybRes.status).toBe(201);
+    const storedKybReference = db
+      .prepare('SELECT document_reference FROM merchant_verifications WHERE merchant_id = ?')
+      .get(merchRegBody.user.merchantId) as { document_reference: string };
+    expect(storedKybReference.document_reference).toMatch(/^v1\./);
+    expect(storedKybReference.document_reference).not.toContain('US-DE-9928172');
 
     const approveKyb = await fetch(`${baseUrl}/api/v1/admin/merchants/${merchRegBody.user.merchantId}/review`, {
       method: 'POST',
