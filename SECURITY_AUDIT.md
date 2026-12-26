@@ -1,5 +1,7 @@
 # SECURITY AUDIT REPORT — TRADE CONNECT PI
 
+> Historical point-in-time report. Its original test counts and dependency versions are not the current release gate. Use the latest GitHub Actions CI run for current code verification. The live Testnet audit chain has a historical integrity incident under forensic review; do not interpret the application-layer PASS rows below as proof that the deployed database's historical chain is intact.
+
 **Audit Scope**: Authentication, Session & CSRF Controls, RBAC Governance, Payment Lifecycle Integrity, Database Constraints, Cryptographic Primitives, HTTP Headers / CSP, and Dependencies  
 **Result Overview**: Application-layer security controls, static secret scan (`0` findings), and dependency audit (`0` vulnerabilities across `398` packages under `Node.js v22.23.5`) verified **PASS** with `51` passing automated tests.
 
