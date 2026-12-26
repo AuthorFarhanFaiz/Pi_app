@@ -4,7 +4,7 @@ Last repository verification: 26 December 2026. Testnet deployment #10 (`9863c90
 
 ## Code changes in progress
 
-- Legacy manual KYB references: a Super Admin-only, fresh-step-up-protected, audited batch encryption operation is being added. It requires a verified D1 backup reference; it processes at most 25 rows per request and never returns plaintext values.
+- Legacy manual KYB references: a Super Admin-only, fresh-step-up-protected, audited batch encryption operation is being added. It requires the operator to attest to and record an existing D1 backup reference; it processes at most 25 rows per request and never returns plaintext values.
 - Individual identity submissions: blocked until a real provider, contractual/privacy review, hosted capture, signed callback, replay protection, and user-binding controls are configured. The platform must not claim legal ID verification before that exists.
 - Merchant approval/rejection/suspension: fresh administrator step-up is required.
 - Audit verification: missing or malformed hashes now fail closed with an explicit reason. Historical audit rows are never silently rewritten.
@@ -14,8 +14,8 @@ Last repository verification: 26 December 2026. Testnet deployment #10 (`9863c90
 
 | Priority | Requirement | Current status | What is needed |
 |---|---|---|---|
-| Critical | Historical Testnet audit-chain incident | Unresolved / forensic review required | Export and preserve a verified Testnet D1 backup, run read-only forensic analysis against the full audit_logs table, identify forks/tampering/legacy malformed rows, then approve an append-only recovery checkpoint. Do not delete, update, or re-hash historical rows. |
-| Critical | Encrypt legacy KYB references | Backfill endpoint/UI added on security branch; not yet live | After creating a D1 backup, use the Super Admin KYB panel to encrypt batches of up to 25 references with a fresh step-up credential. Repeat until remaining count is zero. |
+| Critical | Historical Testnet audit-chain incident | Unresolved / forensic review required | Export and preserve a verified Testnet D1 backup, run `npm run audit:forensics -- <backup.db|d1-export.sql>` for read-only analysis of the full audit_logs table, identify forks/tampering/legacy malformed rows, then approve an append-only recovery checkpoint. Do not delete, update, or re-hash historical rows. |
+| Critical | Encrypt legacy KYB references | Backfill endpoint/UI added on security branch; not yet live | After creating a D1 backup, record its export filename/reference in the Super Admin KYB panel to encrypt batches of up to 25 references with a fresh step-up credential. Repeat until remaining count is zero. |
 | Critical | Legal individual ID verification | Not integrated | Select and contract an identity provider; review DPA, subprocessors, residency, retention/deletion, and applicable law; configure credentials; implement hosted capture and signed, replay-protected callbacks; test with synthetic documents. |
 | High | Live Pi Browser payment verification | Not independently verified | Run a real Testnet Pi Browser flow with a Test-Pi wallet and confirm sign-in, payment approval/completion, payer UID/order binding, receipt, and Explorer reference. |
 | High | Pi Business KYB / Mainnet approval | Not completed | Obtain Pi Developer Portal approval and any required legal/business authorization. Keep Mainnet deployment and payouts gated. |
