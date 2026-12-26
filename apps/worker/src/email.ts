@@ -160,7 +160,7 @@ export function buildVerificationEmail(env: WorkerEnv, token: string, name: stri
   const url = safeAppUrl(env, `/register#verifyEmail=${encodeURIComponent(token)}`);
   return {
     to: '',
-    subject: 'Confirm your email to activate your TRADE CONNECT PI account',
+    subject: 'Verify your email to activate your TRADE CONNECT PI account',
     html: buildBrandedEmail(env, {
       preheader: 'One quick step to activate your TRADE CONNECT PI account.',
       eyebrow: 'Account verification',
@@ -192,7 +192,7 @@ export function buildPasswordResetEmail(env: WorkerEnv, token: string, name: str
   const url = safeAppUrl(env, `/register#resetPassword=${encodeURIComponent(token)}`);
   return {
     to: '',
-    subject: 'Password reset link for your TRADE CONNECT PI account',
+    subject: 'Reset your TRADE CONNECT PI account password securely',
     html: buildBrandedEmail(env, {
       preheader: 'Use the secure link to choose a new TRADE CONNECT PI password.',
       eyebrow: 'Account security',
