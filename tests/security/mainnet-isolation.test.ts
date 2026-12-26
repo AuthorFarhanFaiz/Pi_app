@@ -452,7 +452,7 @@ describe('Isolated Mainnet Production Configuration & Safeguards', () => {
     try {
       const migDir = path.join(tmpRoot, 'database', 'd1', 'migrations');
       fs.mkdirSync(migDir, { recursive: true });
-      for (let i = 1; i <= 14; i++) {
+      for (let i = 1; i <= 15; i++) {
         fs.writeFileSync(
           path.join(migDir, `${String(i).padStart(4, '0')}_step.sql`),
           'SELECT 1;\n',
@@ -462,14 +462,14 @@ describe('Isolated Mainnet Production Configuration & Safeguards', () => {
       expect(inspectVersionedD1Migrations(tmpRoot).valid).toBe(true);
 
       // Duplicate migration number detected
-      fs.writeFileSync(path.join(migDir, '0014_duplicate.sql'), 'SELECT 1;\n', 'utf8');
+      fs.writeFileSync(path.join(migDir, '0015_duplicate.sql'), 'SELECT 1;\n', 'utf8');
       const dupRes = inspectVersionedD1Migrations(tmpRoot);
       expect(dupRes.valid).toBe(false);
-      expect(dupRes.errors.some((e) => e.includes('Duplicate migration number 14'))).toBe(true);
+      expect(dupRes.errors.some((e) => e.includes('Duplicate migration number 15'))).toBe(true);
       fs.unlinkSync(path.join(migDir, '0014_duplicate.sql'));
 
-      // Gap/missing migration number detected (0014 -> 0016)
-      fs.writeFileSync(path.join(migDir, '0016_gap.sql'), 'SELECT 1;\n', 'utf8');
+      // Gap/missing migration number detected (0015 -> 0017)
+      fs.writeFileSync(path.join(migDir, '0017_gap.sql'), 'SELECT 1;\n', 'utf8');
       const gapRes = inspectVersionedD1Migrations(tmpRoot);
       expect(gapRes.valid).toBe(false);
       expect(gapRes.errors.some((e) => e.includes('Missing migration number'))).toBe(true);
