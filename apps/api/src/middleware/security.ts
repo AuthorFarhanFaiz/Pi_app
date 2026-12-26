@@ -239,7 +239,7 @@ export function attachAuthMiddleware(db: Database.Database) {
         const tokenHash = sha256Hex(sessionToken);
         const sessionRow = db
           .prepare(
-            `SELECT s.id as session_id, s.csrf_token, s.expires_at,
+            `SELECT s.id as session_id, s.csrf_token, s.expires_at, s.status,
                     COALESCE(s.last_activity_at, s.created_at) as last_activity_at,
                     u.id as user_id, u.email, u.pi_username, u.full_name, u.role, u.status,
                     m.id as merchant_id
