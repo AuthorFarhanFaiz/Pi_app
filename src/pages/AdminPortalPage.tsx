@@ -1751,7 +1751,7 @@ export function AdminDashboardPage({
                                 : u.pi_username
                                   ? `Pi @${u.pi_username}`
                                   : 'Pi OAuth'}{' '}
-                              · {u.mfa_enabled ? '2FA Active' : '2FA Off'}
+                              · {u.mfa_enabled ? '2FA Active' : '2FA Off'} · Account {humanizeStatus(u.status)}
                             </td>
                             <td className="py-3 pr-4 text-ink-2">
                               {u.business_name || '—'}
