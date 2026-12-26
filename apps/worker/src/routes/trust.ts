@@ -250,14 +250,9 @@ export function createTrustRoutes() {
         `INSERT INTO order_dispute_events (id, dispute_id, actor_type, actor_user_id, event_type, notes)
          VALUES (?, ?, 'ADMIN', ?, ?, ?)`
       ).bind(generateId('dse'), dispute.id, auth.userId, parsed.data.outcome, parsed.data.notes),
-      db.prepare(
-        `UPDATE orders SET status = CASE WHEN ? = 'RESOLVED_BUYER' THEN 'REFUND_PENDING' ELSE 'PAID' END,
-         lifecycle_stage = CASE WHEN ? = 'RESOLVED_BUYER' THEN 'REFUND_PENDING' ELSE 'FULFILLED' END,
-         updated_at = datetime('now') WHERE id = ?`
-      ).bind(parsed.data.outcome, parsed.data.outcome, dispute.order_id),
       audit.statement,
     ]);
-    return c.json({ disputeId: dispute.id, status: parsed.data.outcome, refundAutomaticallyIssued: false,
+    return c.json({ disputeId: dispute.id, status: parsed.data.outcome, orderPaymentStatusChanged: false, refundAutomaticallyIssued: false,
       message: parsed.data.outcome === 'RESOLVED_BUYER'
         ? 'Buyer-favourable outcome recorded. This does not itself issue a Pi refund; a separate verified Pi refund settlement is required.'
         : 'Dispute outcome recorded.' });
