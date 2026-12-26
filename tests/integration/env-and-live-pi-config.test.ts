@@ -349,7 +349,7 @@ describe('Real Environment Configuration, Secret Decoupling & Strict Pi Mode Sep
           key: 'pi_network_mode',
           value: 'mainnet',
           reason: 'Attempting mainnet activation without keys',
-          mfaCode: generateTotpCode(adminMfaSecret),
+          mfaCode: generateTotpCode(adminMfaSecret, 1),
         }),
       });
       expect(guardMainnet.status).toBe(400);

@@ -15,7 +15,7 @@ import {
   AUTHORIZED_SUPER_ADMIN_EMAIL,
   decryptMfaSecret,
   verifyPassword,
-  verifyTotpCode,
+  verifyTotpCodeWithStep,
 } from '../../../../packages/security/src/crypto.ts';
 import {
   type AuthenticatedContext,
@@ -45,7 +45,7 @@ function requireSuperAdminGovernance(
 ): { ok: true } | { ok: false; status: 401 | 403; error: string; message: string } {
   const user = db
     .prepare(
-      'SELECT id, email, role, password_hash, email_verified, mfa_enabled, mfa_secret FROM users WHERE id = ?'
+      'SELECT id, email, role, password_hash, email_verified, mfa_enabled, mfa_secret, mfa_last_used_step FROM users WHERE id = ?'
     )
     .get(auth.userId) as
     | {
@@ -56,6 +56,7 @@ function requireSuperAdminGovernance(
         email_verified: number;
         mfa_enabled: number;
         mfa_secret: string | null;
+        mfa_last_used_step: number | null;
       }
     | undefined;
 
@@ -97,12 +98,24 @@ function requireSuperAdminGovernance(
   const mfaCode = options.mfaCode?.trim();
   if (mfaCode) {
     const plainSecret = decryptMfaSecret(user.mfa_secret);
-    if (!plainSecret || !verifyTotpCode(plainSecret, mfaCode)) {
+    const stepCheck = plainSecret
+      ? verifyTotpCodeWithStep(plainSecret, mfaCode, user.mfa_last_used_step)
+      : { valid: false, matchedStep: null, replayed: false };
+    if (!stepCheck.valid || stepCheck.matchedStep === null) {
       return {
         ok: false,
         status: 401,
         error: 'INVALID_STEP_UP_CREDENTIALS',
-        message: 'Invalid 6-digit MFA verification code for Super Admin step-up.',
+        message: 'Invalid or already-used 6-digit MFA verification code for Super Admin step-up.',
+      };
+    }
+    const consumed = db.prepare("UPDATE users SET mfa_last_used_step = ?, updated_at = datetime('now') WHERE id = ? AND (mfa_last_used_step IS NULL OR mfa_last_used_step < ?)").run(stepCheck.matchedStep, user.id, stepCheck.matchedStep);
+    if (consumed.changes !== 1) {
+      return {
+        ok: false,
+        status: 401,
+        error: 'INVALID_STEP_UP_CREDENTIALS',
+        message: 'Invalid or already-used 6-digit MFA verification code for Super Admin step-up.',
       };
     }
     return { ok: true };
@@ -146,7 +159,7 @@ function requireAdminStepUp(
 ): { ok: true } | { ok: false; status: 401 | 403; error: string; message: string } {
   const user = db
     .prepare(
-      'SELECT id, role, status, password_hash, mfa_enabled, mfa_secret FROM users WHERE id = ?'
+      'SELECT id, role, status, password_hash, mfa_enabled, mfa_secret, mfa_last_used_step FROM users WHERE id = ?'
     )
     .get(auth.userId) as
     | {
@@ -156,6 +169,7 @@ function requireAdminStepUp(
         password_hash: string | null;
         mfa_enabled: number;
         mfa_secret: string | null;
+        mfa_last_used_step: number | null;
       }
     | undefined;
 
@@ -183,12 +197,24 @@ function requireAdminStepUp(
       };
     }
     const plainSecret = decryptMfaSecret(user.mfa_secret);
-    if (!plainSecret || !verifyTotpCode(plainSecret, mfaCode)) {
+    const stepCheck = plainSecret
+      ? verifyTotpCodeWithStep(plainSecret, mfaCode, user.mfa_last_used_step)
+      : { valid: false, matchedStep: null, replayed: false };
+    if (!stepCheck.valid || stepCheck.matchedStep === null) {
       return {
         ok: false,
         status: 401,
         error: 'INVALID_STEP_UP_CREDENTIALS',
-        message: 'Invalid 6-digit MFA verification code for administrator step-up.',
+        message: 'Invalid or already-used 6-digit MFA verification code for administrator step-up.',
+      };
+    }
+    const consumed = db.prepare("UPDATE users SET mfa_last_used_step = ?, updated_at = datetime('now') WHERE id = ? AND (mfa_last_used_step IS NULL OR mfa_last_used_step < ?)").run(stepCheck.matchedStep, user.id, stepCheck.matchedStep);
+    if (consumed.changes !== 1) {
+      return {
+        ok: false,
+        status: 401,
+        error: 'INVALID_STEP_UP_CREDENTIALS',
+        message: 'Invalid or already-used 6-digit MFA verification code for administrator step-up.',
       };
     }
     return { ok: true };

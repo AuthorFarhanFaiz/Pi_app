@@ -999,7 +999,7 @@ describe('Security Controls & Attack Prevention', () => {
         key: 'pi_network_mode',
         value: 'invalid_mode',
         reason: 'Testing strict validation rejection',
-        mfaCode: generateTotpCode(adminSecret),
+        mfaCode: generateTotpCode(adminSecret, 1),
       }),
     });
     expect(invalidSettingRes.status).toBe(400);
