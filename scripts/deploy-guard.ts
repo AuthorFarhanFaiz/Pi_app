@@ -174,8 +174,8 @@ export function inspectVersionedD1Migrations(rootDir = process.cwd()): Migration
   }
 
   const sqlFiles = fs.readdirSync(absDir).filter((f) => f.endsWith('.sql'));
-  if (sqlFiles.length < 13) {
-    errors.push(`Expected at least 13 versioned SQL migrations (0001..0013), found ${sqlFiles.length}.`);
+  if (sqlFiles.length < 15) {
+    errors.push(`Expected at least 15 versioned SQL migrations (0001..0015), found ${sqlFiles.length}.`);
   }
 
   const entries: Array<{ file: string; num: number }> = [];
