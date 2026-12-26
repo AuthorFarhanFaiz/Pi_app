@@ -208,11 +208,15 @@ export function createTrustRoutes() {
     }
     const db = c.env.DB;
     const dispute = await db.prepare(
-      `SELECT id, order_id, status FROM order_disputes WHERE id = ? AND merchant_id = ?`
-    ).bind(c.req.param('disputeId'), auth.merchantId).first<{ id: string; order_id: string; status: string }>();
+      `SELECT d.id, d.order_id, d.status, o.buyer_user_id, o.order_reference
+       FROM order_disputes d JOIN orders o ON o.id = d.order_id
+       WHERE d.id = ? AND d.merchant_id = ?`
+    ).bind(c.req.param('disputeId'), auth.merchantId).first<{
+      id: string; order_id: string; status: string; buyer_user_id: string | null; order_reference: string;
+    }>();
     if (!dispute) return c.json({ error: 'DISPUTE_NOT_FOUND' }, 404);
     if (!['OPEN', 'UNDER_REVIEW'].includes(dispute.status)) return c.json({ error: 'DISPUTE_CLOSED' }, 409);
-    await db.batch([
+    const statements: D1PreparedStatement[] = [
       db.prepare(
         `UPDATE order_disputes SET status = 'UNDER_REVIEW', updated_at = datetime('now') WHERE id = ?`
       ).bind(dispute.id),
@@ -220,7 +224,16 @@ export function createTrustRoutes() {
         `INSERT INTO order_dispute_events (id, dispute_id, actor_type, actor_user_id, event_type, notes, metadata_json)
          VALUES (?, ?, 'MERCHANT', ?, 'MERCHANT_RESPONSE', ?, ?)`
       ).bind(generateId('dse'), dispute.id, auth.userId, parsed.data.response, JSON.stringify({ evidenceRefs: parsed.data.evidenceRefs })),
-    ]);
+    ];
+    if (dispute.buyer_user_id) {
+      statements.push(db.prepare(
+        `INSERT INTO notifications (id, user_id, category, title, body)
+         VALUES (?, ?, 'DISPUTE', ?, ?)`
+      ).bind(generateId('ntf'), dispute.buyer_user_id,
+        `Seller responded · ${dispute.order_reference}`,
+        'The seller has submitted a response to your buyer protection case. Open My Orders to review it.'));
+    }
+    await db.batch(statements);
     return c.json({ disputeId: dispute.id, status: 'UNDER_REVIEW', responseRecorded: true });
   });
 
