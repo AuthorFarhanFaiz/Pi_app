@@ -270,6 +270,53 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       expect(JSON.stringify(sessionInspection)).not.toMatch(/session[_-]?token|token[_-]?hash/i);
       expect(JSON.stringify(sessionInspection)).not.toContain('ptc_session');
 
+      // The protected Super Admin account must not be inspectable through user governance,
+      // even when the caller supplies valid fresh step-up proof.
+      const protectedOwnerSessions = await call(`/api/v1/admin/users/${ownerJson.user.id}/sessions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: ownerCookie,
+          'X-CSRF-Token': ownerJson.csrfToken,
+        },
+        body: JSON.stringify({ mfaCode: await generateTotpCodeAsync(secret) }),
+      });
+      expect(protectedOwnerSessions.status).toBe(403);
+      expect(((await protectedOwnerSessions.json()) as { error: string }).error).toBe('SUPER_ADMIN_IMMUTABLE');
+
+      // LOCKED is a supported governance state; reactivation does not restore revoked sessions.
+      const lockBuyer = await call(`/api/v1/admin/users/${buyerJson.user.id}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: ownerCookie,
+          'X-CSRF-Token': ownerJson.csrfToken,
+        },
+        body: JSON.stringify({
+          status: 'LOCKED',
+          reason: 'Regression test account lock',
+          mfaCode: await generateTotpCodeAsync(secret),
+        }),
+      });
+      expect(lockBuyer.status).toBe(200);
+      expect(((await lockBuyer.json()) as { status: string }).status).toBe('LOCKED');
+
+      const unlockBuyer = await call(`/api/v1/admin/users/${buyerJson.user.id}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: ownerCookie,
+          'X-CSRF-Token': ownerJson.csrfToken,
+        },
+        body: JSON.stringify({
+          status: 'ACTIVE',
+          reason: 'Regression test account reactivation',
+          mfaCode: await generateTotpCodeAsync(secret),
+        }),
+      });
+      expect(unlockBuyer.status).toBe(200);
+      expect(((await unlockBuyer.json()) as { status: string }).status).toBe('ACTIVE');
+
       // 4. GET /api/v1/admin/users lists accounts safely without leaking password_hash or mfa_secret
       const usersListRes = await call('/api/v1/admin/users', { headers: { Cookie: ownerCookie } });
       expect(usersListRes.status).toBe(200);
