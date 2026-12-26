@@ -247,8 +247,11 @@ export function createTrustRoutes() {
     if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
     const db = c.env.DB;
     const dispute = await db.prepare(
-      'SELECT id, order_id, status FROM order_disputes WHERE id = ?'
-    ).bind(c.req.param('disputeId')).first<{ id: string; order_id: string; status: string }>();
+      `SELECT d.id, d.order_id, d.status, o.buyer_user_id, o.order_reference
+       FROM order_disputes d JOIN orders o ON o.id = d.order_id WHERE d.id = ?`
+    ).bind(c.req.param('disputeId')).first<{
+      id: string; order_id: string; status: string; buyer_user_id: string | null; order_reference: string;
+    }>();
     if (!dispute) return c.json({ error: 'DISPUTE_NOT_FOUND' }, 404);
     if (!['OPEN', 'UNDER_REVIEW'].includes(dispute.status)) return c.json({ error: 'DISPUTE_ALREADY_RESOLVED' }, 409);
     const audit = await buildAuditInsertStatement(db, {
@@ -269,6 +272,12 @@ export function createTrustRoutes() {
         `INSERT INTO order_dispute_events (id, dispute_id, actor_type, actor_user_id, event_type, notes)
          VALUES (?, ?, 'ADMIN', ?, ?, ?)`
       ).bind(generateId('dse'), dispute.id, auth.userId, parsed.data.outcome, parsed.data.notes),
+      ...(dispute.buyer_user_id ? [db.prepare(
+        `INSERT INTO notifications (id, user_id, category, title, body)
+         VALUES (?, ?, 'DISPUTE', ?, ?)`
+      ).bind(generateId('ntf'), dispute.buyer_user_id,
+        `Buyer protection case resolved · ${dispute.order_reference}`,
+        `Your case outcome is ${parsed.data.outcome}. ${parsed.data.notes}`)] : []),
       audit.statement,
     ]);
     return c.json({ disputeId: dispute.id, status: parsed.data.outcome, orderPaymentStatusChanged: false, refundAutomaticallyIssued: false,
