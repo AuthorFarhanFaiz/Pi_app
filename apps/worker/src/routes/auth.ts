@@ -2792,6 +2792,17 @@ export function createAuthRoutes(
 
     const db = c.env.DB;
     const auth = c.get('auth')!;
+    const csrfHeader = c.req.header('x-csrf-token') || '';
+    if (!csrfHeader || !auth.csrfToken || !(await timingSafeStringEqualAsync(csrfHeader, auth.csrfToken))) {
+      return c.json({ error: 'CSRF_VALIDATION_FAILED', message: 'Invalid or missing X-CSRF-Token header.' }, 403);
+    }
+    if (auth.sessionId && csrfHeader.includes('.')) {
+      const [nonce, sig] = csrfHeader.split('.');
+      const expectedSig = (await hmacSha256HexAsync(c.get('runtimeConfig').sessionSecret, `${auth.sessionId}.${nonce}`)).slice(0, 32);
+      if (!sig || !(await timingSafeStringEqualAsync(sig, expectedSig))) {
+        return c.json({ error: 'CSRF_VALIDATION_FAILED', message: 'Session CSRF signature verification failed.' }, 403);
+      }
+    }
     const account = await db
       .prepare('SELECT id, password_hash, mfa_enabled, mfa_secret, mfa_last_used_step FROM users WHERE id = ?')
       .bind(auth.userId)
