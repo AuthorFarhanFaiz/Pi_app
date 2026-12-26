@@ -1349,7 +1349,7 @@ export function ContactSupportPage({ onNavigate }: { onNavigate?: (p: PageRoute,
   const [orderReference, setOrderReference] = useState('');
   const [website, setWebsite] = useState('');
   const [loading, setLoading] = useState(false);
-  const [ticket, setTicket] = useState<{ ticketId: string; status: string } | null>(null);
+  const [ticket, setTicket] = useState<{ ticketId: string; status: string; acknowledgementSent?: boolean } | null>(null);
   const [formError, setFormError] = useState('');
 
   const topicGuidance: Record<string, string> = {
@@ -1403,7 +1403,7 @@ export function ContactSupportPage({ onNavigate }: { onNavigate?: (p: PageRoute,
       {ticket ? (
         <div className="rounded-lg border border-subtle bg-surface p-6 sm:p-8 space-y-4 shadow-xs" role="status">
           <div className="flex items-center gap-2 text-accent"><Check className="h-5 w-5" /><span className="font-semibold">Support request received</span></div>
-          <p className="text-sm text-ink-2">Your request has been submitted. A confirmation email has been sent to <strong>{email}</strong> with your ticket reference.</p>
+          <p className="text-sm text-ink-2">Your request has been submitted and recorded. {ticket.acknowledgementSent ? <>A confirmation email has been sent to <strong>{email}</strong>.</> : <>The support team has been notified, but the confirmation email could not be delivered. Keep your ticket ID and contact <strong>support@pi-trade-connect.site</strong> if needed.</>}</p>
           <div className="rounded-md border border-subtle bg-surface-alt p-4">
             <div className="text-xs text-ink-muted">Your Ticket ID</div>
             <div className="mt-1 font-mono text-xl font-semibold text-ink">{ticket.ticketId}</div>
