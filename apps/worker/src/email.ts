@@ -197,7 +197,7 @@ export function buildPasswordResetEmail(env: WorkerEnv, token: string, name: str
       preheader: 'Use the secure link to choose a new TRADE CONNECT PI password.',
       eyebrow: 'Account security',
       title: 'Reset your password',
-      greeting: safeName,
+      greeting: name,
       paragraphs: [
         'We received a request to reset the password for your TRADE CONNECT PI account. Use the button below to choose a new password.',
       ],
