@@ -213,6 +213,9 @@ export function AdminDashboardPage({
   const [configDiag, setConfigDiag] = useState<ConfigDiagnostics | null>(null);
   const [connectivityResult, setConnectivityResult] = useState<ConnectivityResult | null>(null);
   const [probingPi, setProbingPi] = useState(false);
+  const [kybLegacyCount, setKybLegacyCount] = useState<number | null>(null);
+  const [kybBackupReference, setKybBackupReference] = useState('');
+  const [kybBackfillBusy, setKybBackfillBusy] = useState(false);
   const [a2uStatus, setA2uStatus] = useState<TestnetA2uStatus | null>(null);
   const [a2uRecipientId, setA2uRecipientId] = useState('');
   const [a2uAmountPi, setA2uAmountPi] = useState('0.1');
@@ -244,15 +247,19 @@ export function AdminDashboardPage({
     setErr('');
     setLoading(true);
     try {
-      const [r, diagRes, usersRes, a2uRes] = await Promise.all([
+      const [r, diagRes, usersRes, a2uRes, kybRes] = await Promise.all([
         apiRequest<Record<string, unknown>>('/api/v1/admin/overview'),
         apiRequest<ConfigDiagnostics>('/api/v1/admin/config-status').catch(() => null),
         user?.role === 'SUPER_ADMIN'
           ? apiRequest<{ users?: GovernanceUserRow[] }>('/api/v1/admin/users').catch(() => null)
           : Promise.resolve(null),
         apiRequest<TestnetA2uStatus>('/api/v1/admin/a2u/testnet/status').catch(() => null),
+        user?.role === 'SUPER_ADMIN'
+          ? apiRequest<{ legacyPlaintextReferences: number }>('/api/v1/admin/kyb/legacy-encryption/status').catch(() => null)
+          : Promise.resolve(null),
       ]);
       setData(r);
+      if (kybRes) setKybLegacyCount(Number(kybRes.legacyPlaintextReferences || 0));
       setAuditLogsState(asArray<AuditLogEntry>(r.auditLogs));
       if (r.chainVerification && typeof r.chainVerification === 'object') {
         setChainStatus(r.chainVerification as ChainVerificationResult);
@@ -372,6 +379,44 @@ export function AdminDashboardPage({
     (d) => !String(d.status || '').startsWith('RESOLVED') && String(d.status || '') !== 'CLOSED'
   ).length;
   const openRiskCount = riskAlerts.filter((r) => !r.resolved).length;
+
+  const handleLegacyKybBackfill = async () => {
+    if (!kybBackupReference.trim()) {
+      setErr('Enter the verified Cloudflare D1 backup reference before starting the encryption migration.');
+      return;
+    }
+    if (!stepUpMfaCode.trim() && !stepUpPassword) {
+      setErr('Enter a fresh Super Admin MFA code or re-enter your password to authorize this migration.');
+      return;
+    }
+    setErr('');
+    setMsg('');
+    setKybBackfillBusy(true);
+    try {
+      const result = await apiRequest<{ migrated: number; remaining: number; complete: boolean }>(
+        '/api/v1/admin/kyb/legacy-encryption/run',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            reason: 'Encrypt legacy merchant business verification references at rest',
+            backupReference: kybBackupReference.trim(),
+            limit: 25,
+            ...(stepUpMfaCode.trim() ? { mfaCode: stepUpMfaCode.trim() } : {}),
+            ...(stepUpPassword ? { reauthPassword: stepUpPassword } : {}),
+          }),
+        }
+      );
+      setKybLegacyCount(result.remaining);
+      setStepUpMfaCode('');
+      setStepUpPassword('');
+      setMsg(`Encrypted ${result.migrated} legacy KYB references. ${result.remaining} remaining.`);
+      await loadOverview();
+    } catch (e) {
+      setErr(formatUserError(e));
+    } finally {
+      setKybBackfillBusy(false);
+    }
+  };
 
   const handleReviewMerchant = async (
     id: string,
