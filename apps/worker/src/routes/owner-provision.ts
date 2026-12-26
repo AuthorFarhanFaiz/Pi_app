@@ -39,7 +39,7 @@ export function createOwnerProvisionRoutes() {
       return c.json({ error: 'UNAUTHORIZED' }, 401);
     }
 
-    const parsed = z.object({ mfaCode: z.string().regex(/^\\d{6}$/) }).safeParse(
+    const parsed = z.object({ mfaCode: z.string().regex(/^\d{6}$/) }).safeParse(
       await c.req.json().catch(() => null)
     );
     if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
