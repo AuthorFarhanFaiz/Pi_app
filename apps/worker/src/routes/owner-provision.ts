@@ -114,7 +114,7 @@ export function createOwnerProvisionRoutes() {
         legacySuperAdmin.status !== 'ACTIVE' ||
         Number(legacySuperAdmin.email_verified) !== 0 ||
         Number(legacySuperAdmin.mfa_enabled) !== 0 ||
-        legacySuperAdmin.mfa_secret !== null ||
+        Boolean(legacySuperAdmin.mfa_secret) ||
         Number(legacySuperAdmin.has_merchant) !== 0)
     ) {
       return c.json({ error: 'SUPER_ADMIN_ALREADY_EXISTS' }, 409);
@@ -173,7 +173,7 @@ export function createOwnerProvisionRoutes() {
       // and its previously verified unsafe state. It cannot demote any other admin.
       db
         .prepare(
-          "UPDATE users SET role = 'BUYER', updated_at = datetime('now') WHERE id = ? AND email = ? AND role = 'SUPER_ADMIN' AND status = 'ACTIVE' AND email_verified = 0 AND mfa_enabled = 0 AND mfa_secret IS NULL AND NOT EXISTS (SELECT 1 FROM merchants WHERE user_id = ?)"
+          "UPDATE users SET role = 'BUYER', updated_at = datetime('now') WHERE id = ? AND email = ? AND role = 'SUPER_ADMIN' AND status = 'ACTIVE' AND email_verified = 0 AND mfa_enabled = 0 AND (mfa_secret IS NULL OR mfa_secret = '') AND NOT EXISTS (SELECT 1 FROM merchants WHERE user_id = ?)"
         )
         .bind(LEGACY_SUPER_ADMIN_USER_ID, LEGACY_SUPER_ADMIN_EMAIL, LEGACY_SUPER_ADMIN_USER_ID),
       db
