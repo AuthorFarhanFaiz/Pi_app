@@ -27,6 +27,7 @@ import { createMerchantsRoutes } from './routes/merchants.ts';
 import { createPaymentsRoutes } from './routes/payments.ts';
 import { createTrustRoutes } from './routes/trust.ts';
 import { createSupportRoutes } from './routes/support.ts';
+import { createSupportAdminRoutes } from './routes/support-admin.ts';
 import type { AiProviderAdapter } from '../../../packages/ai-core/src/providers.ts';
 import type { WebhookQueueMessage, WorkerEnv, WorkerVariables } from './types.ts';
 import { deliverSingleWebhook } from './webhook-dispatcher.ts';
@@ -278,6 +279,7 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
   app.route('/api/v1/ai', createAiRoutes(options?.aiAdapter));
   app.use('/api/v1/support/submit', supportSubmitLimiter);
   app.route('/api/v1/support', createSupportRoutes());
+  app.route('/api/v1/admin/support-tickets', createSupportAdminRoutes());
 
   // Cloudflare R2 archive download handler
   app.get('/downloads/:filename', async (c) => {
