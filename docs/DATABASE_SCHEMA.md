@@ -19,6 +19,11 @@ The Cloudflare D1 schema is defined by `database/d1/migrations/0001..0015_*.sql`
 - `0011_auth_2fa_recovery.sql`: Encrypted TOTP setup staging (`mfa_pending_secret`), step-replay prevention (`mfa_last_used_step`), single-use SHA-256 recovery codes (`mfa_recovery_codes_json`), Pi account link timestamps (`pi_linked_at`), and `password_reset_tokens`.
 - `0012_blockchain_ledger_and_payouts.sql`: Additive blockchain address verification columns (`payments.sender_address`, `payments.receiver_address`, `payments.pi_direction`) and accrued seller settlement ledger (`seller_payouts` with unique `order_id`, `payment_id`, `idempotency_key`, `pi_a2u_payment_id`, `payout_txid`, `network_environment IN ('TESTNET', 'MAINNET')`, and explicit `A2U_DISABLED_PENDING_ELIGIBILITY` / `UNPAID_LEDGER_ACCRUED` non-custodial tracking).
 
+
+- `0013_commerce_cart_sync_lifecycle.sql`: Persistent shopping carts, cart items, atomic inventory reservations, merchant store connectors, synchronization jobs, shipment/timeline lifecycle, and return-request support.
+- `0014_testnet_a2u_eligibility.sql`: Isolated Testnet-only A2U eligibility ledger with unique Pioneer/user constraints and the eligibility gate defaulted off; no Mainnet payout enablement.
+- `0015_transactional_email_tokens.sql`: Hashed, expiring, single-use email-verification token table and lookup/expiry indexes.
+
 ## Monetary Storage Standard
 All financial values use `INTEGER` stroops (`1 Pi = 10,000,000 stroops`, 7 decimal places). Binary floating-point types (`REAL`, `FLOAT`, `DOUBLE`) are strictly prohibited for money.
 
@@ -29,7 +34,3 @@ All financial values use `INTEGER` stroops (`1 Pi = 10,000,000 stroops`, 7 decim
 - **Orders & Payments**: `orders`, `order_items`, `payments`, `payment_events`, `transactions`, `commissions`, `seller_payouts`, `idempotency_keys`
 - **Billing & Protection**: `subscriptions`, `invoices`, `refunds`, `disputes`, `reviews`, `favorite_wallets`, `payment_notes`
 - **Governance, AI & Audit**: `notifications`, `audit_logs`, `risk_events`, `admin_actions`, `system_settings`, `ai_conversations`, `ai_messages`, `schema_migrations`
-
-- `0013_commerce_cart_sync_lifecycle.sql`: Persistent shopping carts, cart items, atomic inventory reservations, merchant store connectors, synchronization jobs, shipment/timeline lifecycle, and return-request support.
-- `0014_testnet_a2u_eligibility.sql`: Isolated Testnet-only A2U eligibility ledger with unique Pioneer/user constraints and the eligibility gate defaulted off; no Mainnet payout enablement.
-- `0015_transactional_email_tokens.sql`: Hashed, expiring, single-use email-verification token table and lookup/expiry indexes.
