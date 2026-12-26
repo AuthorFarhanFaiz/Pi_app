@@ -1960,6 +1960,10 @@ export function TransactionHistoryPage({
   // Full Order Lifecycle Tracking & Buyer Returns
   const [trackingOrder, setTrackingOrder] = useState<Record<string, unknown> | null>(null);
   const [trackingLoading, setTrackingLoading] = useState(false);
+  const [orderDisputeReason, setOrderDisputeReason] = useState<'ITEM_NOT_RECEIVED' | 'WRONG_ITEM' | 'DAMAGED_ITEM' | 'NOT_AS_DESCRIBED' | 'DIGITAL_NOT_RECEIVED' | 'SERVICE_NOT_DELIVERED' | 'SERVICE_INCOMPLETE' | 'OTHER'>('ITEM_NOT_RECEIVED');
+  const [orderDisputeDescription, setOrderDisputeDescription] = useState('');
+  const [orderDisputeEvidenceRef, setOrderDisputeEvidenceRef] = useState('');
+  const [submittingOrderDispute, setSubmittingOrderDispute] = useState(false);
   const [returnModalPayment, setReturnModalPayment] = useState<Record<string, unknown> | null>(null);
   const [returnReasonCategory, setReturnReasonCategory] = useState<
     'DAMAGED' | 'NOT_AS_DESCRIBED' | 'MISSING_ITEMS' | 'WRONG_ITEM' | 'CHANGED_MIND' | 'OTHER'
@@ -2426,11 +2430,53 @@ export function TransactionHistoryPage({
       const detail = await apiRequest<Record<string, unknown>>(
         `/api/v1/commerce/orders/${encodeURIComponent(orderId)}`
       );
-      setTrackingOrder(detail);
+      const [evidenceResult, disputeResult] = await Promise.all([
+        apiRequest<{ evidence?: Array<Record<string, unknown>> }>(
+          `/api/v1/trust/orders/${encodeURIComponent(orderId)}/evidence`
+        ).catch(() => ({ evidence: [] })),
+        apiRequest<{ disputes?: Array<Record<string, unknown>> }>(
+          `/api/v1/trust/orders/${encodeURIComponent(orderId)}/disputes`
+        ).catch(() => ({ disputes: [] })),
+      ]);
+      setTrackingOrder({
+        ...detail,
+        fulfillmentEvidence: evidenceResult.evidence || [],
+        orderDisputes: disputeResult.disputes || [],
+      });
     } catch (e) {
       setErr(formatUserError(e, 'Unable to load order tracking details.'));
     } finally {
       setTrackingLoading(false);
+    }
+  };
+
+  const handleSubmitOrderDispute = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!trackingOrder) return;
+    const order = (trackingOrder.order || {}) as Record<string, unknown>;
+    setSubmittingOrderDispute(true);
+    setErr('');
+    setMsg('');
+    try {
+      const result = await apiRequest<{ disputeId: string }> (
+        `/api/v1/trust/orders/${encodeURIComponent(String(order.id))}/disputes`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            reasonCategory: orderDisputeReason,
+            description: orderDisputeDescription.trim(),
+            evidenceRefs: orderDisputeEvidenceRef.trim() ? [orderDisputeEvidenceRef.trim()] : [],
+          }),
+        }
+      );
+      setMsg(`Buyer protection case ${result.disputeId} opened for order ${String(order.order_reference)}.`);
+      setOrderDisputeDescription('');
+      setOrderDisputeEvidenceRef('');
+      await openOrderTracking(String(order.id));
+    } catch (e) {
+      setErr(formatUserError(e, 'Unable to open buyer protection case.'));
+    } finally {
+      setSubmittingOrderDispute(false);
     }
   };
 
@@ -4218,6 +4264,9 @@ export function TransactionHistoryPage({
           const shipment = (trackingOrder.shipment || null) as Record<string, unknown> | null;
           const timeline = asArray<Record<string, unknown>>(trackingOrder.timeline);
           const returns = asArray<Record<string, unknown>>(trackingOrder.returns);
+          const fulfillmentEvidence = asArray<Record<string, unknown>>(trackingOrder.fulfillmentEvidence);
+          const orderDisputes = asArray<Record<string, unknown>>(trackingOrder.orderDisputes);
+          const hasActiveOrderDispute = orderDisputes.some((d) => ['OPEN', 'UNDER_REVIEW'].includes(String(d.status)));
           const safeTrackingUrl = shipment?.tracking_url
             ? sanitizeHttpsImageUrl(String(shipment.tracking_url))
             : null;
@@ -4302,6 +4351,45 @@ export function TransactionHistoryPage({
                 </div>
               )}
 
+              {fulfillmentEvidence.length > 0 && (
+                <div className="space-y-2">
+                  <div className="font-semibold text-ink">Seller Fulfillment Evidence</div>
+                  {fulfillmentEvidence.map((ev) => (
+                    <div key={String(ev.id)} className="rounded-md border border-subtle bg-surface-alt p-3 space-y-1">
+                      <div className="font-semibold text-ink">{humanizeStatus(ev.evidence_type)}</div>
+                      <p className="text-ink-2">{String(ev.description || 'Seller submitted evidence')}</p>
+                      <a href={String(ev.evidence_ref)} target="_blank" rel="noopener noreferrer" className="text-accent hover:underline break-all">Open evidence reference</a>
+                      <div className="text-[10px] text-ink-muted">Seller-submitted · {formatDateTime(ev.created_at)}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {orderDisputes.length > 0 && (
+                <div className="space-y-2">
+                  <div className="font-semibold text-ink">Buyer Protection Cases</div>
+                  {orderDisputes.map((d) => (
+                    <div key={String(d.id)} className="rounded-md border border-subtle bg-surface-alt p-3 space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium text-ink">{humanizeStatus(d.reason_category)}</span>
+                        <StatusText tone={['RESOLVED_BUYER', 'RESOLVED_SELLER', 'CLOSED'].includes(String(d.status)) ? 'good' : 'gold'}>
+                          {humanizeStatus(d.status)}
+                        </StatusText>
+                      </div>
+                      <p className="text-ink-2">{String(d.description)}</p>
+                      {asArray<Record<string, unknown>>(d.events).map((event) => (
+                        <div key={String(event.id)} className="rounded border border-subtle bg-surface p-2 text-[11px]">
+                          <div className="font-semibold text-ink">{humanizeStatus(event.event_type)}</div>
+                          <p className="text-ink-2">{String(event.notes || '')}</p>
+                          <div className="text-[10px] text-ink-muted">{formatDateTime(event.created_at)} · {humanizeStatus(event.actor_type)}</div>
+                        </div>
+                      ))}
+                      {Boolean(d.resolution_notes) && <p className="text-[11px] text-ink-muted">Resolution: {String(d.resolution_notes)}</p>}
+                    </div>
+                  ))}
+                </div>
+              )}
+
               {returns.length > 0 && (
                 <div className="space-y-2">
                   <div className="font-semibold text-ink">Return Requests ({returns.length})</div>
@@ -4342,6 +4430,35 @@ export function TransactionHistoryPage({
                       </li>
                     ))}
                   </ol>
+                )}
+              </div>
+
+              <div className="rounded-md border border-subtle bg-surface-alt p-3.5 space-y-3">
+                <div className="font-semibold text-ink">Buyer Protection</div>
+                {hasActiveOrderDispute ? (
+                  <AlertBanner variant="info" message="An active buyer protection case already exists for this order. Check the case status above." />
+                ) : (
+                  <form onSubmit={handleSubmitOrderDispute} className="space-y-2.5">
+                    <label className="block space-y-1">
+                      <span className="font-medium text-ink-2">Problem</span>
+                      <select value={orderDisputeReason} onChange={(e) => setOrderDisputeReason(e.target.value as typeof orderDisputeReason)} className="w-full min-h-[40px] rounded-md border border-strong bg-surface px-3 py-2 text-xs text-ink">
+                        <option value="ITEM_NOT_RECEIVED">Product not received</option>
+                        <option value="WRONG_ITEM">Wrong product received</option>
+                        <option value="DAMAGED_ITEM">Product arrived damaged</option>
+                        <option value="NOT_AS_DESCRIBED">Not as described</option>
+                        <option value="DIGITAL_NOT_RECEIVED">Digital product not received</option>
+                        <option value="SERVICE_NOT_DELIVERED">Service not delivered</option>
+                        <option value="SERVICE_INCOMPLETE">Service incomplete</option>
+                        <option value="OTHER">Other</option>
+                      </select>
+                    </label>
+                    <textarea required minLength={15} maxLength={3000} rows={3} value={orderDisputeDescription} onChange={(e) => setOrderDisputeDescription(e.target.value)} placeholder="Explain what happened (at least 15 characters)..." className="w-full rounded-md border border-strong bg-surface px-3 py-2 text-xs text-ink placeholder:text-ink-muted" />
+                    <input type="url" maxLength={500} value={orderDisputeEvidenceRef} onChange={(e) => setOrderDisputeEvidenceRef(e.target.value)} placeholder="Optional evidence HTTPS URL" className="w-full min-h-[40px] rounded-md border border-strong bg-surface px-3 py-2 text-xs text-ink placeholder:text-ink-muted" />
+                    <Button type="submit" size="sm" disabled={submittingOrderDispute || !['PAID', 'PROCESSING', 'FULFILLED', 'DISPUTED'].includes(String(ord.status))}>
+                      {submittingOrderDispute ? 'Opening Case...' : 'Open Buyer Protection Case'}
+                    </Button>
+                    <p className="text-[10px] text-ink-muted">Submitting a case starts a review; it does not automatically reverse a Pi payment.</p>
+                  </form>
                 )}
               </div>
 

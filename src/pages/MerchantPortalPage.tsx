@@ -326,6 +326,9 @@ export function MerchantDashboardPage({
   const [shipmentTrackingUrl, setShipmentTrackingUrl] = useState('');
   const [shipmentEta, setShipmentEta] = useState('');
   const [shipmentNotes, setShipmentNotes] = useState('');
+  const [fulfillmentEvidenceRef, setFulfillmentEvidenceRef] = useState('');
+  const [fulfillmentEvidenceType, setFulfillmentEvidenceType] = useState<'DELIVERY_PROOF' | 'DIGITAL_DELIVERY' | 'SERVICE_DELIVERABLE' | 'SERVICE_MILESTONE' | 'PACKING_PHOTO' | 'COURIER_RECEIPT'>('DELIVERY_PROOF');
+  const [fulfillmentEvidenceDescription, setFulfillmentEvidenceDescription] = useState('');
   const [lifecycleBusy, setLifecycleBusy] = useState(false);
 
   const [returnNotes, setReturnNotes] = useState<Record<string, string>>({});
@@ -1476,6 +1479,9 @@ export function MerchantDashboardPage({
     setShipmentTrackingUrl(String(order.tracking_url || ''));
     setShipmentEta('');
     setShipmentNotes('');
+    setFulfillmentEvidenceRef('');
+    setFulfillmentEvidenceType('DELIVERY_PROOF');
+    setFulfillmentEvidenceDescription('');
   };
 
   const handleUpdateOrderLifecycle = async (e: React.FormEvent) => {
@@ -1486,6 +1492,19 @@ export function MerchantDashboardPage({
     setNotice('');
     try {
       const oid = String(lifecycleModalOrder.id);
+      if (fulfillmentEvidenceRef.trim()) {
+        await apiRequest<{ evidenceId: string }>(
+          `/api/v1/trust/orders/${encodeURIComponent(oid)}/evidence`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              evidenceType: fulfillmentEvidenceType,
+              evidenceRef: fulfillmentEvidenceRef.trim(),
+              description: fulfillmentEvidenceDescription.trim(),
+            }),
+          }
+        );
+      }
       const res = await apiRequest<{ lifecycleLabel: string }>(
         `/api/v1/merchants/orders/${encodeURIComponent(oid)}/lifecycle`,
         {
@@ -5106,6 +5125,41 @@ export function MerchantDashboardPage({
                       ))}
                     </select>
                   </label>
+
+                  <div className="rounded-md border border-subtle bg-surface-alt p-3 space-y-2">
+                    <div className="font-semibold text-ink">Fulfillment Evidence</div>
+                    <p className="text-[11px] text-ink-muted">
+                      Add a secure HTTPS link or storage reference. Seller-submitted evidence is recorded for buyer/admin review; it is not independent courier confirmation.
+                    </p>
+                    <label className="block space-y-1">
+                      <span className="font-medium text-ink-2">Evidence Type</span>
+                      <select
+                        value={fulfillmentEvidenceType}
+                        onChange={(e) => setFulfillmentEvidenceType(e.target.value as typeof fulfillmentEvidenceType)}
+                        className={inputClass}
+                      >
+                        <option value="DELIVERY_PROOF">Physical Delivery Proof</option>
+                        <option value="DIGITAL_DELIVERY">Digital Product Delivery</option>
+                        <option value="SERVICE_DELIVERABLE">Service Deliverable</option>
+                        <option value="SERVICE_MILESTONE">Service Milestone</option>
+                        <option value="PACKING_PHOTO">Packing Photo</option>
+                        <option value="COURIER_RECEIPT">Courier Receipt</option>
+                      </select>
+                    </label>
+                    <InputField
+                      label="Evidence HTTPS URL / Storage Reference"
+                      placeholder="https://..."
+                      value={fulfillmentEvidenceRef}
+                      onChange={(e) => setFulfillmentEvidenceRef(e.target.value)}
+                    />
+                    <InputField
+                      label="Evidence Description"
+                      placeholder="Describe what this evidence shows"
+                      value={fulfillmentEvidenceDescription}
+                      onChange={(e) => setFulfillmentEvidenceDescription(e.target.value)}
+                    />
+                    <p className="text-[10px] text-ink-muted">Required before marking an order Delivered. Use DELIVERY_PROOF, DIGITAL_DELIVERY, or SERVICE_DELIVERABLE as appropriate.</p>
+                  </div>
 
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <InputField
