@@ -850,8 +850,7 @@ export function AdminDashboardPage({
                 </StatusText>
               </div>
 
-              {isSuperAdmin && (
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 rounded-lg border border-subtle bg-surface-alt p-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 rounded-lg border border-subtle bg-surface-alt p-3">
                   <InputField
                     label="Step-Up 6-Digit 2FA Code"
                     placeholder="Fresh authenticator code"
@@ -866,7 +865,6 @@ export function AdminDashboardPage({
                     onChange={(e) => setStepUpPassword(e.target.value)}
                   />
                 </div>
-              )}
 
               {isSuperAdmin && (
                 <div className="rounded-lg border border-subtle bg-surface-alt p-3 space-y-3">
