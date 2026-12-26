@@ -102,6 +102,7 @@ interface GovernanceUserRow {
   has_password?: number;
   full_name: string;
   role: 'BUYER' | 'MERCHANT' | 'ADMIN' | 'SUPER_ADMIN';
+  status: 'ACTIVE' | 'SUSPENDED' | 'LOCKED';
   email_verified: number;
   mfa_enabled: number;
   created_at: string;
@@ -198,6 +199,12 @@ export function AdminDashboardPage({
   const [stepUpPassword, setStepUpPassword] = useState('');
   const [governanceUsers, setGovernanceUsers] = useState<GovernanceUserRow[]>([]);
   const [roleReason, setRoleReason] = useState('Super Admin role governance adjustment');
+  const [sessionReview, setSessionReview] = useState<{
+    userId: string;
+    userLabel: string;
+    sessions: Array<{ id: string; ip_address: string | null; user_agent: string | null; created_at: string; expires_at: string }>;
+  } | null>(null);
+  const [sessionReviewLoading, setSessionReviewLoading] = useState(false);
   const [auditLogsState, setAuditLogsState] = useState<AuditLogEntry[]>([]);
   const [chainStatus, setChainStatus] = useState<ChainVerificationResult | null>(null);
   const [auditQuery, setAuditQuery] = useState('');
@@ -486,6 +493,76 @@ export function AdminDashboardPage({
       setStepUpPassword('');
       const targetLabel = targetUser.email || (targetUser.pi_username ? `@${targetUser.pi_username}` : targetUser.id);
       setMsg(`Updated ${targetLabel} role to ${humanizeRole(nextRole)} and revoked active sessions.`);
+      await loadOverview();
+    } catch (e) {
+      setErr(formatUserError(e));
+    }
+  };
+
+  const handleReviewUserSessions = async (targetUser: GovernanceUserRow) => {
+    setErr('');
+    setSessionReviewLoading(true);
+    try {
+      const res = await apiRequest<{
+        user: { id: string; email: string | null; fullName: string };
+        sessions: Array<{ id: string; ip_address: string | null; user_agent: string | null; created_at: string; expires_at: string }>;
+      }>(`/api/v1/admin/users/${encodeURIComponent(targetUser.id)}/sessions`);
+      setSessionReview({
+        userId: targetUser.id,
+        userLabel: targetUser.email || targetUser.full_name,
+        sessions: res.sessions || [],
+      });
+    } catch (e) {
+      setErr(formatUserError(e));
+    } finally {
+      setSessionReviewLoading(false);
+    }
+  };
+
+  const handleRevokeUserSessions = async (targetUser: GovernanceUserRow) => {
+    setErr('');
+    setMsg('');
+    try {
+      const res = await apiRequest<{ sessionsRevoked: number }>(
+        `/api/v1/admin/users/${encodeURIComponent(targetUser.id)}/revoke-sessions`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            reason: roleReason.trim().length >= 5 ? roleReason.trim() : 'Security review: revoke user sessions',
+            ...(stepUpMfaCode.trim() ? { mfaCode: stepUpMfaCode.trim() } : {}),
+            ...(stepUpPassword ? { reauthPassword: stepUpPassword } : {}),
+          }),
+        }
+      );
+      setStepUpMfaCode('');
+      setStepUpPassword('');
+      setSessionReview(null);
+      setMsg(`Revoked ${res.sessionsRevoked} active session(s) for ${targetUser.email || targetUser.full_name}.`);
+      await loadOverview();
+    } catch (e) {
+      setErr(formatUserError(e));
+    }
+  };
+
+  const handleUpdateUserStatus = async (
+    targetUser: GovernanceUserRow,
+    nextStatus: 'ACTIVE' | 'SUSPENDED'
+  ) => {
+    setErr('');
+    setMsg('');
+    try {
+      await apiRequest(`/api/v1/admin/users/${encodeURIComponent(targetUser.id)}/status`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          status: nextStatus,
+          reason: roleReason.trim().length >= 5 ? roleReason.trim() : `Account status changed to ${nextStatus}`,
+          ...(stepUpMfaCode.trim() ? { mfaCode: stepUpMfaCode.trim() } : {}),
+          ...(stepUpPassword ? { reauthPassword: stepUpPassword } : {}),
+        }),
+      });
+      setStepUpMfaCode('');
+      setStepUpPassword('');
+      setMsg(`Updated ${targetUser.email || targetUser.full_name} account status to ${nextStatus}.`);
       await loadOverview();
     } catch (e) {
       setErr(formatUserError(e));
@@ -1581,6 +1658,48 @@ export function AdminDashboardPage({
                 />
               </div>
 
+              {sessionReview && (
+                <div className="rounded-md border border-subtle bg-surface-alt p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="font-semibold text-ink">Active Sessions — {sessionReview.userLabel}</h3>
+                      <p className="text-xs text-ink-2">Session tokens are never displayed. Only device and session metadata is shown.</p>
+                    </div>
+                    <div className="flex gap-2">
+                      <StatusText tone="neutral">{sessionReview.sessions.length} active</StatusText>
+                      <Button type="button" size="sm" variant="ghost" onClick={() => setSessionReview(null)}>Close</Button>
+                    </div>
+                  </div>
+                  {sessionReview.sessions.length === 0 ? (
+                    <p className="text-xs text-ink-muted">No active sessions found.</p>
+                  ) : (
+                    <div className="space-y-2">
+                      {sessionReview.sessions.map((session) => (
+                        <div key={session.id} className="rounded border border-subtle bg-surface p-3 text-xs">
+                          <div className="font-medium text-ink">{session.user_agent || 'Unknown device'}</div>
+                          <div className="text-ink-2">IP: {session.ip_address || 'Unavailable'} · Created: {formatDateTime(session.created_at)}</div>
+                          <div className="text-ink-muted">Expires: {formatDateTime(session.expires_at)}</div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <Button type="button" size="sm" variant="danger"
+                    onClick={() => {
+                      const target = governanceUsers.find((candidate) => candidate.id === sessionReview.userId);
+                      if (target) setConfirmState({
+                        open: true,
+                        title: 'Revoke All User Sessions',
+                        message: `Sign out every active session for ${sessionReview.userLabel}?`,
+                        confirmLabel: 'Revoke Sessions',
+                        danger: true,
+                        action: () => handleRevokeUserSessions(target),
+                      });
+                    }}>
+                    Revoke All Sessions
+                  </Button>
+                </div>
+              )}
+
               {governanceUsers.length === 0 ? (
                 <EmptyState
                   title="No user records loaded"
@@ -1638,50 +1757,68 @@ export function AdminDashboardPage({
                               {u.business_name || '—'}
                             </td>
                             <td className="py-3 text-right whitespace-nowrap">
-                              {isProtectedOwner ? (
-                                <span className="font-mono text-[11px] text-accent">
-                                  Owner Locked
-                                </span>
-                              ) : isMerchantLinked ? (
-                                <span className="font-mono text-[11px] text-ink-muted">
-                                  Merchant Locked
-                                </span>
-                              ) : u.role === 'ADMIN' ? (
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  variant="danger"
-                                  onClick={() =>
-                                    setConfirmState({
-                                      open: true,
-                                      title: 'Revoke Administrator Role',
-                                      message: `Demote ${userIdentifier} from Administrator to Shopper (BUYER) and sign out their active sessions?`,
-                                      confirmLabel: 'Demote to Shopper',
-                                      danger: true,
-                                      action: () => handleUpdateUserRole(u, 'BUYER'),
-                                    })
-                                  }
-                                >
-                                  Demote to Buyer
-                                </Button>
-                              ) : (
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  variant="secondary"
-                                  onClick={() =>
-                                    setConfirmState({
-                                      open: true,
-                                      title: 'Grant Administrator Role',
-                                      message: `Promote ${userIdentifier} to Administrator (ADMIN) and refresh their active sessions?`,
-                                      confirmLabel: 'Promote to Admin',
-                                      action: () => handleUpdateUserRole(u, 'ADMIN'),
-                                    })
-                                  }
-                                >
-                                  Promote to Admin
-                                </Button>
-                              )}
+                              <div className="flex flex-wrap justify-end gap-2">
+                                {isProtectedOwner ? (
+                                  <span className="font-mono text-[11px] text-accent">Owner Locked</span>
+                                ) : (
+                                  <>
+                                    <Button type="button" size="sm" variant="secondary" disabled={sessionReviewLoading}
+                                      onClick={() => void handleReviewUserSessions(u)}>
+                                      View Sessions
+                                    </Button>
+                                    {u.status === 'ACTIVE' ? (
+                                      <Button type="button" size="sm" variant="danger"
+                                        onClick={() => setConfirmState({
+                                          open: true,
+                                          title: 'Suspend Account',
+                                          message: `Suspend ${userIdentifier}? This revokes active sessions and disables merchant API credentials.`,
+                                          confirmLabel: 'Suspend Account',
+                                          danger: true,
+                                          action: () => handleUpdateUserStatus(u, 'SUSPENDED'),
+                                        })}>
+                                        Suspend
+                                      </Button>
+                                    ) : (
+                                      <Button type="button" size="sm" variant="secondary"
+                                        onClick={() => setConfirmState({
+                                          open: true,
+                                          title: 'Reactivate Account',
+                                          message: `Reactivate ${userIdentifier}? Existing sessions and merchant API credentials will remain revoked.`,
+                                          confirmLabel: 'Reactivate',
+                                          action: () => handleUpdateUserStatus(u, 'ACTIVE'),
+                                        })}>
+                                        Reactivate
+                                      </Button>
+                                    )}
+                                    {u.role === 'ADMIN' ? (
+                                      <Button type="button" size="sm" variant="danger"
+                                        onClick={() => setConfirmState({
+                                          open: true,
+                                          title: 'Revoke Administrator Role',
+                                          message: `Demote ${userIdentifier} from Administrator to Shopper (BUYER) and sign out their active sessions?`,
+                                          confirmLabel: 'Demote to Shopper',
+                                          danger: true,
+                                          action: () => handleUpdateUserRole(u, 'BUYER'),
+                                        })}>
+                                        Demote to Buyer
+                                      </Button>
+                                    ) : !isMerchantLinked ? (
+                                      <Button type="button" size="sm" variant="secondary"
+                                        onClick={() => setConfirmState({
+                                          open: true,
+                                          title: 'Grant Administrator Role',
+                                          message: `Promote ${userIdentifier} to Administrator (ADMIN) and refresh their active sessions?`,
+                                          confirmLabel: 'Promote to Admin',
+                                          action: () => handleUpdateUserRole(u, 'ADMIN'),
+                                        })}>
+                                        Promote to Admin
+                                      </Button>
+                                    ) : (
+                                      <span className="font-mono text-[11px] text-ink-muted">Merchant role locked</span>
+                                    )}
+                                  </>
+                                )}
+                              </div>
                             </td>
                           </tr>
                         );
