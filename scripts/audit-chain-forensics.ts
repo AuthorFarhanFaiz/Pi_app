@@ -3,7 +3,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import Database from 'better-sqlite3';
 
-type AuditRow = {
+export type AuditRow = {
   id: string;
   actor_user_id: string | null;
   actor_role: string | null;
@@ -20,7 +20,7 @@ type AuditRow = {
 
 const GENESIS = 'GENESIS_0000000000000000';
 
-function hashRow(row: AuditRow): string {
+export function hashRow(row: AuditRow): string {
   const payload = [
     row.prev_hash ?? '',
     row.id,
@@ -37,11 +37,15 @@ function hashRow(row: AuditRow): string {
   return createHash('sha256').update(payload, 'utf8').digest('hex');
 }
 
-function analyze(rows: AuditRow[]) {
+export function analyze(rows: AuditRow[]) {
   const hashOwners = new Map<string, number[]>();
   const childrenByPrevHash = new Map<string, number[]>();
-
-  rows.forEach((row, index) => {
+  const payloadValidity = rows.map((row, index) => {
+    const valid = Boolean(
+      row.entry_hash &&
+      /^[a-f0-9]{64}$/i.test(row.entry_hash) &&
+      hashRow(row) === row.entry_hash
+    );
     if (row.entry_hash) {
       const owners = hashOwners.get(row.entry_hash) ?? [];
       owners.push(index + 1);
@@ -50,41 +54,63 @@ function analyze(rows: AuditRow[]) {
     const children = childrenByPrevHash.get(row.prev_hash ?? '') ?? [];
     children.push(index + 1);
     childrenByPrevHash.set(row.prev_hash ?? '', children);
+    return valid;
   });
 
-  let expectedPrevHash = GENESIS;
-  let verifiedLinearEntries = 0;
-  let firstBreak: Record<string, unknown> | null = null;
-  let payloadHashValidCount = 0;
+  const missingParents = [...childrenByPrevHash.entries()]
+    .filter(([prevHash]) => prevHash !== GENESIS && !hashOwners.has(prevHash))
+    .map(([prevHash, rowNumbers]) => ({ prevHash, childRows: rowNumbers }));
+
+  // Traverse by hash links, never by rowid order. Every child of a fork is
+  // retained; no branch is silently selected as the canonical history.
+  const reachable = new Set<number>();
+  const visitedHashes = new Set<string>();
+  const queue = rows
+    .map((row, index) => ({ row, rowNumber: index + 1 }))
+    .filter(({ row }) => row.prev_hash === GENESIS);
+
+  while (queue.length) {
+    const current = queue.shift()!;
+    const row = current.row;
+    if (!row.entry_hash || visitedHashes.has(row.entry_hash)) continue;
+    visitedHashes.add(row.entry_hash);
+    reachable.add(current.rowNumber);
+    for (const childRowNumber of childrenByPrevHash.get(row.entry_hash) ?? []) {
+      queue.push({ row: rows[childRowNumber - 1], rowNumber: childRowNumber });
+    }
+  }
+
+  const forks = [...childrenByPrevHash.entries()]
+    .filter(([, childRows]) => childRows.length > 1)
+    .map(([prevHash, childRows]) => ({
+      prevHash,
+      childRows: childRows.map((rowNumber) => ({
+        rowNumber,
+        id: rows[rowNumber - 1].id,
+        action: rows[rowNumber - 1].action,
+        entityType: rows[rowNumber - 1].entity_type,
+        createdAt: rows[rowNumber - 1].created_at,
+      })),
+    }));
+
+  const duplicateHashes = [...hashOwners.entries()]
+    .filter(([, rowNumbers]) => rowNumbers.length > 1)
+    .map(([entryHash, ownerRows]) => ({ entryHash, ownerRows }));
 
   const entryDiagnostics = rows.map((row, index) => {
-    const calculatedHash = row.entry_hash ? hashRow(row) : null;
-    const payloadHashValid = Boolean(
-      row.entry_hash &&
-      /^[a-f0-9]{64}$/i.test(row.entry_hash) &&
-      calculatedHash === row.entry_hash
-    );
-    if (payloadHashValid) payloadHashValidCount += 1;
-
-    let chainReason: string | null = null;
-    if (!row.entry_hash) chainReason = 'MISSING_ENTRY_HASH';
-    else if (!/^[a-f0-9]{64}$/i.test(row.entry_hash)) chainReason = 'INVALID_ENTRY_HASH_FORMAT';
-    else if (row.prev_hash !== expectedPrevHash) chainReason = 'PREV_HASH_MISMATCH';
-    else if (!payloadHashValid) chainReason = 'ENTRY_HASH_MISMATCH';
-
-    if (chainReason && !firstBreak) {
-      firstBreak = {
-        rowId: row.id,
-        reason: chainReason,
-        rowNumber: index + 1,
-        expectedPrevHash,
-        actualPrevHash: row.prev_hash,
-      };
-    } else if (!chainReason) {
-      expectedPrevHash = row.entry_hash!;
-      verifiedLinearEntries += 1;
-    }
-
+    const payloadHashValid = payloadValidity[index];
+    const parentHashOwnerRows = row.prev_hash
+      ? (hashOwners.get(row.prev_hash) ?? [])
+      : [];
+    let status: string;
+    if (!row.entry_hash) status = 'MISSING_ENTRY_HASH';
+    else if (!/^[a-f0-9]{64}$/i.test(row.entry_hash)) status = 'INVALID_ENTRY_HASH_FORMAT';
+    else if (!payloadHashValid) status = 'ENTRY_HASH_MISMATCH';
+    else if (row.prev_hash === GENESIS) status = 'GENESIS_ROOT';
+    else if (parentHashOwnerRows.length === 0) status = 'MISSING_PARENT';
+    else if (!reachable.has(index + 1)) status = 'NOT_GENESIS_REACHABLE';
+    else if ((childrenByPrevHash.get(row.entry_hash) ?? []).length > 1) status = 'FORK_POINT';
+    else status = 'LINKED';
     return {
       rowNumber: index + 1,
       id: row.id,
@@ -95,50 +121,55 @@ function analyze(rows: AuditRow[]) {
       prevHash: row.prev_hash,
       entryHash: row.entry_hash,
       payloadHashValid,
-      parentHashOwnerRows: row.prev_hash
-        ? (hashOwners.get(row.prev_hash) ?? [])
-        : [],
-      chainReason,
+      parentHashOwnerRows,
+      graphReachableFromGenesis: reachable.has(index + 1),
+      chainStatus: status,
     };
   });
 
-  const forks = [...childrenByPrevHash.entries()]
-    .filter(([, rowNumbers]) => rowNumbers.length > 1)
-    .map(([prevHash, rowNumbers]) => ({
-      prevHash,
-      childRows: rowNumbers.map((rowNumber) => ({
-        rowNumber,
-        id: rows[rowNumber - 1].id,
-        action: rows[rowNumber - 1].action,
-        entityType: rows[rowNumber - 1].entity_type,
-        createdAt: rows[rowNumber - 1].created_at,
-      })),
+  const reachableTips = rows
+    .map((row, index) => ({ row, rowNumber: index + 1 }))
+    .filter(({ row, rowNumber }) =>
+      reachable.has(rowNumber) &&
+      Boolean(row.entry_hash) &&
+      (childrenByPrevHash.get(row.entry_hash!) ?? []).length === 0
+    )
+    .map(({ row, rowNumber }) => ({
+      rowNumber,
+      id: row.id,
+      entryHash: row.entry_hash,
+      action: row.action,
+      createdAt: row.created_at,
     }));
 
-  const missingParents = [...childrenByPrevHash.entries()]
-    .filter(([prevHash]) => prevHash !== GENESIS && !hashOwners.has(prevHash))
-    .map(([prevHash, rowNumbers]) => ({ prevHash, childRows: rowNumbers }));
-
-  const duplicateHashes = [...hashOwners.entries()]
-    .filter(([, rowNumbers]) => rowNumbers.length > 1)
-    .map(([entryHash, rowNumbers]) => ({ entryHash, ownerRows: rowNumbers }));
+  const payloadHashValidCount = payloadValidity.filter(Boolean).length;
+  const reachableEntryCount = reachable.size;
+  const disconnectedEntryCount = rows.length - reachableEntryCount;
+  const graphIntegrityValid =
+    payloadHashValidCount === rows.length &&
+    disconnectedEntryCount === 0 &&
+    missingParents.length === 0 &&
+    duplicateHashes.length === 0;
 
   return {
     readOnly: true,
     totalEntries: rows.length,
     payloadHashValidCount,
     payloadHashInvalidCount: rows.length - payloadHashValidCount,
-    verifiedLinearEntries,
-    linearChainValid: firstBreak === null,
-    firstBreak,
+    genesisReachableEntries: reachableEntryCount,
+    disconnectedEntryCount,
+    graphIntegrityValid,
+    linearChainValid: graphIntegrityValid && forks.length === 0 && reachableTips.length <= 1,
     forkCount: forks.length,
     forks,
+    reachableTipCount: reachableTips.length,
+    reachableTips,
     missingParentReferenceCount: missingParents.length,
     missingParents,
     duplicateHashCount: duplicateHashes.length,
     duplicateHashes,
     entryDiagnostics,
-    note: 'Forensic report only. No audit row is modified, deleted, re-hashed, or repaired. Row diagnostics omit actor identities, IP addresses, and metadata contents.',
+    note: 'Graph-aware, read-only forensic report. Row order is not treated as canonical. All branches are retained; no audit row is modified, deleted, re-hashed, or repaired. Diagnostics omit actor identities, IP addresses, and metadata contents.',
   };
 }
 
@@ -167,4 +198,6 @@ function main() {
   }
 }
 
-main();
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) {
+  main();
+}
