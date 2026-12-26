@@ -377,6 +377,9 @@ export function validateMainnetWranglerConfig(
   if (name !== MAINNET_WORKER_NAME) {
     errors.push(`Mainnet config must target Worker "${MAINNET_WORKER_NAME}", found "${name || '(missing)'}".`);
   }
+  if (parsed.keep_vars !== true) {
+    errors.push('Mainnet config must set keep_vars = true to preserve dashboard-managed Mainnet OAuth configuration during deploy.');
+  }
   if (mainEntry !== 'apps/worker/src/index.ts') {
     errors.push(`Mainnet main entry must be "apps/worker/src/index.ts", found "${mainEntry || '(missing)'}".`);
   }
