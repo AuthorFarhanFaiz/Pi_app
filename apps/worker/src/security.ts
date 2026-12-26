@@ -327,9 +327,37 @@ export async function writeAuditLog(
     ipAddress?: string;
   }
 ): Promise<{ id: string; entryHash: string }> {
-  const { id, entryHash, statement } = await buildAuditInsertStatement(db, params);
-  await statement.run();
-  return { id, entryHash };
+  // D1 requests can execute concurrently. A read-then-insert without a
+  // compare-and-swap condition lets two writers extend the same previous hash,
+  // creating a fork in the immutable audit chain. Guard each INSERT with the
+  // current head hash and retry when another writer wins the race.
+  const maxAttempts = 12;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const lastRow = await db
+      .prepare('SELECT entry_hash FROM audit_logs ORDER BY rowid DESC LIMIT 1')
+      .first<{ entry_hash?: string }>();
+    const prevHash =
+      lastRow?.entry_hash && lastRow.entry_hash.length > 0
+        ? lastRow.entry_hash
+        : 'GENESIS_0000000000000000';
+
+    const { id, entryHash, statement } = await buildAuditInsertStatement(
+      db,
+      params,
+      prevHash,
+      {
+        clause:
+          "COALESCE(NULLIF((SELECT entry_hash FROM audit_logs ORDER BY rowid DESC LIMIT 1), ''), 'GENESIS_0000000000000000') = ?",
+        bindings: [prevHash],
+      }
+    );
+    const result = await statement.run();
+    if ((result.meta?.changes ?? 0) === 1) {
+      return { id, entryHash };
+    }
+  }
+
+  throw new Error('AUDIT_CHAIN_CONCURRENCY_RETRY_EXHAUSTED');
 }
 
 export async function verifyAuditLogChain(db: D1Database): Promise<{
