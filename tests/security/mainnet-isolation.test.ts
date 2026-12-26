@@ -338,7 +338,9 @@ describe('Isolated Mainnet Production Configuration & Safeguards', () => {
     expect(inventory.files[0]).toBe('0001_initial_schema.sql');
     expect(inventory.files).toContain('0013_commerce_cart_sync_lifecycle.sql');
     expect(inventory.files).toContain('0014_testnet_a2u_eligibility.sql');
-    expect(inventory.files[inventory.files.length - 1]).toBe('0016_buyer_protection_evidence_disputes.sql');
+    expect(inventory.files).toContain('0016_buyer_protection_evidence_disputes.sql');
+    expect(inventory.files).toContain('0017_support_tickets.sql');
+    expect(inventory.files[inventory.files.length - 1]).toBe('0017_support_tickets.sql');
 
     // Valid isolated Mainnet check-only guard
     const validLocalCheck = validateMainnetMigrationGuard({
