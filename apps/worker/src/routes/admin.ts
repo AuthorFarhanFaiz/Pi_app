@@ -193,7 +193,7 @@ async function requireAdminStepUp(
       ok: false,
       status: 403,
       error: 'FORBIDDEN',
-      message: 'Active administrator role required for Testnet A2U disbursement operations.',
+      message: 'Active administrator role required for this sensitive governance operation.',
     };
   }
 
