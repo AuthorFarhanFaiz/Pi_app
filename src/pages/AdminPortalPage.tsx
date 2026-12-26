@@ -882,7 +882,7 @@ export function AdminDashboardPage({
                   {kybLegacyCount !== null && kybLegacyCount > 0 && (
                     <>
                       <InputField
-                        label="Verified Cloudflare D1 Backup Reference"
+                        label="D1 Backup Export Reference (backup must already exist)"
                         placeholder="Backup export filename or backup ID"
                         value={kybBackupReference}
                         onChange={(e) => setKybBackupReference(e.target.value)}
