@@ -66,7 +66,7 @@ function buildBrandedEmail(
     securityNote: string;
   }
 ): string {
-  const appOrigin = new URL(env.APP_URL || 'https://testnet.pi-trade-connect.site').origin;
+  const appOrigin = safeAppUrl(env, '/');
   const logoUrl = safeAppUrl(env, '/email-logo.jpg');
   const supportEmail = escapeHtml(env.SUPPORT_EMAIL?.trim() || SUPPORT_FALLBACK);
   const paragraphs = options.paragraphs
@@ -158,7 +158,6 @@ export async function sendTransactionalEmail(
 
 export function buildVerificationEmail(env: WorkerEnv, token: string, name: string) {
   const url = safeAppUrl(env, `/register#verifyEmail=${encodeURIComponent(token)}`);
-  const safeName = escapeHtml(name);
   return {
     to: '',
     subject: 'Confirm your email to activate your TRADE CONNECT PI account',
@@ -166,7 +165,7 @@ export function buildVerificationEmail(env: WorkerEnv, token: string, name: stri
       preheader: 'One quick step to activate your TRADE CONNECT PI account.',
       eyebrow: 'Account verification',
       title: 'Verify your email address',
-      greeting: safeName,
+      greeting: name,
       paragraphs: [
         'Thanks for creating a TRADE CONNECT PI account. Confirm your email address to activate your account and continue to the marketplace.',
       ],
@@ -191,7 +190,6 @@ TRADE CONNECT PI · Global Pi commerce infrastructure`,
 
 export function buildPasswordResetEmail(env: WorkerEnv, token: string, name: string) {
   const url = safeAppUrl(env, `/register#resetPassword=${encodeURIComponent(token)}`);
-  const safeName = escapeHtml(name);
   return {
     to: '',
     subject: 'Password reset link for your TRADE CONNECT PI account',
