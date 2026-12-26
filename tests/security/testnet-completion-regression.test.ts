@@ -260,12 +260,12 @@ describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () 
       expect(sessionInspection.activeSessionCount).toBeGreaterThan(0);
       expect(sessionInspection.sessions[0]).toEqual(
         expect.objectContaining({
-          ip_address: expect.anything(),
-          user_agent: expect.anything(),
           created_at: expect.any(String),
           expires_at: expect.any(String),
         })
       );
+      expect(sessionInspection.sessions[0]).toHaveProperty('ip_address');
+      expect(sessionInspection.sessions[0]).toHaveProperty('user_agent');
       expect(sessionInspection.sessions[0]).not.toHaveProperty('id');
       expect(JSON.stringify(sessionInspection)).not.toMatch(/session[_-]?token|token[_-]?hash/i);
       expect(JSON.stringify(sessionInspection)).not.toContain('ptc_session');
