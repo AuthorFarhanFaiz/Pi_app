@@ -450,7 +450,7 @@ describe('Cloudflare Workers + Hono + D1 Full-Stack Suite', () => {
       const storedKyb = db
         .prepare('SELECT document_reference FROM merchant_verifications WHERE merchant_id = ?')
         .get(merchRegData.user.merchantId) as { document_reference: string };
-      expect(storedKyb.document_reference).toMatch(/^v1\\./);
+      expect(storedKyb.document_reference.startsWith('v1.')).toBe(true);
       expect(storedKyb.document_reference).not.toContain('US-WORKER-REG-88421');
 
       // Create API key + Webhook + Product
