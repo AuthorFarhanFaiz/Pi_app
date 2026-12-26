@@ -1260,10 +1260,25 @@ export function createAdminRoutes(
   // SUPER ADMIN ACCOUNT STATUS & SESSION GOVERNANCE
   // =========================================================================
 
-  app.get('/users/:id/sessions', async (c) => {
+  // Session metadata is sensitive account-activity information. Accept step-up
+  // credentials only in a CSRF-protected POST body, never in a URL/query string.
+  app.post('/users/:id/sessions', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = z
+      .object({
+        mfaCode: z.string().trim().max(12).optional(),
+        reauthPassword: z.string().max(256).optional(),
+      })
+      .safeParse(body);
+    if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
+
     const db = c.env.DB;
     const auth = c.get('auth')!;
-    const govCheck = await requireSuperAdminGovernance(db, auth, c.env, { requireStepUp: false });
+    const govCheck = await requireSuperAdminGovernance(db, auth, c.env, {
+      requireStepUp: true,
+      ...(parsed.data.mfaCode ? { mfaCode: parsed.data.mfaCode } : {}),
+      ...(parsed.data.reauthPassword ? { reauthPassword: parsed.data.reauthPassword } : {}),
+    });
     if (!govCheck.ok) {
       return c.json({ error: govCheck.error, message: govCheck.message }, govCheck.status);
     }
