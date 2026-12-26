@@ -105,7 +105,7 @@ describe('End-to-End Merchant Onboarding -> Buyer Purchase -> Commission Ledger'
     const approveKyb = await fetch(`${baseUrl}/api/v1/admin/merchants/${merchRegBody.user.merchantId}/review`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: adminCookie, 'X-CSRF-Token': adminCsrf },
-      body: JSON.stringify({ decision: 'VERIFIED', notes: 'Verified Delaware LLC filing' }),
+      body: JSON.stringify({ decision: 'VERIFIED', notes: 'Verified Delaware LLC filing', reauthPassword: 'AdminPassword123!' }),
     });
     expect(approveKyb.status).toBe(200);
 
