@@ -7,6 +7,9 @@ on:
         description: "Type ANALYZE_TESTNET_D1_READ_ONLY to export Testnet D1 temporarily and inspect audit hashes"
         required: true
         type: string
+  workflow_run:
+    workflows: ["Deploy Testnet Worker (pi-app)"]
+    types: [completed]
 
 permissions:
   contents: read
