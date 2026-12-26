@@ -1289,6 +1289,9 @@ export function createAdminRoutes(
       .bind(targetId)
       .first<{ id: string; email: string | null; full_name: string; role: string; status: string }>();
     if (!target) return c.json({ error: 'USER_NOT_FOUND' }, 404);
+    if (target.role === UserRole.SUPER_ADMIN || (target.email || '').toLowerCase() === AUTHORIZED_SUPER_ADMIN_EMAIL) {
+      return c.json({ error: 'SUPER_ADMIN_IMMUTABLE', message: 'The protected Super Admin sessions cannot be inspected through user governance.' }, 403);
+    }
 
     const sessions = await db
       .prepare(
