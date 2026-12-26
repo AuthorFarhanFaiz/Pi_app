@@ -450,6 +450,32 @@ describe('Auth Confirmation, Password Reset, AES-GCM 2FA/Recovery, WebAuthn Pass
       expect(dbActive.mfa_pending_secret).toBeNull();
       expect(dbActive.mfa_recovery_codes_json).not.toContain(enableJson.recoveryCodes[0].replace('-', ''));
 
+      // Parallel logins using one TOTP time-step must issue only one session.
+      const concurrentTotpCode = await generateTotpCodeAsync(secret, 0);
+      const concurrentTotpLogins = await Promise.all([
+        call('/api/v1/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: 'worker-auth-test@example.com',
+            password: 'ResetPassword123!',
+            mfaCode: concurrentTotpCode,
+          }),
+        }),
+        call('/api/v1/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: 'worker-auth-test@example.com',
+            password: 'ResetPassword123!',
+            mfaCode: concurrentTotpCode,
+          }),
+        }),
+      ]);
+      expect(concurrentTotpLogins.map((res) => res.status).sort()).toEqual([200, 401]);
+      const concurrentTotpRejected = concurrentTotpLogins.find((res) => res.status === 401)!;
+      expect(((await concurrentTotpRejected.json()) as { error: string }).error).toBe('MFA_CODE_REPLAYED');
+
       // Replaying the exact same stepMinus1Code at login is rejected cleanly
       const replayLogin = await call('/api/v1/auth/login', {
         method: 'POST',
@@ -463,15 +489,40 @@ describe('Auth Confirmation, Password Reset, AES-GCM 2FA/Recovery, WebAuthn Pass
       expect(replayLogin.status).toBe(401);
       expect(((await replayLogin.json()) as { error: string }).error).toBe('MFA_CODE_REPLAYED');
 
-      // Single-use recovery code login succeeds once and decrements remaining codes to 9
+      // Concurrent reuse of a single recovery code must allow only one login.
       const firstRecovery = enableJson.recoveryCodes[0];
+      const concurrentRecoveryLogins = await Promise.all([
+        call('/api/v1/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: 'worker-auth-test@example.com',
+            password: 'ResetPassword123!',
+            recoveryCode: firstRecovery,
+          }),
+        }),
+        call('/api/v1/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: 'worker-auth-test@example.com',
+            password: 'ResetPassword123!',
+            recoveryCode: firstRecovery,
+          }),
+        }),
+      ]);
+      expect(concurrentRecoveryLogins.map((res) => res.status).sort()).toEqual([200, 401]);
+      const concurrentRecoveryRejected = concurrentRecoveryLogins.find((res) => res.status === 401)!;
+      expect(((await concurrentRecoveryRejected.json()) as { error: string }).error).toBe('INVALID_RECOVERY_CODE');
+
+      // A different unused recovery code must still authenticate.
       const recLogin = await call('/api/v1/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           email: 'worker-auth-test@example.com',
           password: 'ResetPassword123!',
-          recoveryCode: firstRecovery,
+          recoveryCode: enableJson.recoveryCodes[1],
         }),
       });
       expect(recLogin.status).toBe(200);
@@ -481,7 +532,7 @@ describe('Auth Confirmation, Password Reset, AES-GCM 2FA/Recovery, WebAuthn Pass
         user: { recoveryCodesRemaining: number };
       };
       csrfToken = recLoginJson.csrfToken;
-      expect(recLoginJson.user.recoveryCodesRemaining).toBe(9);
+      expect(recLoginJson.user.recoveryCodesRemaining).toBe(8);
 
       // Reusing consumed recovery code fails
       const recReuse = await call('/api/v1/auth/login', {
