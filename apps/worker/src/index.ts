@@ -275,11 +275,11 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
   app.route('/api/v1/commerce', createCommerceRoutes());
   app.route('/api/v1/payments', createPaymentsRoutes(resolvePiClient));
   app.route('/api/v1/trust', createTrustRoutes());
+  app.route('/api/v1/admin/support-tickets', createSupportAdminRoutes());
   app.route('/api/v1/admin', createAdminRoutes(resolvePiClient, options?.a2uFetch));
   app.route('/api/v1/ai', createAiRoutes(options?.aiAdapter));
   app.use('/api/v1/support/submit', supportSubmitLimiter);
   app.route('/api/v1/support', createSupportRoutes());
-  app.route('/api/v1/admin/support-tickets', createSupportAdminRoutes());
 
   // Cloudflare R2 archive download handler
   app.get('/downloads/:filename', async (c) => {
