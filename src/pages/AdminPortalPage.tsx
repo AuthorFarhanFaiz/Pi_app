@@ -516,8 +516,6 @@ export function AdminDashboardPage({
           }),
         }
       );
-      setStepUpMfaCode('');
-      setStepUpPassword('');
       setSessionReview({
         userId: targetUser.id,
         userLabel: targetUser.email || targetUser.full_name,
@@ -526,6 +524,8 @@ export function AdminDashboardPage({
     } catch (e) {
       setErr(formatUserError(e));
     } finally {
+      setStepUpMfaCode('');
+      setStepUpPassword('');
       setSessionReviewLoading(false);
     }
   };
@@ -545,19 +545,20 @@ export function AdminDashboardPage({
           }),
         }
       );
-      setStepUpMfaCode('');
-      setStepUpPassword('');
       setSessionReview(null);
       setMsg(`Revoked ${res.sessionsRevoked} active session(s) for ${targetUser.email || targetUser.full_name}.`);
       await loadOverview();
     } catch (e) {
       setErr(formatUserError(e));
+    } finally {
+      setStepUpMfaCode('');
+      setStepUpPassword('');
     }
   };
 
   const handleUpdateUserStatus = async (
     targetUser: GovernanceUserRow,
-    nextStatus: 'ACTIVE' | 'SUSPENDED'
+    nextStatus: 'ACTIVE' | 'SUSPENDED' | 'LOCKED'
   ) => {
     setErr('');
     setMsg('');
@@ -571,12 +572,13 @@ export function AdminDashboardPage({
           ...(stepUpPassword ? { reauthPassword: stepUpPassword } : {}),
         }),
       });
-      setStepUpMfaCode('');
-      setStepUpPassword('');
       setMsg(`Updated ${targetUser.email || targetUser.full_name} account status to ${nextStatus}.`);
       await loadOverview();
     } catch (e) {
       setErr(formatUserError(e));
+    } finally {
+      setStepUpMfaCode('');
+      setStepUpPassword('');
     }
   };
 
@@ -1799,6 +1801,19 @@ export function AdminDashboardPage({
                                           action: () => handleUpdateUserStatus(u, 'ACTIVE'),
                                         })}>
                                         Reactivate
+                                      </Button>
+                                    )}
+                                    {u.status !== 'LOCKED' && (
+                                      <Button type="button" size="sm" variant="danger"
+                                        onClick={() => setConfirmState({
+                                          open: true,
+                                          title: 'Lock Account',
+                                          message: `Lock ${userIdentifier}? This immediately revokes all sessions and disables merchant API credentials. Reactivation will not restore them.`,
+                                          confirmLabel: 'Lock Account',
+                                          danger: true,
+                                          action: () => handleUpdateUserStatus(u, 'LOCKED'),
+                                        })}>
+                                        Lock Account
                                       </Button>
                                     )}
                                     {u.role === 'ADMIN' ? (
