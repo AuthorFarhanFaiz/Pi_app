@@ -20,6 +20,10 @@ compatibility_date = "2026-01-01"
 compatibility_flags = ["nodejs_compat"]
 workers_dev = true
 
+# Preserve dashboard-managed Mainnet OAuth client configuration during Wrangler deploys.
+# Secrets remain preserved independently; config-owned vars below still take precedence.
+keep_vars = true
+
 [assets]
 directory = "./dist"
 binding = "ASSETS"
