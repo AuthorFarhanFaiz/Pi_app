@@ -4183,8 +4183,15 @@ export function createMerchantsRoutes(
       ).bind(orderId).all<{ item_type: string }>();
       const containsPhysicalProduct = (itemKinds.results || []).some((row) => String(row.item_type).toUpperCase() === 'PRODUCT');
       if (containsPhysicalProduct) {
-        const tracking = parsed.data.trackingNumber || String(order.tracking_number || '');
-        const carrier = parsed.data.carrier || String(order.shipment_carrier || '');
+        const existingShipment = await db.prepare(
+          'SELECT carrier, tracking_number FROM order_shipments WHERE order_id = ?'
+        ).bind(orderId).first<{ carrier: string | null; tracking_number: string | null }>().catch((err) => {
+          const message = err instanceof Error ? err.message : String(err ?? '');
+          if (/no such table|no such column/i.test(message)) return null;
+          throw err;
+        });
+        const tracking = parsed.data.trackingNumber || existingShipment?.tracking_number || '';
+        const carrier = parsed.data.carrier || existingShipment?.carrier || '';
         if (!tracking || !carrier) {
           return c.json({
             error: 'SHIPMENT_TRACKING_REQUIRED',
