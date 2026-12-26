@@ -36,6 +36,9 @@ export interface ChainVerificationResult {
   totalEntries: number;
   verifiedEntries: number;
   brokenEntryId: string | null;
+  brokenReason?: string | null;
+  expectedPrevHash?: string | null;
+  actualPrevHash?: string | null;
 }
 
 export function downloadAuditCsv(filename: string, rows: AuditLogEntry[]) {
