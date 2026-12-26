@@ -4202,19 +4202,29 @@ export function createMerchantsRoutes(
     }
 
     if (nextStage === OrderLifecycleStage.DELIVERED) {
-      const evidence = await db.prepare(
-        `SELECT evidence_type FROM order_fulfillment_evidence
-         WHERE order_id = ? AND evidence_type IN ('DELIVERY_PROOF', 'DIGITAL_DELIVERY', 'SERVICE_DELIVERABLE')
-         LIMIT 1`
-      ).bind(orderId).first<{ evidence_type: string }>().catch((err) => {
-        const message = err instanceof Error ? err.message : String(err ?? '');
-        if (/no such table|no such column/i.test(message)) return null;
-        throw err;
-      });
+      const itemKinds = await db.prepare(
+        'SELECT DISTINCT item_type FROM order_items WHERE order_id = ?'
+      ).bind(orderId).all<{ item_type: string }>();
+      const kinds = new Set((itemKinds.results || []).map((row) => String(row.item_type).toUpperCase()));
+      const requiredEvidenceTypes = [
+        ...(kinds.has('PRODUCT') ? ['DELIVERY_PROOF', 'DIGITAL_DELIVERY'] : []),
+        ...(kinds.has('SERVICE') ? ['SERVICE_DELIVERABLE'] : []),
+      ];
+      const evidence = requiredEvidenceTypes.length
+        ? await db.prepare(
+            `SELECT evidence_type FROM order_fulfillment_evidence
+             WHERE order_id = ? AND evidence_type IN (${requiredEvidenceTypes.map(() => '?').join(', ')})
+             LIMIT 1`
+          ).bind(orderId, ...requiredEvidenceTypes).first<{ evidence_type: string }>().catch((err) => {
+            const message = err instanceof Error ? err.message : String(err ?? '');
+            if (/no such table|no such column/i.test(message)) return null;
+            throw err;
+          })
+        : null;
       if (!evidence) {
         return c.json({
           error: 'DELIVERY_EVIDENCE_REQUIRED',
-          message: 'Attach delivery proof, digital delivery evidence, or a service deliverable before marking this order delivered.',
+          message: 'Attach a delivery proof for products or a service deliverable for services before marking this order delivered.',
         }, 409);
       }
     }
