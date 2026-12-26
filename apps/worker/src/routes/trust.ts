@@ -26,6 +26,15 @@ const DisputeReason = z.enum([
   'OTHER',
 ]);
 
+function validateEvidenceReference(value: string): { valid: boolean; reason?: string } {
+  const safe = isSafeEvidenceRefOrUrl(value);
+  if (!safe.valid) return safe;
+  if (/^http:\/\//i.test(value.trim())) {
+    return { valid: false, reason: 'Evidence URLs must use HTTPS.' };
+  }
+  return { valid: true };
+}
+
 function isAdmin(role: string): boolean {
   return role === UserRole.ADMIN || role === UserRole.SUPER_ADMIN;
 }
@@ -61,7 +70,7 @@ export function createTrustRoutes() {
     }).safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
 
-    const safe = isSafeEvidenceRefOrUrl(parsed.data.evidenceRef);
+    const safe = validateEvidenceReference(parsed.data.evidenceRef);
     if (!safe.valid) return c.json({ error: 'UNSAFE_EVIDENCE_REFERENCE', message: safe.reason }, 400);
 
     const db = c.env.DB;
@@ -121,7 +130,7 @@ export function createTrustRoutes() {
     if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
 
     for (const ref of parsed.data.evidenceRefs) {
-      const safe = isSafeEvidenceRefOrUrl(ref);
+      const safe = validateEvidenceReference(ref);
       if (!safe.valid) return c.json({ error: 'UNSAFE_EVIDENCE_REFERENCE', message: safe.reason }, 400);
     }
 
