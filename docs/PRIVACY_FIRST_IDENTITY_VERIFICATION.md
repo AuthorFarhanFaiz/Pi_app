@@ -14,7 +14,7 @@ A provider may temporarily process evidence only under documented contractual an
 - Document URLs and file/data URLs are rejected. The field is for a business registry reference only; it is not an upload facility.
 - Admin review decisions require fresh step-up authentication.
 - The Admin Console exposes only whether a reference is encrypted or legacy; it never displays the stored reference.
-- Legacy plaintext references are not silently altered. A separate, audited, step-up-protected backfill is being added and requires a verified D1 backup reference before each bounded batch.
+- Legacy plaintext references are not silently altered. A separate, audited, step-up-protected backfill is being added and requires an operator-provided D1 backup export reference before each bounded batch.
 
 This is manual business KYB review, not legal individual identity verification. Do not describe it as KYC, government-ID verification, biometric verification, or provider-verified identity.
 
@@ -40,7 +40,7 @@ This is manual business KYB review, not legal individual identity verification. 
 
 ## Historical data remediation
 
-Older rows in merchant_verifications.document_reference may contain plaintext business references from before encryption was enforced. A Super Admin-only migration endpoint encrypts these values in batches after a verified D1 backup is recorded. It does not identify or classify personal data already entered by users. If historical rows may contain personal ID data or document URLs, handle them under a separate privacy incident review and deletion/retention decision; do not assume encryption alone makes unlawful collection acceptable.
+Older rows in merchant_verifications.document_reference may contain plaintext business references from before encryption was enforced. A Super Admin-only migration endpoint encrypts these values in batches after the operator records an existing D1 backup export reference. It does not identify or classify personal data already entered by users. If historical rows may contain personal ID data or document URLs, handle them under a separate privacy incident review and deletion/retention decision; do not assume encryption alone makes unlawful collection acceptable.
 
 ## Rollout gate
 
