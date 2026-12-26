@@ -123,6 +123,33 @@ function makeEnv(d1: D1Database): WorkerEnv {
 }
 
 describe('Testnet Completion Security, RBAC & Concurrency Regression Suite', () => {
+  it('fails closed when an immutable audit row has no hash proof', async () => {
+    const { sqlite, d1 } = createWorkerD1();
+    try {
+      sqlite.prepare(
+        `INSERT INTO audit_logs
+          (id, action, entity_type, entity_id, metadata_json, nature_of_change, prev_hash, entry_hash, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        'aud_missing_hash',
+        'TEST_AUDIT',
+        'test',
+        'test',
+        '{}',
+        'test audit row',
+        'GENESIS_0000000000000000',
+        '',
+        '2026-12-26 00:00:00'
+      );
+      const result = await verifyAuditLogChain(d1);
+      expect(result.valid).toBe(false);
+      expect(result.brokenEntryId).toBe('aud_missing_hash');
+      expect(result.brokenReason).toBe('MISSING_ENTRY_HASH');
+    } finally {
+      sqlite.close();
+    }
+  });
+
   it('enforces single authorized Super Admin governance, step-up MFA/password, user role promotion/demotion with session revocation on Worker+D1', async () => {
     const { sqlite, d1 } = createWorkerD1();
     const env = makeEnv(d1);
