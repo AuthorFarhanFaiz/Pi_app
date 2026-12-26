@@ -26,6 +26,7 @@ import { createCommerceRoutes } from './routes/commerce.ts';
 import { createMerchantsRoutes } from './routes/merchants.ts';
 import { createPaymentsRoutes } from './routes/payments.ts';
 import { createTrustRoutes } from './routes/trust.ts';
+import { createSupportRoutes } from './routes/support.ts';
 import type { AiProviderAdapter } from '../../../packages/ai-core/src/providers.ts';
 import type { WebhookQueueMessage, WorkerEnv, WorkerVariables } from './types.ts';
 import { deliverSingleWebhook } from './webhook-dispatcher.ts';
@@ -159,6 +160,8 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
     keyPrefix: 'pay_mut',
   });
 
+  const supportSubmitLimiter = createRateLimiter({ windowMs: 60 * 60 * 1000, maxRequests: 5, keyPrefix: 'support_submit' });
+
   const aiChatLimiter = createRateLimiter({
     windowMs: 60 * 1000,
     maxRequests: 30,
@@ -273,6 +276,8 @@ export function createWorkerApp(options?: CreateWorkerAppOptions) {
   app.route('/api/v1/trust', createTrustRoutes());
   app.route('/api/v1/admin', createAdminRoutes(resolvePiClient, options?.a2uFetch));
   app.route('/api/v1/ai', createAiRoutes(options?.aiAdapter));
+  app.use('/api/v1/support/submit', supportSubmitLimiter);
+  app.route('/api/v1/support', createSupportRoutes());
 
   // Cloudflare R2 archive download handler
   app.get('/downloads/:filename', async (c) => {
