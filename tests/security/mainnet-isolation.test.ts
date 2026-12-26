@@ -466,14 +466,14 @@ describe('Isolated Mainnet Production Configuration & Safeguards', () => {
       const dupRes = inspectVersionedD1Migrations(tmpRoot);
       expect(dupRes.valid).toBe(false);
       expect(dupRes.errors.some((e) => e.includes('Duplicate migration number 15'))).toBe(true);
-      fs.unlinkSync(path.join(migDir, '0014_duplicate.sql'));
+      fs.unlinkSync(path.join(migDir, '0015_duplicate.sql'));
 
       // Gap/missing migration number detected (0015 -> 0017)
       fs.writeFileSync(path.join(migDir, '0017_gap.sql'), 'SELECT 1;\n', 'utf8');
       const gapRes = inspectVersionedD1Migrations(tmpRoot);
       expect(gapRes.valid).toBe(false);
       expect(gapRes.errors.some((e) => e.includes('Missing migration number'))).toBe(true);
-      fs.unlinkSync(path.join(migDir, '0016_gap.sql'));
+      fs.unlinkSync(path.join(migDir, '0017_gap.sql'));
 
       // Unresolved merge conflict marker inside SQL file detected
       fs.writeFileSync(path.join(migDir, '0015_conflict.sql'), '<<<<<<< HEAD\nSELECT 1;\n>>>>>>> main\n', 'utf8');
