@@ -534,16 +534,23 @@ export const attachAuthMiddleware: AppMiddleware = async (c, next) => {
         if (isIdleExpired) {
           c.set('sessionAuthError', 'SESSION_IDLE_EXPIRED');
           try {
-            await db.prepare('DELETE FROM sessions WHERE id = ?').bind(sessionRow.session_id).run();
-            await writeAuditLog(db, {
-              actorUserId: sessionRow.user_id,
-              actorRole: sessionRow.role,
-              action: 'SESSION_IDLE_EXPIRED',
-              entityType: 'session',
-              entityId: sessionRow.session_id,
-              natureOfChange: `Session automatically revoked after ${timeoutSeconds}s of inactivity`,
-              ipAddress: getClientIp(c.req.raw.headers),
-            });
+            const deletion = await db
+              .prepare('DELETE FROM sessions WHERE id = ? AND status = ?')
+              .bind(sessionRow.session_id, 'ACTIVE')
+              .run();
+            // Multiple requests can observe the same expired session concurrently.
+            // Only the request that actually deletes the active row may emit the audit event.
+            if ((deletion.meta?.changes ?? 0) === 1) {
+              await writeAuditLog(db, {
+                actorUserId: sessionRow.user_id,
+                actorRole: sessionRow.role,
+                action: 'SESSION_IDLE_EXPIRED',
+                entityType: 'session',
+                entityId: sessionRow.session_id,
+                natureOfChange: `Session automatically revoked after ${timeoutSeconds}s of inactivity`,
+                ipAddress: getClientIp(c.req.raw.headers),
+              });
+            }
           } catch (cleanupErr) {
             logStructured('warn', 'session_idle_cleanup_failed', {
               requestId: c.get('requestId'),
