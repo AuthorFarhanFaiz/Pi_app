@@ -10,7 +10,7 @@ TRADE CONNECT PI deploys end-to-end on Cloudflare edge infrastructure without ex
 
 1. **Frontend (`dist/` + `public/validation-key.txt`)** — Served from **Cloudflare Workers Static Assets** (`[assets]` in `wrangler.toml`) with `run_worker_first = ["/api/*", "/downloads/*"]`.
 2. **Backend API (`apps/worker/src/index.ts`)** — Runs on **Cloudflare Workers** (`pi-app`) using **TypeScript + Hono** with Web Crypto (`PBKDF2-SHA256`, `AES-256-GCM`, `HMAC-SHA256`, `TOTP`), `@simplewebauthn/server`, and `decimal.js`.
-3. **Database (`DB` binding)** — **Cloudflare D1** relational SQL database (`database/d1/migrations/0001..0013_*.sql`) storing monetary values in exact integer stroops (`1 Pi = 10,000,000 stroops`) with immutable `audit_logs` triggers and an isolated Preview binding (`pi-app-preview-db`).
+3. **Database (`DB` binding)** — **Cloudflare D1** relational SQL database (`database/d1/migrations/0001..0015_*.sql`) storing monetary values in exact integer stroops (`1 Pi = 10,000,000 stroops`) with immutable `audit_logs` triggers and an isolated Preview binding (`pi-app-preview-db`).
 4. **Edge Cache & Rate Limiting (`KV_STORE` binding, optional)** — **Cloudflare KV** for distributed edge rate limiting and 60s catalog/metrics caching (with clean in-isolate fallback when unbound).
 5. **Object Storage (`STORAGE_BUCKET` binding, optional)** — **Cloudflare R2** for `/downloads/PI-TRADE-CONNECT-COMPLETE.zip` and `/downloads/PI-TRADE-CONNECT-WOOCOMMERCE-PLUGIN.zip`.
 6. **Scheduled Maintenance (`[triggers] crons`)** — **Cloudflare Cron Triggers** (`*/15 * * * *`) expire stale `PENDING` payments, release expired `inventory_reservations` holds back to stock, purge expired sessions/WebAuthn challenges/reset tokens, and retry failed outbound webhooks.
