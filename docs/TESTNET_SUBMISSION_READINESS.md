@@ -20,11 +20,14 @@
 
 ---
 
-## 2. Schema Migrations (`0001..0012`)
-All 12 migrations exist in `database/d1/migrations/` (and local parity in `database/migrations/`), are forward-only and additive (safe on populated databases), and protect financial and auth integrity:
+## 2. Schema Migrations (`0001..0015`)
+All 15 Cloudflare D1 migrations exist in `database/d1/migrations/` and are forward-only/additive. Local Express SQLite uses its own numbered migration track in `database/migrations/` plus the shared seed runner; it is not a byte-for-byte copy of the D1 directory.
 - `0010_pi_oauth_and_recovery.sql`: Nullable `email`/`password_hash` for Pi OAuth buyers, non-negative `quantity_available` CHECK constraint, and crash-safe payment settlement tracking (`local_settlement_status`, `recovery_attempts`, `pi_completed_at`, `last_recovery_error`).
 - `0011_auth_2fa_recovery.sql`: Encrypted TOTP staging (`mfa_pending_secret`), step-replay prevention (`mfa_last_used_step`), single-use CSPRNG hashed recovery codes (`mfa_recovery_codes_json`), Pi link timestamp (`pi_linked_at`), and `password_reset_tokens` table with indexes.
 - `0012_blockchain_ledger_and_payouts.sql`: `sender_address`, `receiver_address`, `pi_direction` columns on `payments`, plus the non-custodial `seller_payouts` accrued settlement ledger (`UNPAID_LEDGER_ACCRUED` / `A2U_DISABLED_PENDING_ELIGIBILITY`).
+- `0013_commerce_cart_sync_lifecycle.sql`: Persistent carts, inventory reservations, merchant connectors, synchronization jobs, shipments, order timeline, and return-request support.
+- `0014_testnet_a2u_eligibility.sql`: Testnet-only A2U eligibility ledger with unique Pioneer/user safeguards; eligibility remains disabled by default and Mainnet payouts remain gated.
+- `0015_transactional_email_tokens.sql`: Hashed, expiring, single-use email-verification token storage.
 
 ---
 
