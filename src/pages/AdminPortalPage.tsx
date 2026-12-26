@@ -506,7 +506,18 @@ export function AdminDashboardPage({
       const res = await apiRequest<{
         user: { id: string; email: string | null; fullName: string };
         sessions: Array<{ id: string; ip_address: string | null; user_agent: string | null; created_at: string; expires_at: string }>;
-      }>(`/api/v1/admin/users/${encodeURIComponent(targetUser.id)}/sessions`);
+      }>(
+        `/api/v1/admin/users/${encodeURIComponent(targetUser.id)}/sessions`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            ...(stepUpMfaCode.trim() ? { mfaCode: stepUpMfaCode.trim() } : {}),
+            ...(stepUpPassword ? { reauthPassword: stepUpPassword } : {}),
+          }),
+        }
+      );
+      setStepUpMfaCode('');
+      setStepUpPassword('');
       setSessionReview({
         userId: targetUser.id,
         userLabel: targetUser.email || targetUser.full_name,
