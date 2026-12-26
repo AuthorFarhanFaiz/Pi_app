@@ -850,6 +850,50 @@ export function AdminDashboardPage({
                 </StatusText>
               </div>
 
+              {isSuperAdmin && (
+                <div className="rounded-lg border border-subtle bg-surface-alt p-3 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-semibold text-ink">Legacy KYB Reference Encryption</h3>
+                      <p className="text-xs text-ink-2">
+                        Encrypts existing business registry references in batches of 25. It does not verify personal identity.
+                      </p>
+                    </div>
+                    <StatusText tone={kybLegacyCount === 0 ? 'good' : 'warn'}>
+                      {kybLegacyCount === null ? 'Checking' : `${formatInteger(kybLegacyCount)} plaintext references`}
+                    </StatusText>
+                  </div>
+                  {kybLegacyCount !== null && kybLegacyCount > 0 && (
+                    <>
+                      <InputField
+                        label="Verified Cloudflare D1 Backup Reference"
+                        placeholder="Backup export filename or backup ID"
+                        value={kybBackupReference}
+                        onChange={(e) => setKybBackupReference(e.target.value)}
+                      />
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <InputField
+                          label="Fresh Super Admin 2FA Code"
+                          placeholder="6-digit code"
+                          value={stepUpMfaCode}
+                          onChange={(e) => setStepUpMfaCode(e.target.value)}
+                          className="font-mono"
+                        />
+                        <PasswordInput
+                          label="Or Re-enter Super Admin Password"
+                          placeholder="Account password"
+                          value={stepUpPassword}
+                          onChange={(e) => setStepUpPassword(e.target.value)}
+                        />
+                      </div>
+                      <Button type="button" onClick={() => void handleLegacyKybBackfill()} disabled={kybBackfillBusy}>
+                        {kybBackfillBusy ? 'Encrypting…' : 'Encrypt Next 25 References'}
+                      </Button>
+                    </>
+                  )}
+                </div>
+              )}
+
               {merchants.length === 0 ? (
                 <EmptyState
                   title="No merchants registered yet"
