@@ -40,3 +40,4 @@ Base path: `/api/v1`
 - `POST /api/v1/payments/reviews` — Submit verified buyer-owned purchase review.
 - `GET /api/v1/admin/overview`, `GET /api/v1/admin/audit-logs`, `PATCH /api/v1/admin/settings` — Admin KPIs, KYB queue, chain integrity check, and Super Admin step-up-gated settings.
 - `GET /api/v1/admin/users`, `PATCH /api/v1/admin/users/:id/role` — Super Admin step-up-gated user governance (`BUYER <-> ADMIN`) with automatic target session revocation.
+- `POST /api/v1/admin/users/:id/sessions` — Super Admin session-metadata inspection; requires fresh TOTP/password or recent verified WebAuthn step-up. Proof is sent in the CSRF-protected JSON body, never in the URL; response omits internal session identifiers and credentials.
