@@ -974,6 +974,7 @@ export function createAdminRoutes(
     const body = await c.req.json().catch(() => null);
     const parsed = z.object({
       reason: z.string().trim().min(8).max(300),
+      backupReference: z.string().trim().min(6).max(160),
       mfaCode: z.string().trim().min(6).max(12).optional(),
       reauthPassword: z.string().min(1).max(128).optional(),
       limit: z.number().int().min(1).max(25).default(25),
@@ -1001,7 +1002,7 @@ export function createAdminRoutes(
       entityType: 'merchant_verifications',
       entityId: 'legacy-reference-backfill',
       natureOfChange: 'Started encrypted-at-rest migration of legacy business verification references',
-      metadata: { requestedLimit: parsed.data.limit, selectedCount: rows.length, reason: parsed.data.reason },
+      metadata: { requestedLimit: parsed.data.limit, selectedCount: rows.length, reason: parsed.data.reason, backupReference: parsed.data.backupReference },
       ipAddress: getClientIp(c.req.raw.headers),
     });
 
@@ -1027,7 +1028,7 @@ export function createAdminRoutes(
       entityType: 'merchant_verifications',
       entityId: 'legacy-reference-backfill',
       natureOfChange: 'Completed a bounded encrypted-at-rest migration batch for legacy business verification references',
-      metadata: { migrated, remaining: Number(remaining?.count || 0), reason: parsed.data.reason },
+      metadata: { migrated, remaining: Number(remaining?.count || 0), reason: parsed.data.reason, backupReference: parsed.data.backupReference },
       ipAddress: getClientIp(c.req.raw.headers),
     });
 
