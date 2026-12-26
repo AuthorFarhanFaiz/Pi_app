@@ -539,6 +539,17 @@ describe('In-App Cart Checkout, Inventory Sync & Order Lifecycle / Returns (Work
       });
       expect(shipRes.status).toBe(200);
 
+      const deliveryEvidenceRes = await wFetch(`/api/v1/trust/orders/${alpineOrder.id}/evidence`, {
+        method: 'POST',
+        headers: m1Headers,
+        body: JSON.stringify({
+          evidenceType: 'DELIVERY_PROOF',
+          evidenceRef: 'https://evidence.example.com/delivery/DHL-PI-998877',
+          description: 'Test-only delivery proof attached by merchant.',
+        }),
+      });
+      expect(deliveryEvidenceRes.status).toBe(201);
+
       expect(
         (
           await wFetch(`/api/v1/merchants/orders/${alpineOrder.id}/lifecycle`, {
