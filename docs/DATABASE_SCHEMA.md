@@ -1,8 +1,8 @@
 # Database Schema
 
-Defined across `database/d1/migrations/0001..0012_*.sql` (and mirrored for local SQLite parity in `database/migrations/`) with `PRAGMA foreign_keys = ON` and SQLite WAL mode for local Express preview.
+The Cloudflare D1 schema is defined by `database/d1/migrations/0001..0015_*.sql`. Local Express SQLite uses its separately numbered migration track in `database/migrations/` plus `database/seeds/seed_reference_data.ts`; the two tracks are maintained for runtime parity, not as byte-identical copies. Local SQLite runs with `PRAGMA foreign_keys = ON` and WAL mode.
 
-## Migration History Summary (`0001`–`0012`)
+## D1 Migration History Summary (`0001`–`0015`)
 - `0001_initial_schema.sql`: Core users, merchants, stores, catalog, orders, payments, transactions, refunds, disputes, webhooks, sessions, and system settings.
 - `0002_transaction_notes.sql`: Payment memo/notes support (`payment_notes`).
 - `0003_favorites_and_recurring.sql`: Favorite wallets (`favorite_wallets`) and subscription billing (`subscriptions`, `invoices`).
@@ -18,6 +18,11 @@ Defined across `database/d1/migrations/0001..0012_*.sql` (and mirrored for local
 - `0010_pi_oauth_and_recovery.sql`: Nullable `email`/`password_hash` for Pi OAuth buyers, `inventory.quantity_available CHECK (quantity_available >= 0)` atomic oversell guard, and crash-safe payment settlement tracking (`local_settlement_status`, `recovery_attempts`, `pi_completed_at`, `last_recovery_error`).
 - `0011_auth_2fa_recovery.sql`: Encrypted TOTP setup staging (`mfa_pending_secret`), step-replay prevention (`mfa_last_used_step`), single-use SHA-256 recovery codes (`mfa_recovery_codes_json`), Pi account link timestamps (`pi_linked_at`), and `password_reset_tokens`.
 - `0012_blockchain_ledger_and_payouts.sql`: Additive blockchain address verification columns (`payments.sender_address`, `payments.receiver_address`, `payments.pi_direction`) and accrued seller settlement ledger (`seller_payouts` with unique `order_id`, `payment_id`, `idempotency_key`, `pi_a2u_payment_id`, `payout_txid`, `network_environment IN ('TESTNET', 'MAINNET')`, and explicit `A2U_DISABLED_PENDING_ELIGIBILITY` / `UNPAID_LEDGER_ACCRUED` non-custodial tracking).
+
+
+- `0013_commerce_cart_sync_lifecycle.sql`: Persistent shopping carts, cart items, atomic inventory reservations, merchant store connectors, synchronization jobs, shipment/timeline lifecycle, and return-request support.
+- `0014_testnet_a2u_eligibility.sql`: Isolated Testnet-only A2U eligibility ledger with unique Pioneer/user constraints and the eligibility gate defaulted off; no Mainnet payout enablement.
+- `0015_transactional_email_tokens.sql`: Hashed, expiring, single-use email-verification token table and lookup/expiry indexes.
 
 ## Monetary Storage Standard
 All financial values use `INTEGER` stroops (`1 Pi = 10,000,000 stroops`, 7 decimal places). Binary floating-point types (`REAL`, `FLOAT`, `DOUBLE`) are strictly prohibited for money.

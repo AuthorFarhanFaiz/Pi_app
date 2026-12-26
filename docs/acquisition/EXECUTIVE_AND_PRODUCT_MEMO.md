@@ -14,7 +14,7 @@
 ### Why This Asset Is Technically Complete & Acquisition-Ready
 - **Zero Server Maintenance Cost Base**: Edge Worker + D1 architecture runs cleanly inside Cloudflare's low-cost/free tier at pre-scale volumes (zero managed VPS/EC2/RDS overhead).
 - **Financial Precision & Security First**: All monetary amounts are calculated in exact integer stroops (`1 Pi = 10,000,000 stroops`) via `decimal.js`, backed by `CHECK (quantity_available >= 0)` atomic oversell rollbacks, `idx_transactions_payment_type_unique`, SHA-256 hash-chained `audit_logs`, AES-256-GCM MFA/webhook secret encryption, WebAuthn biometric passkeys, and CSRF + fail-closed secret verification.
-- **Verified Multi-Runtime Codebase**: `14` automated Vitest suites (`81` passing tests across unit, integration, security, Worker+D1, Express+SQLite, and E2E), TypeScript typecheck pass (`tsc --noEmit` + `tsc -p tsconfig.worker.json`), static secret scan (`0` findings), and `0` npm production dependency vulnerabilities.
+- **Verified Multi-Runtime Codebase**: `22` automated test files (`118` passing tests across unit, integration, security, Worker+D1, Express+SQLite, and E2E), TypeScript typecheck pass (`tsc --noEmit` + `tsc -p tsconfig.worker.json`), static secret scan (`0` findings), and `0` npm production dependency vulnerabilities.
 - **Extensible Ecosystem Connectors**: Includes a turnkey WordPress/WooCommerce gateway plugin (`integrations/woocommerce/`, HPOS & Checkout Blocks ready) plus TypeScript/Python integration SDK examples (`integrations/sdk/`).
 
 ---
@@ -39,7 +39,7 @@
 
 ### 3.1 Codebase & Authorship IP
 - **Repository**: `https://github.com/AuthorFarhanFaiz/Pi_app`
-- **Original Software Modules**: React 19 TypeScript frontend (`src/`), Hono Cloudflare Worker API (`apps/worker/`), Express local parity API (`apps/api/`), shared financial/security/AI libraries (`packages/*`), 12 versioned SQL/D1 migrations (`database/`), 14 Vitest test suites (`tests/`), WooCommerce PHP/JS plugin (`integrations/woocommerce/`), documentation suite (`docs/`), and brand/demo video pipeline (`deliverables/`).
+- **Original Software Modules**: React 19 TypeScript frontend (`src/`), Hono Cloudflare Worker API (`apps/worker/`), Express local parity API (`apps/api/`), shared financial/security/AI libraries (`packages/*`), 15 versioned Cloudflare D1 migrations (`database/d1/migrations/`) plus a separately maintained local SQLite migration track (`database/migrations/`), 22 Vitest test files (`tests/`), WooCommerce PHP/JS plugin (`integrations/woocommerce/`), documentation suite (`docs/`), and brand/demo video pipeline (`deliverables/`).
 - **License Governance**: Core software is original work under Apache License 2.0 (`LICENSE`), while the WordPress/WooCommerce plugin in `integrations/woocommerce/` is cleanly isolated under GNU GPL v3 (`integrations/woocommerce/LICENSE.txt`) as required by the WordPress ecosystem (see [Third-Party License Inventory](THIRD_PARTY_LICENSE_INVENTORY.md)).
 
 ### 3.2 Domain & Routing Assets (Status: Registered & Controlled by Seller — Transferable via Registrar EPP/Push)
@@ -56,7 +56,7 @@
 | Resource / Service | Current Tier / Binding | Estimated Monthly Cost (Current Scale) | Handover Method |
 |---|---|---|---|
 | **Cloudflare Workers & Static Assets** | `pi-app` (`wrangler.toml`) | **$0/mo** (Free tier) or **$5/mo** (Workers Paid plan for higher limits) | Re-deploy code from repo to Buyer's Cloudflare account |
-| **Cloudflare D1 Databases** | `pi-trade-connect-db` (Testnet), `pi-app-preview-db` (PR preview) | **$0/mo** (D1 free allowance: 5M reads/day, 100k writes/day, 5 GB) | Export D1 SQL snapshot (`wrangler d1 export`) or recreate fresh DB via `0001..0012` |
+| **Cloudflare D1 Databases** | `pi-trade-connect-db` (Testnet), `pi-app-preview-db` (PR preview) | **$0/mo** (D1 free allowance: 5M reads/day, 100k writes/day, 5 GB) | Export D1 SQL snapshot (`wrangler d1 export`) or recreate fresh DB via `0001..0015` |
 | **Cloudflare KV & R2 (Optional)** | Optional bindings (`KV_STORE`, `STORAGE_BUCKET`) | **$0/mo** (KV 100k reads/day free; R2 10 GB/mo free) | Buyer provisions optional bindings in their Cloudflare account |
 | **GitHub Repository** | `AuthorFarhanFaiz/Pi_app` | **$0/mo** (GitHub Free) | Repository transfer or ZIP handover |
 | **Custom Domain (`pi-trade-connect.site`)** | External DNS registrar | **~$10–$30/yr** renewal (varies by registrar) | Registrar domain push / EPP transfer |

@@ -7,7 +7,7 @@ This directory serves as the complete technical, legal, financial, and operation
 | **1** | **Executive Summary** | [`EXECUTIVE_AND_PRODUCT_MEMO.md`](EXECUTIVE_AND_PRODUCT_MEMO.md) (Section 1) — **COMPLETE** |
 | **2** | **Product Overview** | [`EXECUTIVE_AND_PRODUCT_MEMO.md`](EXECUTIVE_AND_PRODUCT_MEMO.md) (Section 2) & [`README.md`](../../README.md) — **COMPLETE** |
 | **3** | **Architecture Documentation** | [`docs/ARCHITECTURE.md`](../ARCHITECTURE.md) & [`docs/TRADE_CONNECT_AI_ARCHITECTURE.md`](../TRADE_CONNECT_AI_ARCHITECTURE.md) — **COMPLETE** |
-| **4** | **Database Schema Documentation** | [`docs/DATABASE_SCHEMA.md`](../DATABASE_SCHEMA.md) & `database/d1/migrations/0001..0012_*.sql` — **COMPLETE** |
+| **4** | **Database Schema Documentation** | [`docs/DATABASE_SCHEMA.md`](../DATABASE_SCHEMA.md) & `database/d1/migrations/0001..0015_*.sql` — **COMPLETE** |
 | **5** | **Feature Inventory** | [`docs/FEATURE_INVENTORY.md`](../FEATURE_INVENTORY.md) — **COMPLETE** |
 | **6** | **Security Audit Report** | [`SECURITY_AUDIT.md`](../../SECURITY_AUDIT.md), [`SECURITY.md`](../../SECURITY.md), & [`walkthrough.md`](../../walkthrough.md) — **COMPLETE** |
 | **7** | **Test Report** | [`docs/TESTING.md`](../TESTING.md), [`AUTHENTICATION_TEST_REPORT.md`](../../AUTHENTICATION_TEST_REPORT.md), [`PI_PAYMENT_TEST_REPORT.md`](../../PI_PAYMENT_TEST_REPORT.md), & [`TESTNET_COMPLETION_REPORT.md`](../../TESTNET_COMPLETION_REPORT.md) — **COMPLETE** |
