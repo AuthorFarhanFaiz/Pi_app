@@ -91,6 +91,17 @@ describe('End-to-End Merchant Onboarding -> Buyer Purchase -> Commission Ledger'
     expect(storedKybReference.document_reference).toMatch(/^v1\./);
     expect(storedKybReference.document_reference).not.toContain('US-DE-9928172');
 
+    const adminOverviewRes = await fetch(`${baseUrl}/api/v1/admin/overview`, {
+      headers: { Cookie: adminCookie },
+    });
+    expect(adminOverviewRes.status).toBe(200);
+    const adminOverview = (await adminOverviewRes.json()) as {
+      merchants: Array<{ id: string; latest_kyb_doc: string | null }>;
+    };
+    const reviewedMerchant = adminOverview.merchants.find((m) => m.id === merchRegBody.user.merchantId);
+    expect(reviewedMerchant?.latest_kyb_doc).toBe('Encrypted reference on file');
+    expect(JSON.stringify(adminOverview)).not.toContain('US-DE-9928172');
+
     const approveKyb = await fetch(`${baseUrl}/api/v1/admin/merchants/${merchRegBody.user.merchantId}/review`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: adminCookie, 'X-CSRF-Token': adminCsrf },
