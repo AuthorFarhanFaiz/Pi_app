@@ -19,7 +19,6 @@ export interface CloudflarePiPayment {
   amount: number;
   memo: string;
   metadata: Record<string, unknown>;
-  recipient?: string;
   from_address?: string;
   to_address?: string;
   direction: 'app_to_user' | 'user_to_app';
@@ -116,7 +115,7 @@ export class CloudflarePiA2u {
     ) {
       throw new Error('Refusing to submit a non-Testnet or non-A2U payment.');
     }
-    if (!payment.recipient) throw new Error('Pi Platform response is missing the recipient wallet address.');
+    if (!payment.to_address) throw new Error('Pi Platform response is missing the recipient wallet address.');
 
     // Always reload the source account immediately before constructing a transaction.
     const account = await this.horizon.loadAccount(this.keypair.publicKey());
@@ -131,7 +130,7 @@ export class CloudflarePiA2u {
     })
       .addOperation(
         Operation.payment({
-          destination: payment.recipient,
+          destination: payment.to_address,
           asset: Asset.native(),
           amount: payment.amount.toString(),
         })
