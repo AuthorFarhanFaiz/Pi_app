@@ -74,6 +74,20 @@ describe('Cloudflare Pi Testnet A2U adapter', () => {
     });
   });
 
+  it('uses the official incomplete server payments endpoint and response envelope', async () => {
+    const seed = Keypair.random().secret();
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ incomplete_server_payments: [] }), { status: 200 })
+    );
+    const executor = new CloudflarePiA2u({ apiKey: 'test-api-key', walletPrivateSeed: seed }, fetcher);
+
+    await expect(executor.getIncompleteServerPayments()).resolves.toEqual([]);
+    expect(fetcher).toHaveBeenCalledOnce();
+    const [url, init] = fetcher.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('https://api.minepi.com/v2/payments/incomplete_server_payments');
+    expect(init.method).toBeUndefined();
+  });
+
   it('keeps the Testnet signing seed out of Mainnet runtime config', () => {
     const seed = Keypair.random().secret();
     const mainnet = loadWorkerConfig({
