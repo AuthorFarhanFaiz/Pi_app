@@ -770,10 +770,23 @@ export async function buildConfigDiagnostics(
     }
   }
 
-  const testnetA2uExecutorConfigured = Boolean(config.piA2uNodeServiceUrl && config.piA2uNodeServiceSecret);
-  if (publicCfg.piNetworkMode === 'mainnet' && (strVal(env.PI_A2U_NODE_SERVICE_URL) || strVal(env.PI_A2U_NODE_SERVICE_SECRET))) {
-    errors.push('ISOLATION BREACH: Testnet A2U Node executor settings must never be set in Mainnet.');
+  const testnetA2uExecutorConfigured = Boolean(
+    (publicCfg.piNetworkMode === 'testnet_live' && config.piApiKey && config.piA2uWalletPrivateSeed) ||
+      (config.piA2uNodeServiceUrl && config.piA2uNodeServiceSecret)
+  );
+  if (
+    publicCfg.piNetworkMode === 'mainnet' &&
+    (strVal(env.PI_A2U_NODE_SERVICE_URL) || strVal(env.PI_A2U_NODE_SERVICE_SECRET) || strVal(env.PI_TESTNET_WALLET_PRIVATE_SEED))
+  ) {
+    errors.push('ISOLATION BREACH: Testnet A2U executor settings and wallet seed must never be set in Mainnet.');
   }
+  checkSecretVar(
+    'PI_TESTNET_WALLET_PRIVATE_SEED',
+    env.PI_TESTNET_WALLET_PRIVATE_SEED,
+    'Pi Network',
+    false,
+    'Testnet-only Stellar signing seed. Never configure this secret in the Mainnet Worker.'
+  );
 
   const mainnetCommercialReady =
     publicCfg.piNetworkMode === 'mainnet' &&
