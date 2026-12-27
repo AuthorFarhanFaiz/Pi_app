@@ -1,5 +1,6 @@
 import { Keypair } from '@stellar/stellar-sdk';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { loadWorkerConfig } from '../../apps/worker/src/config.ts';
 import { CloudflarePiA2u } from '../../apps/worker/src/pi-a2u-cloudflare.ts';
 
 describe('Cloudflare Pi Testnet A2U adapter', () => {
@@ -25,6 +26,67 @@ describe('Cloudflare Pi Testnet A2U adapter', () => {
         piApiBaseUrl: 'https://attacker.example',
       })
     ).toThrow('Cloudflare A2U adapter only permits the official Pi Platform API host.');
+  });
+
+  it('wraps A2U creation data in the official payment request envelope', async () => {
+    const seed = Keypair.random().secret();
+    const dto = {
+      identifier: 'test-payment-identifier',
+      user_uid: 'verified-pi-uid',
+      amount: 0.01,
+      memo: 'Testnet eligibility',
+      metadata: { purpose: 'test' },
+      from_address: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF',
+      to_address: 'GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB',
+      direction: 'app_to_user',
+      network: 'Pi Testnet',
+      status: {
+        developer_approved: true,
+        transaction_verified: false,
+        developer_completed: false,
+        cancelled: false,
+        user_cancelled: false,
+      },
+      transaction: null,
+    };
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify(dto), { status: 201 }));
+    const executor = new CloudflarePiA2u({ apiKey: 'test-api-key', walletPrivateSeed: seed }, fetcher);
+
+    const payment = await executor.createPayment({
+      amount: 0.01,
+      memo: 'Testnet eligibility',
+      metadata: { purpose: 'test' },
+      uid: 'verified-pi-uid',
+    });
+
+    expect(payment.identifier).toBe(dto.identifier);
+    expect(fetcher).toHaveBeenCalledOnce();
+    const [url, init] = fetcher.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('https://api.minepi.com/v2/payments');
+    expect((init.headers as Record<string, string>).Authorization).toBe('Key test-api-key');
+    expect(JSON.parse(String(init.body))).toEqual({
+      payment: {
+        amount: 0.01,
+        memo: 'Testnet eligibility',
+        metadata: { purpose: 'test' },
+        uid: 'verified-pi-uid',
+      },
+    });
+  });
+
+  it('keeps the Testnet signing seed out of Mainnet runtime config', () => {
+    const seed = Keypair.random().secret();
+    const mainnet = loadWorkerConfig({
+      PI_NETWORK_MODE: 'mainnet',
+      PI_TESTNET_WALLET_PRIVATE_SEED: seed,
+    });
+    const testnet = loadWorkerConfig({
+      PI_NETWORK_MODE: 'testnet_live',
+      PI_TESTNET_WALLET_PRIVATE_SEED: seed,
+    });
+
+    expect(mainnet.piA2uWalletPrivateSeed).toBe('');
+    expect(testnet.piA2uWalletPrivateSeed).toBe(seed);
   });
 
   it('accepts the official Pi API host with a valid Stellar seed', () => {
