@@ -316,9 +316,22 @@ async function callNodeA2uExecutor<T>(
       }
       case '/submit': {
         if (!db) throw new WorkerA2uError('A2U_SEQUENCE_LOCK_UNAVAILABLE', 503, 'D1 is required to serialize Testnet A2U submissions.');
-        const payoutId = await findNativeA2uPayoutId(db, paymentId);
-        await acquireNativeA2uLease(db, payoutId);
-        return { txid: await executor.submitPayment(paymentId) } as T;
+        const payout = await db.prepare(
+          'SELECT id, recipient_pi_uid, amount_stroops, recipient_wallet_address FROM testnet_a2u_payouts WHERE pi_a2u_payment_id = ?'
+        ).bind(paymentId).first<{
+          id: string; recipient_pi_uid: string; amount_stroops: number; recipient_wallet_address: string | null;
+        }>();
+        if (!payout?.id) {
+          throw new WorkerA2uError('A2U_LOCAL_PAYOUT_NOT_FOUND', 404, 'No local Testnet payout is linked to this Pi payment.');
+        }
+        await acquireNativeA2uLease(db, payout.id);
+        return {
+          txid: await executor.submitPayment(paymentId, {
+            uid: payout.recipient_pi_uid,
+            amount: Number(stroopsToPi(payout.amount_stroops)),
+            walletAddress: payout.recipient_wallet_address,
+          }),
+        } as T;
       }
       case '/complete': {
         const dto = await executor.completePayment(paymentId, String(payload.txid || ''));
