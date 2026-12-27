@@ -3,7 +3,6 @@ import {
   Horizon,
   Keypair,
   Memo,
-  Networks,
   Operation,
   TransactionBuilder,
 } from '@stellar/stellar-sdk';
