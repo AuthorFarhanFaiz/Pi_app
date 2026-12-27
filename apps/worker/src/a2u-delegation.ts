@@ -249,7 +249,8 @@ async function callNodeA2uExecutor<T>(
   effectiveMode: PiNetworkMode,
   endpointPath: '/create' | '/submit' | '/complete' | '/cancel' | '/payment' | '/incomplete',
   payload: Record<string, unknown>,
-  a2uFetch: typeof fetch = globalThis.fetch
+  a2uFetch: typeof fetch = globalThis.fetch,
+  db?: D1Database
 ): Promise<T> {
   if (effectiveMode === 'testnet_live' && cfg.piA2uWalletPrivateSeed && cfg.piApiKey) {
     const executor = new CloudflarePiA2u({
@@ -265,8 +266,30 @@ async function callNodeA2uExecutor<T>(
         });
         return { piPaymentId: payment.identifier, dto: payment } as T;
       }
-      case '/submit':
-        return { txid: await executor.submitPayment(paymentId) } as T;
+      case '/submit': {
+        if (!db) throw new WorkerA2uError('A2U_SEQUENCE_LOCK_UNAVAILABLE', 503, 'D1 is required to serialize Testnet A2U submissions.');
+        const lockKey = 'pi_testnet_a2u_submission_lock';
+        const now = Math.floor(Date.now() / 1000);
+        const lockValue = `${now + 180}:${generateId()}`;
+        try {
+          await db.prepare("INSERT OR IGNORE INTO system_settings (key, value) VALUES (?, '0')").bind(lockKey).run();
+          const acquired = await db.prepare(
+            'UPDATE system_settings SET value = ? WHERE key = ? AND CAST(value AS INTEGER) < ?'
+          ).bind(lockValue, lockKey, now).run();
+          if (Number(acquired.meta?.changes || 0) !== 1) {
+            throw new WorkerA2uError('A2U_SEQUENCE_BUSY', 409, 'Another Testnet A2U submission is in progress; retry shortly.');
+          }
+          try {
+            return { txid: await executor.submitPayment(paymentId) } as T;
+          } finally {
+            await db.prepare('UPDATE system_settings SET value = ? WHERE key = ? AND value = ?')
+              .bind('0', lockKey, lockValue).run();
+          }
+        } catch (error) {
+          if (error instanceof WorkerA2uError) throw error;
+          throw new WorkerA2uError('A2U_SEQUENCE_LOCK_FAILED', 503, 'Unable to acquire or release the Testnet A2U sequence lock.');
+        }
+      }
       case '/complete':
         return { dto: await executor.completePayment(paymentId, String(payload.txid || '')) } as T;
       case '/payment':
@@ -512,7 +535,8 @@ async function submitAndCompleteWorkerPayout(
         effectiveMode,
         '/submit',
         { piPaymentId: opts.piPaymentId },
-        a2uFetch
+        a2uFetch,
+      db
       );
       txid = submitRes.txid;
       if (!txid || typeof txid !== 'string' || txid.length < 16) {
@@ -553,7 +577,8 @@ async function submitAndCompleteWorkerPayout(
       effectiveMode,
       '/complete',
       { piPaymentId: opts.piPaymentId, txid },
-      a2uFetch
+      a2uFetch,
+      db
     );
     completedDto = compRes.dto;
     assertWorkerTestnetA2uDto(completedDto, {
@@ -861,7 +886,8 @@ export async function executeWorkerTestnetA2uPayout(
         metadata: metadataObj,
         uid: recipientPiUid,
       },
-      a2uFetch
+      a2uFetch,
+      db
     );
     if (!createRes.piPaymentId) {
       throw new Error('Node executor createPayment did not return piPaymentId.');
@@ -1002,7 +1028,8 @@ export async function recoverWorkerTestnetA2uPayout(
     effectiveMode,
     '/payment',
     { piPaymentId: row.pi_a2u_payment_id },
-    a2uFetch
+    a2uFetch,
+      db
   );
 
   if (remoteDto.network !== 'Pi Testnet') {
@@ -1090,7 +1117,8 @@ export async function recoverWorkerTestnetA2uPayout(
       recipientPiUid: row.recipient_pi_uid,
       amountStroops: row.amount_stroops,
     },
-    a2uFetch
+    a2uFetch,
+      db
   );
 
   return {
@@ -1134,7 +1162,8 @@ export async function cancelWorkerTestnetA2uPayout(
       effectiveMode,
       '/payment',
       { piPaymentId: row.pi_a2u_payment_id },
-      a2uFetch
+      a2uFetch,
+      db
     );
     if (remoteDto.network !== 'Pi Testnet') {
       throw new WorkerA2uError('MAINNET_A2U_FORBIDDEN', 403, 'Refusing to cancel non-Testnet payment.');
@@ -1158,7 +1187,8 @@ export async function cancelWorkerTestnetA2uPayout(
       effectiveMode,
       '/cancel',
       { piPaymentId: row.pi_a2u_payment_id },
-      a2uFetch
+      a2uFetch,
+      db
     );
   }
 
@@ -1204,7 +1234,8 @@ export async function inspectWorkerIncompleteA2uPayments(
     effectiveMode,
     '/incomplete',
     {},
-    a2uFetch
+    a2uFetch,
+      db
   );
 
   const list = Array.isArray(res.incompletePayments) ? res.incompletePayments : [];
