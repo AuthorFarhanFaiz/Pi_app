@@ -21,6 +21,7 @@ export interface CloudflarePiPayment {
   metadata: Record<string, unknown>;
   from_address?: string;
   to_address?: string;
+  recipient?: string;
   direction: 'app_to_user' | 'user_to_app';
   network: string;
   status: {
@@ -96,11 +97,19 @@ export class CloudflarePiA2u {
       body: JSON.stringify({ payment: input }),
     });
     this.assertPayment(payment, input.uid, input.amount);
+    payment.to_address = payment.to_address || payment.recipient;
+    if (!payment.to_address) {
+      throw new Error('Pi Platform A2U creation response did not include a recipient wallet address.');
+    }
     return payment;
   }
 
   async getPayment(paymentId: string): Promise<CloudflarePiPayment> {
-    return this.piRequest<CloudflarePiPayment>(`/v2/payments/${encodeURIComponent(paymentId)}`);
+    const payment = await this.piRequest<CloudflarePiPayment>(
+      `/v2/payments/${encodeURIComponent(paymentId)}`
+    );
+    payment.to_address = payment.to_address || payment.recipient;
+    return payment;
   }
 
   async submitPayment(
