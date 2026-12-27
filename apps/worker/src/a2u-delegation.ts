@@ -244,6 +244,37 @@ function assertWorkerExecutorConfigured(
   };
 }
 
+const NATIVE_A2U_LOCK_KEY = 'pi_testnet_a2u_submission_lock';
+
+async function acquireNativeA2uLease(db: D1Database, payoutId: string): Promise<string> {
+  const now = Math.floor(Date.now() / 1000);
+  const leaseValue = `${now + 180}:${payoutId}`;
+  await db.prepare("INSERT OR IGNORE INTO system_settings (key, value) VALUES (?, '0')").bind(NATIVE_A2U_LOCK_KEY).run();
+  const result = await db.prepare(
+    "UPDATE system_settings SET value = ? WHERE key = ? AND (CAST(value AS INTEGER) < ? OR substr(value, instr(value, ':') + 1) = ?)"
+  ).bind(leaseValue, NATIVE_A2U_LOCK_KEY, now, payoutId).run();
+  if (Number(result.meta?.changes || 0) !== 1) {
+    throw new WorkerA2uError('A2U_SEQUENCE_BUSY', 409, 'Another Testnet A2U payment is still in progress; recover or cancel it before starting another.');
+  }
+  return leaseValue;
+}
+
+async function releaseNativeA2uLease(db: D1Database, payoutId: string): Promise<void> {
+  await db.prepare(
+    "UPDATE system_settings SET value = '0' WHERE key = ? AND substr(value, instr(value, ':') + 1) = ?"
+  ).bind(NATIVE_A2U_LOCK_KEY, payoutId).run();
+}
+
+async function findNativeA2uPayoutId(db: D1Database, paymentId: string): Promise<string> {
+  const row = await db.prepare(
+    'SELECT id FROM testnet_a2u_payouts WHERE pi_a2u_payment_id = ?'
+  ).bind(paymentId).first<{ id: string }>();
+  if (!row?.id) {
+    throw new WorkerA2uError('A2U_LOCAL_PAYOUT_NOT_FOUND', 404, 'No local Testnet payout is linked to this Pi payment.');
+  }
+  return row.id;
+}
+
 async function callNodeA2uExecutor<T>(
   cfg: WorkerRuntimeConfig,
   effectiveMode: PiNetworkMode,
@@ -261,41 +292,49 @@ async function callNodeA2uExecutor<T>(
     const paymentId = typeof payload.piPaymentId === 'string' ? payload.piPaymentId : '';
     switch (endpointPath) {
       case '/create': {
-        const payment = await executor.createPayment(payload as {
-          amount: number; memo: string; metadata: Record<string, unknown>; uid: string;
-        });
-        return { piPaymentId: payment.identifier, dto: payment } as T;
+        if (!db) throw new WorkerA2uError('A2U_SEQUENCE_LOCK_UNAVAILABLE', 503, 'D1 is required to serialize Testnet A2U payments.');
+        const metadata = payload.metadata as Record<string, unknown> | undefined;
+        const payoutId = typeof metadata?.localPayoutId === 'string' ? metadata.localPayoutId : '';
+        if (!payoutId) throw new WorkerA2uError('A2U_LOCAL_PAYOUT_ID_REQUIRED', 400, 'A local payout identifier is required.');
+        await acquireNativeA2uLease(db, payoutId);
+        try {
+          const incomplete = await executor.getIncompleteServerPayments();
+          if (incomplete.some((payment) => payment.network === 'Pi Testnet' && payment.direction === 'app_to_user')) {
+            throw new WorkerA2uError('PI_A2U_INCOMPLETE_PAYMENT_EXISTS', 409, 'Pi Platform already has an incomplete A2U payment; recover or cancel it before creating another.');
+          }
+          const payment = await executor.createPayment(payload as {
+            amount: number; memo: string; metadata: Record<string, unknown>; uid: string;
+          });
+          return { piPaymentId: payment.identifier, dto: payment } as T;
+        } catch (error) {
+          await releaseNativeA2uLease(db, payoutId).catch(() => undefined);
+          throw error;
+        }
       }
       case '/submit': {
         if (!db) throw new WorkerA2uError('A2U_SEQUENCE_LOCK_UNAVAILABLE', 503, 'D1 is required to serialize Testnet A2U submissions.');
-        const lockKey = 'pi_testnet_a2u_submission_lock';
-        const now = Math.floor(Date.now() / 1000);
-        const lockValue = `${now + 180}:${generateId()}`;
-        try {
-          await db.prepare("INSERT OR IGNORE INTO system_settings (key, value) VALUES (?, '0')").bind(lockKey).run();
-          const acquired = await db.prepare(
-            'UPDATE system_settings SET value = ? WHERE key = ? AND CAST(value AS INTEGER) < ?'
-          ).bind(lockValue, lockKey, now).run();
-          if (Number(acquired.meta?.changes || 0) !== 1) {
-            throw new WorkerA2uError('A2U_SEQUENCE_BUSY', 409, 'Another Testnet A2U submission is in progress; retry shortly.');
-          }
-          try {
-            return { txid: await executor.submitPayment(paymentId) } as T;
-          } finally {
-            await db.prepare('UPDATE system_settings SET value = ? WHERE key = ? AND value = ?')
-              .bind('0', lockKey, lockValue).run();
-          }
-        } catch (error) {
-          if (error instanceof WorkerA2uError) throw error;
-          throw new WorkerA2uError('A2U_SEQUENCE_LOCK_FAILED', 503, 'Unable to acquire or release the Testnet A2U sequence lock.');
-        }
+        const payoutId = await findNativeA2uPayoutId(db, paymentId);
+        await acquireNativeA2uLease(db, payoutId);
+        return { txid: await executor.submitPayment(paymentId) } as T;
       }
-      case '/complete':
-        return { dto: await executor.completePayment(paymentId, String(payload.txid || '')) } as T;
+      case '/complete': {
+        const dto = await executor.completePayment(paymentId, String(payload.txid || ''));
+        if (db) {
+          const payoutId = await findNativeA2uPayoutId(db, paymentId);
+          await releaseNativeA2uLease(db, payoutId);
+        }
+        return { dto } as T;
+      }
       case '/payment':
         return { dto: await executor.getPayment(paymentId) } as T;
-      case '/cancel':
-        return { dto: await executor.cancelPayment(paymentId) } as T;
+      case '/cancel': {
+        const dto = await executor.cancelPayment(paymentId);
+        if (db) {
+          const payoutId = await findNativeA2uPayoutId(db, paymentId);
+          await releaseNativeA2uLease(db, payoutId);
+        }
+        return { dto } as T;
+      }
       case '/incomplete':
         return { incompletePayments: await executor.getIncompleteServerPayments() } as T;
     }
