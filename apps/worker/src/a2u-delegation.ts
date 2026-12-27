@@ -385,8 +385,13 @@ export async function getWorkerTestnetA2uStatus(
   }
 
   const piApiKeyConfigured = Boolean(cfg.piApiKey);
+  const testnetWalletSeedConfigured = !mainnetBlocked && Boolean(cfg.piA2uWalletPrivateSeed);
   const testnetA2uExecutorConfigured =
-    !mainnetBlocked && Boolean(cfg.piA2uNodeServiceUrl && cfg.piA2uNodeServiceSecret);
+    !mainnetBlocked &&
+    Boolean(
+      (effectiveMode === 'testnet_live' && cfg.piApiKey && cfg.piA2uWalletPrivateSeed) ||
+        (cfg.piA2uNodeServiceUrl && cfg.piA2uNodeServiceSecret)
+    );
   const uniqueWalletCount = Math.max(
     eligibilityCompletedUids.size,
     eligibilityCompletedWallets.size
@@ -398,7 +403,7 @@ export async function getWorkerTestnetA2uStatus(
     testnetA2uEligibilityEnabled,
     custodialA2uPayoutsEnabled,
     piApiKeyConfigured,
-    testnetWalletSeedConfigured: false,
+    testnetWalletSeedConfigured,
     testnetA2uExecutorConfigured,
     nodeSdkRuntimeAvailable: false,
     readyForExecution:
