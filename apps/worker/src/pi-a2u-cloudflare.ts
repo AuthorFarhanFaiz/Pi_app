@@ -92,7 +92,7 @@ export class CloudflarePiA2u {
     if (!input.uid.trim()) throw new Error('Recipient Pi UID is required.');
     const payment = await this.piRequest<CloudflarePiPayment>('/v2/payments', {
       method: 'POST',
-      body: JSON.stringify(input),
+      body: JSON.stringify({ payment: input }),
     });
     this.assertPayment(payment, input.uid, input.amount);
     return payment;
@@ -166,7 +166,13 @@ export class CloudflarePiA2u {
   }
 
   async getIncompleteServerPayments(): Promise<CloudflarePiPayment[]> {
-    return this.piRequest<CloudflarePiPayment[]>('/v2/payments/incomplete');
+    const response = await this.piRequest<{ incomplete_server_payments: CloudflarePiPayment[] }>(
+      '/v2/payments/incomplete_server_payments'
+    );
+    if (!Array.isArray(response?.incomplete_server_payments)) {
+      throw new Error('Pi Platform returned an invalid incomplete server payments response.');
+    }
+    return response.incomplete_server_payments;
   }
 
   private assertPayment(
