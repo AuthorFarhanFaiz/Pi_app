@@ -107,7 +107,13 @@ export class CloudflarePiA2u {
   async submitPayment(paymentId: string): Promise<string> {
     const payment = await this.getPayment(paymentId);
     this.assertPayment(payment, payment.user_uid, payment.amount);
-    if (payment.network !== PI_TESTNET_LABEL || payment.direction !== 'app_to_user') {
+    // Reuse a transaction already recorded by Pi during recovery; never spend a second sequence.
+    if (payment.transaction?.txid) return payment.transaction.txid;
+    if (
+      payment.network !== PI_TESTNET_LABEL ||
+      payment.direction !== 'app_to_user' ||
+      !payment.status?.developer_approved
+    ) {
       throw new Error('Refusing to submit a non-Testnet or non-A2U payment.');
     }
     if (!payment.recipient) throw new Error('Pi Platform response is missing the recipient wallet address.');
