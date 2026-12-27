@@ -49,7 +49,7 @@ describe('Cloudflare Pi Testnet A2U adapter', () => {
       memo: 'Testnet eligibility',
       metadata: { purpose: 'test' },
       from_address: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF',
-      to_address: 'GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB',
+      recipient: 'GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB',
       direction: 'app_to_user',
       network: 'Pi Testnet',
       status: {
@@ -72,6 +72,7 @@ describe('Cloudflare Pi Testnet A2U adapter', () => {
     });
 
     expect(payment.identifier).toBe(dto.identifier);
+    expect(payment.to_address).toBe(dto.recipient);
     expect(fetcher).toHaveBeenCalledOnce();
     const [url, init] = fetcher.mock.calls[0] as [string, RequestInit];
     expect(url).toBe('https://api.minepi.com/v2/payments');
