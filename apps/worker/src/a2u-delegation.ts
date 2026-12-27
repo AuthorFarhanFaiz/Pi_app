@@ -1,5 +1,6 @@
 import type { PaymentDTO } from 'pi-backend/dist/types.js';
 import { stroopsToPi } from '../../../packages/payment-core/src/decimal-money.ts';
+import { CloudflarePiA2u } from './pi-a2u-cloudflare.ts';
 import {
   resolveEffectivePiMode,
   type PiNetworkMode,
@@ -250,6 +251,33 @@ async function callNodeA2uExecutor<T>(
   payload: Record<string, unknown>,
   a2uFetch: typeof fetch = globalThis.fetch
 ): Promise<T> {
+  if (effectiveMode === 'testnet_live' && cfg.piA2uWalletPrivateSeed && cfg.piApiKey) {
+    const executor = new CloudflarePiA2u({
+      apiKey: cfg.piApiKey,
+      walletPrivateSeed: cfg.piA2uWalletPrivateSeed,
+      piApiBaseUrl: cfg.piApiBaseUrl,
+    });
+    const paymentId = typeof payload.piPaymentId === 'string' ? payload.piPaymentId : '';
+    switch (endpointPath) {
+      case '/create': {
+        const payment = await executor.createPayment(payload as {
+          amount: number; memo: string; metadata: Record<string, unknown>; uid: string;
+        });
+        return { piPaymentId: payment.identifier, dto: payment } as T;
+      }
+      case '/submit':
+        return { txid: await executor.submitPayment(paymentId) } as T;
+      case '/complete':
+        return { dto: await executor.completePayment(paymentId, String(payload.txid || '')) } as T;
+      case '/payment':
+        return { dto: await executor.getPayment(paymentId) } as T;
+      case '/cancel':
+        return { dto: await executor.cancelPayment(paymentId) } as T;
+      case '/incomplete':
+        return { incompletePayments: await executor.getIncompleteServerPayments() } as T;
+    }
+  }
+
   const { serviceUrl, serviceSecret } = assertWorkerExecutorConfigured(cfg, effectiveMode);
   const rawBody = JSON.stringify(payload);
   const ts = Math.floor(Date.now() / 1000);
