@@ -1157,8 +1157,7 @@ export async function recoverWorkerTestnetA2uPayout(
       recipientPiUid: row.recipient_pi_uid,
       amountStroops: row.amount_stroops,
     },
-    a2uFetch,
-      db
+    a2uFetch
   );
 
   return {
