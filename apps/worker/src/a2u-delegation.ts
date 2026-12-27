@@ -408,7 +408,8 @@ export async function getWorkerTestnetA2uStatus(
   }
 
   const piApiKeyConfigured = Boolean(cfg.piApiKey);
-  const testnetWalletSeedConfigured = !mainnetBlocked && Boolean(cfg.piA2uWalletPrivateSeed);
+  const testnetWalletSeedConfigured =
+    !mainnetBlocked && effectiveMode === 'testnet_live' && Boolean(cfg.piA2uWalletPrivateSeed);
   const testnetA2uExecutorConfigured =
     !mainnetBlocked &&
     Boolean(
