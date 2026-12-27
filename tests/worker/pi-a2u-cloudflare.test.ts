@@ -28,6 +28,18 @@ describe('Cloudflare Pi Testnet A2U adapter', () => {
     ).toThrow('Cloudflare A2U adapter only permits the official Pi Platform API host.');
   });
 
+  it('accepts the configured official Pi API base including its /v2 suffix', () => {
+    const seed = Keypair.random().secret();
+    expect(
+      () =>
+        new CloudflarePiA2u({
+          apiKey: 'test-api-key',
+          walletPrivateSeed: seed,
+          piApiBaseUrl: 'https://api.minepi.com/v2',
+        })
+    ).not.toThrow();
+  });
+
   it('wraps A2U creation data in the official payment request envelope', async () => {
     const seed = Keypair.random().secret();
     const dto = {
