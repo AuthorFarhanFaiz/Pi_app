@@ -61,7 +61,7 @@
     "vitest": "^5.1.1",
     "wrangler": "^4.166.0",
     "zod": "^4.6.7",
-    "@stellar/stellar-sdk": "^14.5.0"
+    "@stellar/stellar-sdk": "^17.5.0"
   },
   "devDependencies": {
     "@types/node": "^22.14.0",
