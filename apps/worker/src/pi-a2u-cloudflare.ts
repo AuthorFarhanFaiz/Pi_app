@@ -133,10 +133,10 @@ export class CloudflarePiA2u {
 
     transaction.sign(this.keypair);
     const result = await this.horizon.submitTransaction(transaction);
-    if (!result.id || typeof result.id !== 'string') {
-      throw new Error('Pi Testnet Horizon returned no transaction identifier.');
+    if (!result.hash || typeof result.hash !== 'string') {
+      throw new Error('Pi Testnet Horizon returned no transaction hash.');
     }
-    return result.id;
+    return result.hash;
   }
 
   async completePayment(paymentId: string, txid: string): Promise<CloudflarePiPayment> {
