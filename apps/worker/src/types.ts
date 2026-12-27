@@ -45,6 +45,7 @@ export interface WorkerEnv {
   PI_API_KEY?: string;
   PI_OAUTH_CLIENT_ID?: string;
   PI_A2U_NODE_SERVICE_SECRET?: string;
+  PI_TESTNET_WALLET_PRIVATE_SEED?: string;
   GEMINI_API_KEY?: string;
   AI_API_KEY?: string;
   RESEND_API_KEY?: string;
