@@ -43,7 +43,7 @@ function assertTestnetConfig(config: CloudflarePiA2uConfig): void {
     throw new Error('PI_TESTNET_WALLET_PRIVATE_SEED must be a valid Stellar secret seed.');
   }
   const base = (config.piApiBaseUrl || 'https://api.minepi.com').replace(/\/+$/, '');
-  if (base !== 'https://api.minepi.com') {
+  if (base !== 'https://api.minepi.com' && base !== 'https://api.minepi.com/v2') {
     throw new Error('Cloudflare A2U adapter only permits the official Pi Platform API host.');
   }
 }
@@ -56,7 +56,7 @@ export class CloudflarePiA2u {
 
   constructor(private readonly config: CloudflarePiA2uConfig, fetcher: typeof fetch = globalThis.fetch) {
     assertTestnetConfig(config);
-    this.apiBaseUrl = (config.piApiBaseUrl || 'https://api.minepi.com').replace(/\/+$/, '');
+    this.apiBaseUrl = (config.piApiBaseUrl || 'https://api.minepi.com').replace(/\/+$/, '').replace(/\/v2$/, '');
     this.keypair = Keypair.fromSecret(config.walletPrivateSeed.trim());
     this.fetcher = fetcher;
     this.horizon = new Horizon.Server(PI_TESTNET_HORIZON);
