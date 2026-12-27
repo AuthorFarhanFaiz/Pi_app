@@ -103,9 +103,15 @@ export class CloudflarePiA2u {
     return this.piRequest<CloudflarePiPayment>(`/v2/payments/${encodeURIComponent(paymentId)}`);
   }
 
-  async submitPayment(paymentId: string): Promise<string> {
+  async submitPayment(
+    paymentId: string,
+    expected: { uid: string; amount: number; walletAddress?: string | null }
+  ): Promise<string> {
     const payment = await this.getPayment(paymentId);
-    this.assertPayment(payment, payment.user_uid, payment.amount);
+    this.assertPayment(payment, expected.uid, expected.amount);
+    if (expected.walletAddress && payment.to_address !== expected.walletAddress) {
+      throw new Error('Pi Platform A2U recipient wallet does not match the verified local wallet.');
+    }
     // Reuse a transaction already recorded by Pi during recovery; never spend a second sequence.
     if (payment.transaction?.txid) return payment.transaction.txid;
     if (
