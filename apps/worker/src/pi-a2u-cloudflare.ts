@@ -53,16 +53,18 @@ export class CloudflarePiA2u {
   private readonly apiBaseUrl: string;
   private readonly keypair: ReturnType<typeof Keypair.fromSecret>;
   private readonly horizon: InstanceType<typeof Horizon.Server>;
+  private readonly fetcher: typeof fetch;
 
-  constructor(private readonly config: CloudflarePiA2uConfig) {
+  constructor(private readonly config: CloudflarePiA2uConfig, fetcher: typeof fetch = globalThis.fetch) {
     assertTestnetConfig(config);
     this.apiBaseUrl = (config.piApiBaseUrl || 'https://api.minepi.com').replace(/\/+$/, '');
     this.keypair = Keypair.fromSecret(config.walletPrivateSeed.trim());
+    this.fetcher = fetcher;
     this.horizon = new Horizon.Server(PI_TESTNET_HORIZON);
   }
 
   private async piRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
-    const response = await fetch(`${this.apiBaseUrl}${path}`, {
+    const response = await this.fetcher(`${this.apiBaseUrl}${path}`, {
       ...init,
       headers: {
         Authorization: `Key ${this.config.apiKey}`,
