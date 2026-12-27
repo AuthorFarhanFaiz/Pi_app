@@ -1,0 +1,191 @@
+import {
+  Asset,
+  Horizon,
+  Keypair,
+  Memo,
+  Networks,
+  Operation,
+  TransactionBuilder,
+} from '@stellar/stellar-sdk';
+
+export interface CloudflarePiA2uConfig {
+  apiKey: string;
+  walletPrivateSeed: string;
+  piApiBaseUrl?: string;
+}
+
+export interface CloudflarePiPayment {
+  identifier: string;
+  user_uid: string;
+  amount: number;
+  memo: string;
+  metadata: Record<string, unknown>;
+  recipient?: string;
+  from_address?: string;
+  to_address?: string;
+  direction: 'app_to_user' | 'user_to_app';
+  network: string;
+  status: {
+    developer_approved: boolean;
+    transaction_verified: boolean;
+    developer_completed: boolean;
+    cancelled: boolean;
+    user_cancelled: boolean;
+  };
+  transaction: null | { txid: string; verified: boolean };
+}
+
+const PI_TESTNET_HORIZON = 'https://api.testnet.minepi.com';
+const PI_TESTNET_PASSPHRASE = 'Pi Testnet';
+const PI_TESTNET_LABEL = 'Pi Testnet';
+
+function assertTestnetConfig(config: CloudflarePiA2uConfig): void {
+  if (!config.apiKey.trim()) throw new Error('PI_API_KEY is required.');
+  if (!/^S[A-Z2-7]{55}$/.test(config.walletPrivateSeed.trim())) {
+    throw new Error('PI_TESTNET_WALLET_PRIVATE_SEED must be a valid Stellar secret seed.');
+  }
+  const base = (config.piApiBaseUrl || 'https://api.minepi.com').replace(/\/+$/, '');
+  if (base !== 'https://api.minepi.com') {
+    throw new Error('Cloudflare A2U adapter only permits the official Pi Platform API host.');
+  }
+}
+
+export class CloudflarePiA2u {
+  private readonly apiBaseUrl: string;
+  private readonly keypair: ReturnType<typeof Keypair.fromSecret>;
+  private readonly horizon: InstanceType<typeof Horizon.Server>;
+
+  constructor(private readonly config: CloudflarePiA2uConfig) {
+    assertTestnetConfig(config);
+    this.apiBaseUrl = (config.piApiBaseUrl || 'https://api.minepi.com').replace(/\/+$/, '');
+    this.keypair = Keypair.fromSecret(config.walletPrivateSeed.trim());
+    this.horizon = new Horizon.Server(PI_TESTNET_HORIZON);
+  }
+
+  private async piRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const response = await fetch(`${this.apiBaseUrl}${path}`, {
+      ...init,
+      headers: {
+        Authorization: `Key ${this.config.apiKey}`,
+        'Content-Type': 'application/json',
+        ...(init.headers || {}),
+      },
+      signal: init.signal || AbortSignal.timeout(20_000),
+    });
+    const body = await response.json().catch(() => null);
+    if (!response.ok) {
+      const message =
+        body && typeof body === 'object' && 'error' in body
+          ? String((body as { error: unknown }).error)
+          : `Pi Platform API returned HTTP ${response.status}.`;
+      throw new Error(message.slice(0, 300));
+    }
+    return body as T;
+  }
+
+  async createPayment(input: {
+    amount: number;
+    memo: string;
+    metadata: Record<string, unknown>;
+    uid: string;
+  }): Promise<CloudflarePiPayment> {
+    if (!Number.isFinite(input.amount) || input.amount <= 0) throw new Error('Invalid A2U amount.');
+    if (!input.uid.trim()) throw new Error('Recipient Pi UID is required.');
+    const payment = await this.piRequest<CloudflarePiPayment>('/v2/payments', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+    this.assertPayment(payment, input.uid, input.amount);
+    return payment;
+  }
+
+  async getPayment(paymentId: string): Promise<CloudflarePiPayment> {
+    return this.piRequest<CloudflarePiPayment>(`/v2/payments/${encodeURIComponent(paymentId)}`);
+  }
+
+  async submitPayment(paymentId: string): Promise<string> {
+    const payment = await this.getPayment(paymentId);
+    this.assertPayment(payment, payment.user_uid, payment.amount);
+    if (payment.network !== PI_TESTNET_LABEL || payment.direction !== 'app_to_user') {
+      throw new Error('Refusing to submit a non-Testnet or non-A2U payment.');
+    }
+    if (!payment.recipient) throw new Error('Pi Platform response is missing the recipient wallet address.');
+
+    // Always reload the source account immediately before constructing a transaction.
+    const account = await this.horizon.loadAccount(this.keypair.publicKey());
+    const [baseFee, timebounds] = await Promise.all([
+      this.horizon.fetchBaseFee(),
+      this.horizon.fetchTimebounds(180),
+    ]);
+    const transaction = new TransactionBuilder(account, {
+      fee: String(baseFee),
+      networkPassphrase: PI_TESTNET_PASSPHRASE,
+      timebounds,
+    })
+      .addOperation(
+        Operation.payment({
+          destination: payment.recipient,
+          asset: Asset.native(),
+          amount: payment.amount.toString(),
+        })
+      )
+      .addMemo(Memo.text(payment.identifier))
+      .build();
+
+    transaction.sign(this.keypair);
+    const result = await this.horizon.submitTransaction(transaction);
+    if (!result.id || typeof result.id !== 'string') {
+      throw new Error('Pi Testnet Horizon returned no transaction identifier.');
+    }
+    return result.id;
+  }
+
+  async completePayment(paymentId: string, txid: string): Promise<CloudflarePiPayment> {
+    if (!txid.trim()) throw new Error('Transaction ID is required.');
+    const payment = await this.piRequest<CloudflarePiPayment>(
+      `/v2/payments/${encodeURIComponent(paymentId)}/complete`,
+      { method: 'POST', body: JSON.stringify({ txid }) }
+    );
+    if (
+      payment.identifier !== paymentId ||
+      payment.network !== PI_TESTNET_LABEL ||
+      payment.direction !== 'app_to_user' ||
+      payment.transaction?.txid !== txid ||
+      !payment.status?.developer_completed ||
+      !payment.status?.transaction_verified
+    ) {
+      throw new Error('Pi Platform completion response failed Testnet A2U verification.');
+    }
+    return payment;
+  }
+
+  async cancelPayment(paymentId: string): Promise<CloudflarePiPayment> {
+    return this.piRequest<CloudflarePiPayment>(
+      `/v2/payments/${encodeURIComponent(paymentId)}/cancel`,
+      { method: 'POST', body: JSON.stringify({}) }
+    );
+  }
+
+  async getIncompleteServerPayments(): Promise<CloudflarePiPayment[]> {
+    return this.piRequest<CloudflarePiPayment[]>('/v2/payments/incomplete');
+  }
+
+  private assertPayment(
+    payment: CloudflarePiPayment,
+    expectedUid: string,
+    expectedAmount: number
+  ): void {
+    if (!payment?.identifier || payment.user_uid !== expectedUid) {
+      throw new Error('Pi Platform returned a mismatched A2U payment identity.');
+    }
+    if (
+      payment.network !== PI_TESTNET_LABEL ||
+      payment.direction !== 'app_to_user' ||
+      payment.amount !== expectedAmount ||
+      payment.status?.cancelled ||
+      payment.status?.user_cancelled
+    ) {
+      throw new Error('Pi Platform returned an invalid, cancelled, or non-Testnet A2U payment.');
+    }
+  }
+}
