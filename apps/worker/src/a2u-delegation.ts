@@ -231,6 +231,9 @@ function assertWorkerExecutorConfigured(
       'Automated App-to-User payouts and Testnet eligibility tools are strictly forbidden on Mainnet.'
     );
   }
+  if (effectiveMode === 'testnet_live' && cfg.piApiKey && cfg.piA2uWalletPrivateSeed) {
+    return { serviceUrl: '', serviceSecret: '' };
+  }
   if (!cfg.piA2uNodeServiceUrl || !cfg.piA2uNodeServiceSecret) {
     throw new WorkerA2uError(
       'NODE_A2U_EXECUTOR_REQUIRED',
