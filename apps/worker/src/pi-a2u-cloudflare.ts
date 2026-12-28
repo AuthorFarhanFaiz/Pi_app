@@ -146,7 +146,7 @@ export class CloudflarePiA2u {
     // Re-load both accounts immediately before signing. Pi explicitly recommends checking
     // the current recipient account because a user's active wallet may have changed or
     // the previous account may have been removed. Never submit if the destination is absent.
-    const [account, recipientAccount, baseFee, timebounds] = await Promise.all([
+    const [, account, baseFee, timebounds] = await Promise.all([
       this.horizon.loadAccount(payment.to_address),
       this.horizon.loadAccount(this.keypair.publicKey()),
       this.horizon.fetchBaseFee(),
