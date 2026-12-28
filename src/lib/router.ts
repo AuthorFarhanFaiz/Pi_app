@@ -40,6 +40,10 @@ export function parsePathToRoute(pathname: string, search = ''): RouteMatch {
   const tabParam = params.get('tab') || undefined;
   const catParam = params.get('cat') || undefined;
 
+  if (clean.startsWith('/recipient-claim/')) {
+    return { page: 'recipient-claim', subTab: decodeURIComponent(clean.slice('/recipient-claim/'.length)) };
+  }
+
   switch (clean) {
     case '/':
     case '/home':
