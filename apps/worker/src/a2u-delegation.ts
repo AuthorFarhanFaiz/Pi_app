@@ -614,6 +614,7 @@ async function submitAndCompleteWorkerPayout(
         throw new Error('Blockchain submitPayment returned an invalid txid.');
       }
     } catch (err) {
+      if (opts.leaseToken) await releaseNativeA2uLease(db, payoutId, opts.leaseToken).catch(() => undefined);
       const sanitized = sanitizeWorkerA2uError(err);
       const code = err instanceof WorkerA2uError ? err.code : 'PI_A2U_SUBMIT_FAILED';
       const status = err instanceof WorkerA2uError ? err.httpStatus : 502;
@@ -660,6 +661,7 @@ async function submitAndCompleteWorkerPayout(
       expectedTxid: txid,
     });
   } catch (err) {
+    if (opts.leaseToken) await releaseNativeA2uLease(db, payoutId, opts.leaseToken).catch(() => undefined);
     const sanitized = sanitizeWorkerA2uError(err);
     const code = err instanceof WorkerA2uError ? err.code : 'PI_A2U_COMPLETE_FAILED';
     const status = err instanceof WorkerA2uError ? err.httpStatus : 502;
@@ -947,7 +949,7 @@ export async function executeWorkerTestnetA2uPayout(
 
   let createRes: { piPaymentId: string; dto: PaymentDTO; leaseToken?: string };
   try {
-    createRes = await callNodeA2uExecutor<{ piPaymentId: string; dto: PaymentDTO }>(
+    createRes = await callNodeA2uExecutor<{ piPaymentId: string; dto: PaymentDTO; leaseToken?: string }>(
       cfg,
       effectiveMode,
       '/create',
