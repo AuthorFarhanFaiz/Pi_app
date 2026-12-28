@@ -33,6 +33,7 @@ import {
   WooCommercePage,
 } from './pages/HomeAndInfoPages';
 import { NotFoundPage } from './pages/NotFoundPage';
+const PiRecipientClaimPage = lazy(() => import('./pages/PiRecipientClaimPage').then((m) => ({ default: m.PiRecipientClaimPage })));
 import type { ActiveOrderState, ReceiptState } from './pages/CommercePages';
 
 const ExplorePage = lazy(() =>
@@ -346,6 +347,7 @@ export default function App() {
                       initialTab={routeSubTab}
                     />
                   )}
+                  {currentPage === 'recipient-claim' && <PiRecipientClaimPage token={routeSubTab || ''} />}
                   {currentPage === 'signin-callback' && (
                     <PiOAuthCallbackPage
                       currentUser={user}
