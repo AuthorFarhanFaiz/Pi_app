@@ -218,6 +218,9 @@ export function AdminDashboardPage({
   const [kybBackfillBusy, setKybBackfillBusy] = useState(false);
   const [a2uStatus, setA2uStatus] = useState<TestnetA2uStatus | null>(null);
   const [a2uRecipientId, setA2uRecipientId] = useState('');
+  const [recipientClaimWallet, setRecipientClaimWallet] = useState('');
+  const [recipientClaimUrl, setRecipientClaimUrl] = useState('');
+  const [recipientClaimBusy, setRecipientClaimBusy] = useState(false);
   const [a2uAmountPi, setA2uAmountPi] = useState('0.1');
   const [a2uMemo, setA2uMemo] = useState('TRADE CONNECT PI Testnet eligibility payout');
   const [a2uBusy, setA2uBusy] = useState(false);
@@ -631,6 +634,25 @@ export function AdminDashboardPage({
     } finally {
       setStepUpMfaCode('');
       setStepUpPassword('');
+    }
+  };
+
+
+  const handleCreateRecipientClaim = async () => {
+    setErr('');
+    setMsg('');
+    setRecipientClaimBusy(true);
+    try {
+      const result = await apiRequest<{ claimUrl: string; expiresAt: string }>(
+        '/api/v1/auth/recipient-claims',
+        { method: 'POST', body: JSON.stringify({ expectedWalletAddress: recipientClaimWallet.trim() }) }
+      );
+      setRecipientClaimUrl(result.claimUrl);
+      setMsg('Single-use Pi recipient claim created. Share the link within 30 minutes.');
+    } catch (e) {
+      setErr(formatUserError(e));
+    } finally {
+      setRecipientClaimBusy(false);
     }
   };
 
@@ -1412,6 +1434,40 @@ export function AdminDashboardPage({
                   message="Mainnet Isolation Active: App-to-User (A2U) Testnet eligibility disbursements are strictly disabled in Mainnet mode."
                 />
               ) : null}
+
+
+              <Card className="space-y-3">
+                <div>
+                  <h2 className="font-display text-lg font-semibold text-ink">Create One-Time Pi Recipient Claim</h2>
+                  <p className="text-xs text-ink-2">
+                    Enter the recipient's exact public Pi Testnet wallet address. The recipient must sign in to their own Trade Connect account and authenticate inside Pi Browser. The claim expires in 30 minutes and can be used once.
+                  </p>
+                </div>
+                <InputField
+                  label="Expected Pi Testnet Wallet Address"
+                  value={recipientClaimWallet}
+                  onChange={(e) => setRecipientClaimWallet(e.target.value.toUpperCase())}
+                  placeholder="G…"
+                  className="font-mono"
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={recipientClaimBusy || !/^G[A-Z2-7]{55}$/.test(recipientClaimWallet.trim())}
+                  onClick={() => void handleCreateRecipientClaim()}
+                >
+                  {recipientClaimBusy ? 'Creating secure claim…' : 'Generate One-Time Claim Link'}
+                </Button>
+                {recipientClaimUrl && (
+                  <div className="space-y-2 rounded-md border border-subtle bg-surface-alt p-3">
+                    <p className="text-xs font-semibold text-ink">Recipient claim link</p>
+                    <a className="break-all text-xs text-accent underline" href={recipientClaimUrl} target="_blank" rel="noreferrer">{recipientClaimUrl}</a>
+                    <Button type="button" size="sm" variant="secondary" onClick={() => void navigator.clipboard?.writeText(recipientClaimUrl)}>
+                      Copy Claim Link
+                    </Button>
+                  </div>
+                )}
+              </Card>
 
               <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
                 <Card className="space-y-4">
