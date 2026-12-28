@@ -3050,7 +3050,7 @@ export function createAuthRoutes(
     }
 
     try {
-      await db.batch([
+      const claimBatch = await db.batch([
         db.prepare(
           `UPDATE pi_recipient_claims
            SET claimed_by_user_id = ?, claimed_pi_uid = ?, claimed_pi_username = ?, claimed_wallet_address = ?,
@@ -3071,6 +3071,9 @@ export function createAuthRoutes(
              )`
         ).bind(piUid, piUsername, walletAddress, auth.userId, piUid, tokenHash, auth.userId, piUid, walletAddress),
       ]);
+      if (Number(claimBatch[0]?.meta?.changes || 0) !== 1 || Number(claimBatch[1]?.meta?.changes || 0) !== 1) {
+        return c.json({ error: 'CLAIM_INVALID_OR_USED', message: 'This claim is expired, already used, or belongs to a different Pi wallet.' }, 409);
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : '';
       if (/unique|constraint/i.test(message)) {
