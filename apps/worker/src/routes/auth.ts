@@ -2997,7 +2997,7 @@ export function createAuthRoutes(
 
     const token = generateOpaqueToken(32);
     const tokenHash = await sha256HexAsync(token);
-    const claimId = generateId();
+    const claimId = generateId('pi_claim');
     const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, '');
     await c.env.DB.prepare(
       `INSERT INTO pi_recipient_claims
