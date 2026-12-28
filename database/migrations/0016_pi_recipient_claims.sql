@@ -6,6 +6,7 @@ CREATE TABLE IF NOT EXISTS pi_recipient_claims (
   expected_wallet_address TEXT NOT NULL,
   token_hash TEXT NOT NULL UNIQUE,
   expires_at TEXT NOT NULL,
+  claimed_by_user_id TEXT REFERENCES users(id),
   claimed_pi_uid TEXT,
   claimed_pi_username TEXT,
   claimed_wallet_address TEXT,
