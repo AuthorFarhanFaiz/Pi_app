@@ -3016,7 +3016,7 @@ export function createAuthRoutes(
 
   // Public redemption is safe because possession of the one-time token is combined
   // with an official Pi access token verified by the Platform API and wallet equality.
-  app.post('/recipient-claims/redeem', authLimiter, async (c) => {
+  app.post('/recipient-claims/redeem', authLimiter, requireAuth, async (c) => {
     const body = await c.req.json().catch(() => null);
     const parsed = z.object({
       token: z.string().min(32).max(256),
@@ -3024,9 +3024,11 @@ export function createAuthRoutes(
     }).safeParse(body);
     if (!parsed.success) return c.json({ error: 'VALIDATION_ERROR' }, 400);
 
+    const auth = c.get('auth')!;
+    const piClient = getPiClient(c);
     let piUser: { uid: string; username: string; wallet_address?: string };
     try {
-      piUser = await getPiClient(c).verifyUserAccessToken(parsed.data.accessToken);
+      piUser = await piClient.verifyUserAccessToken(parsed.data.accessToken);
     } catch {
       return c.json({ error: 'INVALID_PI_TOKEN', message: 'Pi Network identity could not be verified.' }, 401);
     }
@@ -3038,18 +3040,37 @@ export function createAuthRoutes(
     }
 
     const tokenHash = await sha256HexAsync(parsed.data.token);
+    const db = c.env.DB;
+    const existing = await db.prepare(
+      'SELECT pi_uid FROM users WHERE id = ?'
+    ).bind(auth.userId).first<{ pi_uid: string | null }>();
+    if (!existing) return c.json({ error: 'UNAUTHORIZED', message: 'Trade Connect account not found.' }, 401);
+    if (existing.pi_uid && existing.pi_uid !== piUid) {
+      return c.json({ error: 'ACCOUNT_ALREADY_LINKED', message: 'This Trade Connect account is already linked to a different Pi identity.' }, 409);
+    }
+
     try {
-      const result = await c.env.DB.prepare(
-        `UPDATE pi_recipient_claims
-         SET claimed_pi_uid = ?, claimed_pi_username = ?, claimed_wallet_address = ?,
-             claimed_at = datetime('now')
-         WHERE token_hash = ? AND claimed_at IS NULL
-           AND expires_at > datetime('now')
-           AND expected_wallet_address = ?`
-      ).bind(piUid, piUsername, walletAddress, tokenHash, walletAddress).run();
-      if (Number(result.meta?.changes || 0) !== 1) {
-        return c.json({ error: 'CLAIM_INVALID_OR_USED', message: 'This claim is expired, already used, or belongs to a different Pi wallet.' }, 409);
-      }
+      await db.batch([
+        db.prepare(
+          `UPDATE pi_recipient_claims
+           SET claimed_pi_uid = ?, claimed_pi_username = ?, claimed_wallet_address = ?,
+               claimed_at = datetime('now')
+           WHERE token_hash = ? AND claimed_at IS NULL
+             AND expires_at > datetime('now')
+             AND expected_wallet_address = ?
+             AND NOT EXISTS (SELECT 1 FROM users WHERE pi_uid = ? AND id != ?)`
+        ).bind(piUid, piUsername, walletAddress, tokenHash, walletAddress, piUid, auth.userId),
+        db.prepare(
+          `UPDATE users
+           SET pi_uid = ?, pi_username = ?, pi_wallet_address = ?,
+               pi_linked_at = COALESCE(pi_linked_at, datetime('now')), updated_at = datetime('now')
+           WHERE id = ? AND (pi_uid IS NULL OR pi_uid = ?)
+             AND EXISTS (
+               SELECT 1 FROM pi_recipient_claims
+               WHERE token_hash = ? AND claimed_pi_uid = ? AND claimed_wallet_address = ?
+             )`
+        ).bind(piUid, piUsername, walletAddress, auth.userId, piUid, tokenHash, piUid, walletAddress),
+      ]);
     } catch (err) {
       const message = err instanceof Error ? err.message : '';
       if (/unique|constraint/i.test(message)) {
@@ -3057,7 +3078,13 @@ export function createAuthRoutes(
       }
       throw err;
     }
-    return c.json({ claimed: true, piUid, piUsername, walletAddress, singleUse: true });
+    const confirmed = await db.prepare(
+      'SELECT id FROM pi_recipient_claims WHERE token_hash = ? AND claimed_pi_uid = ? AND claimed_wallet_address = ?'
+    ).bind(tokenHash, piUid, walletAddress).first<{ id: string }>();
+    if (!confirmed) {
+      return c.json({ error: 'CLAIM_INVALID_OR_USED', message: 'This claim is expired, already used, or belongs to a different Pi wallet.' }, 409);
+    }
+    return c.json({ claimed: true, piUid, piUsername, walletAddress, linkedToAccount: true, singleUse: true });
   });
 
   app.post('/pi-unlink', authLimiter, requireAuth, async (c) => {
