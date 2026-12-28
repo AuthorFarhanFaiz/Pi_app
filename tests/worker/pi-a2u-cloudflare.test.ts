@@ -87,6 +87,70 @@ describe('Cloudflare Pi Testnet A2U adapter', () => {
     });
   });
 
+  it('returns a created payment ID even when the create response omits the recipient address', async () => {
+    const seed = Keypair.random().secret();
+    const dto = {
+      identifier: 'created-payment-without-address',
+      user_uid: 'verified-pi-uid',
+      amount: 0.01,
+      memo: 'Testnet eligibility',
+      metadata: {},
+      direction: 'app_to_user',
+      network: 'Pi Testnet',
+      status: {
+        developer_approved: true,
+        transaction_verified: false,
+        developer_completed: false,
+        cancelled: false,
+        user_cancelled: false,
+      },
+      transaction: null,
+    };
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify(dto), { status: 201 }));
+    const executor = new CloudflarePiA2u({ apiKey: 'test-api-key', walletPrivateSeed: seed }, fetcher);
+
+    await expect(
+      executor.createPayment({
+        amount: 0.01,
+        memo: 'Testnet eligibility',
+        metadata: {},
+        uid: 'verified-pi-uid',
+      })
+    ).resolves.toMatchObject({ identifier: dto.identifier, to_address: undefined });
+  });
+
+  it('rejects a fetched payment whose identifier differs from the requested submit ID', async () => {
+    const seed = Keypair.random().secret();
+    const dto = {
+      identifier: 'different-payment-id',
+      user_uid: 'verified-pi-uid',
+      amount: 0.01,
+      memo: 'Testnet eligibility',
+      metadata: {},
+      to_address: 'GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB',
+      direction: 'app_to_user',
+      network: 'Pi Testnet',
+      status: {
+        developer_approved: true,
+        transaction_verified: false,
+        developer_completed: false,
+        cancelled: false,
+        user_cancelled: false,
+      },
+      transaction: null,
+    };
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify(dto), { status: 200 }));
+    const executor = new CloudflarePiA2u({ apiKey: 'test-api-key', walletPrivateSeed: seed }, fetcher);
+
+    await expect(
+      executor.submitPayment('requested-payment-id', {
+        uid: 'verified-pi-uid',
+        amount: 0.01,
+        walletAddress: dto.to_address,
+      })
+    ).rejects.toThrow('Pi Platform returned a mismatched A2U payment identifier.');
+  });
+
   it('uses the official incomplete server payments endpoint and response envelope', async () => {
     const seed = Keypair.random().secret();
     const fetcher = vi.fn().mockResolvedValue(
