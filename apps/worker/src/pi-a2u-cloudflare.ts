@@ -38,6 +38,11 @@ const PI_TESTNET_HORIZON = 'https://api.testnet.minepi.com';
 const PI_TESTNET_PASSPHRASE = 'Pi Testnet';
 const PI_TESTNET_LABEL = 'Pi Testnet';
 
+type NativeA2uHorizon = Pick<
+  InstanceType<typeof Horizon.Server>,
+  'loadAccount' | 'fetchBaseFee' | 'fetchTimebounds' | 'submitTransaction'
+>;
+
 function assertTestnetConfig(config: CloudflarePiA2uConfig): void {
   if (!config.apiKey.trim()) throw new Error('PI_API_KEY is required.');
   if (!/^S[A-Z2-7]{55}$/.test(config.walletPrivateSeed.trim())) {
@@ -52,15 +57,19 @@ function assertTestnetConfig(config: CloudflarePiA2uConfig): void {
 export class CloudflarePiA2u {
   private readonly apiBaseUrl: string;
   private readonly keypair: ReturnType<typeof Keypair.fromSecret>;
-  private readonly horizon: InstanceType<typeof Horizon.Server>;
+  private readonly horizon: NativeA2uHorizon;
   private readonly fetcher: typeof fetch;
 
-  constructor(private readonly config: CloudflarePiA2uConfig, fetcher: typeof fetch = globalThis.fetch) {
+  constructor(
+    private readonly config: CloudflarePiA2uConfig,
+    fetcher: typeof fetch = globalThis.fetch,
+    horizon?: NativeA2uHorizon
+  ) {
     assertTestnetConfig(config);
     this.apiBaseUrl = (config.piApiBaseUrl || 'https://api.minepi.com').replace(/\/+$/, '').replace(/\/v2$/, '');
     this.keypair = Keypair.fromSecret(config.walletPrivateSeed.trim());
     this.fetcher = fetcher;
-    this.horizon = new Horizon.Server(PI_TESTNET_HORIZON);
+    this.horizon = horizon ?? new Horizon.Server(PI_TESTNET_HORIZON);
   }
 
   private async piRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -134,9 +143,12 @@ export class CloudflarePiA2u {
     }
     if (!payment.to_address) throw new Error('Pi Platform response is missing the recipient wallet address.');
 
-    // Always reload the source account immediately before constructing a transaction.
-    const account = await this.horizon.loadAccount(this.keypair.publicKey());
-    const [baseFee, timebounds] = await Promise.all([
+    // Re-load both accounts immediately before signing. Pi explicitly recommends checking
+    // the current recipient account because a user's active wallet may have changed or
+    // the previous account may have been removed. Never submit if the destination is absent.
+    const [account, recipientAccount, baseFee, timebounds] = await Promise.all([
+      this.horizon.loadAccount(payment.to_address),
+      this.horizon.loadAccount(this.keypair.publicKey()),
       this.horizon.fetchBaseFee(),
       this.horizon.fetchTimebounds(180),
     ]);
