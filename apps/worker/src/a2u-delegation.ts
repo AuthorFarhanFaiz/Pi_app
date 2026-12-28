@@ -1098,16 +1098,15 @@ export async function recoverWorkerTestnetA2uPayout(
     };
   }
 
-  const leaseToken = effectiveMode === 'testnet_live' && cfg.piA2uWalletPrivateSeed && cfg.piApiKey
-    ? await acquireNativeA2uLease(db, row.id)
-    : '';
+  // Read and validate the remote payment before taking the lifecycle lease.
+  // A failed read must not strand the global sequence lock for its full TTL.
   const { dto: remoteDto } = await callNodeA2uExecutor<{ dto: PaymentDTO }>(
     cfg,
     effectiveMode,
     '/payment',
     { piPaymentId: row.pi_a2u_payment_id },
     a2uFetch,
-      db
+    db
   );
 
   if (remoteDto.network !== 'Pi Testnet') {
@@ -1117,6 +1116,10 @@ export async function recoverWorkerTestnetA2uPayout(
       `Refusing recovery for non-Testnet payment (network=${String(remoteDto.network)}).`
     );
   }
+
+  const leaseToken = effectiveMode === 'testnet_live' && cfg.piA2uWalletPrivateSeed && cfg.piApiKey
+    ? await acquireNativeA2uLease(db, row.id)
+    : '';
 
   if (remoteDto.status?.cancelled || remoteDto.status?.user_cancelled) {
     await db
@@ -1236,9 +1239,6 @@ export async function cancelWorkerTestnetA2uPayout(
     );
   }
 
-  const leaseToken = row.pi_a2u_payment_id && effectiveMode === 'testnet_live' && cfg.piA2uWalletPrivateSeed && cfg.piApiKey
-    ? await acquireNativeA2uLease(db, row.id)
-    : '';
   if (row.pi_a2u_payment_id) {
     const { dto: remoteDto } = await callNodeA2uExecutor<{ dto: PaymentDTO }>(
       cfg,
@@ -1266,14 +1266,22 @@ export async function cancelWorkerTestnetA2uPayout(
         { payoutId: row.id, piPaymentId: row.pi_a2u_payment_id, txid: remoteDto.transaction.txid }
       );
     }
-    await callNodeA2uExecutor<{ dto: PaymentDTO }>(
-      cfg,
-      effectiveMode,
-      '/cancel',
-      { piPaymentId: row.pi_a2u_payment_id, leaseToken },
-      a2uFetch,
-      db
-    );
+    const leaseToken = effectiveMode === 'testnet_live' && cfg.piA2uWalletPrivateSeed && cfg.piApiKey
+      ? await acquireNativeA2uLease(db, row.id)
+      : '';
+    try {
+      await callNodeA2uExecutor<{ dto: PaymentDTO }>(
+        cfg,
+        effectiveMode,
+        '/cancel',
+        { piPaymentId: row.pi_a2u_payment_id, leaseToken },
+        a2uFetch,
+        db
+      );
+    } catch (error) {
+      if (leaseToken) await releaseNativeA2uLease(db, row.id, leaseToken).catch(() => undefined);
+      throw error;
+    }
   }
 
   await db
