@@ -1258,7 +1258,6 @@ export async function cancelWorkerTestnetA2uPayout(
         )
         .bind(remoteDto.transaction.txid, row.id)
         .run();
-      if (leaseToken) await releaseNativeA2uLease(db, row.id, leaseToken);
       throw new WorkerA2uError(
         'CANNOT_CANCEL_SUBMITTED_PAYOUT',
         409,
