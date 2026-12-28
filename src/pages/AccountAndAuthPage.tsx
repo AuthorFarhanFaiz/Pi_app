@@ -1439,6 +1439,12 @@ export function AuthRegisterPage({
                       {user.piUsername ? `@${user.piUsername}` : 'Verified Pioneer'}
                     </span>
                   </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-ink-muted">Pi UID</span>
+                    <span className="font-mono text-ink-2 break-all text-right max-w-[220px]">
+                      {user.piUid}
+                    </span>
+                  </div>
                   {user.piWalletAddress && (
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-ink-muted">Wallet Address</span>
