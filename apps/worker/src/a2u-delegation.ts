@@ -140,6 +140,31 @@ async function readSettingFlag(
   return envFallback;
 }
 
+function assertWorkerTestnetA2uIdentity(
+  dto: PaymentDTO,
+  opts: {
+    expectedPaymentId: string;
+    expectedRecipientPiUid: string;
+    expectedAmountStroops: number;
+  }
+): void {
+  if (!dto || dto.identifier !== opts.expectedPaymentId) {
+    throw new WorkerA2uError('PI_A2U_PAYMENT_MISMATCH', 502, 'Pi Platform returned a mismatched A2U payment identifier.');
+  }
+  if (dto.network !== 'Pi Testnet') {
+    throw new WorkerA2uError('MAINNET_A2U_FORBIDDEN', 403, 'Refusing non-Testnet A2U payment.');
+  }
+  if (dto.direction !== 'app_to_user') {
+    throw new WorkerA2uError('INVALID_A2U_DIRECTION', 502, 'Expected an App-to-User payment.');
+  }
+  if (dto.user_uid !== opts.expectedRecipientPiUid) {
+    throw new WorkerA2uError('RECIPIENT_UID_MISMATCH', 409, 'Pi Platform A2U payment user_uid does not match the verified recipient account.');
+  }
+  if (typeof dto.amount !== 'number' || Math.round(dto.amount * 10_000_000) !== opts.expectedAmountStroops) {
+    throw new WorkerA2uError('PI_A2U_AMOUNT_MISMATCH', 502, 'Pi Platform A2U payment amount does not match the server ledger amount.');
+  }
+}
+
 function assertWorkerTestnetA2uDto(
   dto: PaymentDTO,
   opts: {
@@ -150,48 +175,7 @@ function assertWorkerTestnetA2uDto(
     expectedTxid?: string;
   }
 ): void {
-  if (!dto || dto.identifier !== opts.expectedPaymentId) {
-    throw new WorkerA2uError(
-      'PI_A2U_PAYMENT_MISMATCH',
-      502,
-      'Pi Platform returned a mismatched A2U payment identifier.'
-    );
-  }
-  if (dto.network !== 'Pi Testnet') {
-    throw new WorkerA2uError(
-      'MAINNET_A2U_FORBIDDEN',
-      403,
-      `Refusing non-Testnet A2U payment (network=${String(dto.network || 'unknown')}).`,
-      { piPaymentId: dto.identifier }
-    );
-  }
-  if (dto.direction !== 'app_to_user') {
-    throw new WorkerA2uError(
-      'INVALID_A2U_DIRECTION',
-      502,
-      `Expected direction="app_to_user", received "${String(dto.direction || 'unknown')}".`,
-      { piPaymentId: dto.identifier }
-    );
-  }
-  if (dto.user_uid !== opts.expectedRecipientPiUid) {
-    throw new WorkerA2uError(
-      'RECIPIENT_UID_MISMATCH',
-      409,
-      'Pi Platform A2U payment user_uid does not match the verified recipient account.',
-      { piPaymentId: dto.identifier }
-    );
-  }
-  if (
-    typeof dto.amount !== 'number' ||
-    Math.round(dto.amount * 10_000_000) !== opts.expectedAmountStroops
-  ) {
-    throw new WorkerA2uError(
-      'PI_A2U_AMOUNT_MISMATCH',
-      502,
-      'Pi Platform A2U payment amount does not match the server ledger amount.',
-      { piPaymentId: dto.identifier }
-    );
-  }
+  assertWorkerTestnetA2uIdentity(dto, opts);
   if (dto.status?.cancelled || dto.status?.user_cancelled) {
     throw new WorkerA2uError(
       'PI_A2U_PAYMENT_CANCELLED',
@@ -1109,13 +1093,11 @@ export async function recoverWorkerTestnetA2uPayout(
     db
   );
 
-  if (remoteDto.network !== 'Pi Testnet') {
-    throw new WorkerA2uError(
-      'MAINNET_A2U_FORBIDDEN',
-      403,
-      `Refusing recovery for non-Testnet payment (network=${String(remoteDto.network)}).`
-    );
-  }
+  assertWorkerTestnetA2uIdentity(remoteDto, {
+    expectedPaymentId: row.pi_a2u_payment_id,
+    expectedRecipientPiUid: row.recipient_pi_uid,
+    expectedAmountStroops: row.amount_stroops,
+  });
 
   const leaseToken = effectiveMode === 'testnet_live' && cfg.piA2uWalletPrivateSeed && cfg.piApiKey
     ? await acquireNativeA2uLease(db, row.id)
@@ -1151,6 +1133,13 @@ export async function recoverWorkerTestnetA2uPayout(
     remoteDto.status?.transaction_verified &&
     remoteDto.transaction?.txid === knownTxid
   ) {
+    assertWorkerTestnetA2uDto(remoteDto, {
+      expectedPaymentId: row.pi_a2u_payment_id,
+      expectedRecipientPiUid: row.recipient_pi_uid,
+      expectedAmountStroops: row.amount_stroops,
+      requireCompleted: true,
+      expectedTxid: knownTxid,
+    });
     await db
       .prepare(
         `UPDATE testnet_a2u_payouts
@@ -1248,8 +1237,17 @@ export async function cancelWorkerTestnetA2uPayout(
       a2uFetch,
       db
     );
-    if (remoteDto.network !== 'Pi Testnet') {
-      throw new WorkerA2uError('MAINNET_A2U_FORBIDDEN', 403, 'Refusing to cancel non-Testnet payment.');
+    assertWorkerTestnetA2uIdentity(remoteDto, {
+      expectedPaymentId: row.pi_a2u_payment_id,
+      expectedRecipientPiUid: row.recipient_pi_uid,
+      expectedAmountStroops: row.amount_stroops,
+    });
+    if (remoteDto.status?.cancelled || remoteDto.status?.user_cancelled) {
+      await db.prepare(
+        "UPDATE testnet_a2u_payouts SET status = 'CANCELLED', error_code = 'CANCELLED_BY_ADMIN', error_message = ?, updated_at = datetime('now') WHERE id = ?"
+      ).bind(redactSensitiveText(reason).slice(0, 400), row.id).run();
+      const cancelled = await db.prepare('SELECT * FROM testnet_a2u_payouts WHERE id = ?').bind(row.id).first<WorkerTestnetA2uPayoutRow>();
+      return { ...cancelled!, amountPi: stroopsToPi(cancelled!.amount_stroops) };
     }
     if (remoteDto.transaction?.txid) {
       await db
