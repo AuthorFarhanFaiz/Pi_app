@@ -299,6 +299,7 @@ export type PageRoute =
   | 'how-it-works'
   | 'register'
   | 'signin-callback'
+  | 'recipient-claim'
   | 'listings'
   | 'checkout'
   | 'confirmation'
