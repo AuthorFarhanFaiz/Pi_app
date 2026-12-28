@@ -97,10 +97,9 @@ export class CloudflarePiA2u {
       body: JSON.stringify({ payment: input }),
     });
     this.assertPayment(payment, input.uid, input.amount);
+    // Persist the Pi payment identifier even if the response omits its recipient address.
+    // The submit path re-fetches and validates the recipient before signing, allowing safe recovery.
     payment.to_address = payment.to_address || payment.recipient;
-    if (!payment.to_address) {
-      throw new Error('Pi Platform A2U creation response did not include a recipient wallet address.');
-    }
     return payment;
   }
 
@@ -117,6 +116,9 @@ export class CloudflarePiA2u {
     expected: { uid: string; amount: number; walletAddress?: string | null }
   ): Promise<string> {
     const payment = await this.getPayment(paymentId);
+    if (payment.identifier !== paymentId) {
+      throw new Error('Pi Platform returned a mismatched A2U payment identifier.');
+    }
     this.assertPayment(payment, expected.uid, expected.amount);
     if (expected.walletAddress && payment.to_address !== expected.walletAddress) {
       throw new Error('Pi Platform A2U recipient wallet does not match the verified local wallet.');
