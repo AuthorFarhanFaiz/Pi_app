@@ -594,6 +594,7 @@ async function submitAndCompleteWorkerPayout(
     existingTxid: string | null;
     recipientPiUid: string;
     amountStroops: number;
+    leaseToken: string;
   },
   a2uFetch: typeof fetch
 ): Promise<WorkerTestnetA2uPayoutRow & { amountPi: string }> {
@@ -604,9 +605,9 @@ async function submitAndCompleteWorkerPayout(
         cfg,
         effectiveMode,
         '/submit',
-        { piPaymentId: opts.piPaymentId },
+        { piPaymentId: opts.piPaymentId, leaseToken: opts.leaseToken },
         a2uFetch,
-      db
+        db
       );
       txid = submitRes.txid;
       if (!txid || typeof txid !== 'string' || txid.length < 16) {
@@ -646,7 +647,7 @@ async function submitAndCompleteWorkerPayout(
       cfg,
       effectiveMode,
       '/complete',
-      { piPaymentId: opts.piPaymentId, txid },
+      { piPaymentId: opts.piPaymentId, txid, leaseToken: opts.leaseToken },
       a2uFetch,
       db
     );
@@ -944,7 +945,7 @@ export async function executeWorkerTestnetA2uPayout(
     throw err;
   }
 
-  let createRes: { piPaymentId: string; dto: PaymentDTO };
+  let createRes: { piPaymentId: string; dto: PaymentDTO; leaseToken?: string };
   try {
     createRes = await callNodeA2uExecutor<{ piPaymentId: string; dto: PaymentDTO }>(
       cfg,
@@ -1036,6 +1037,7 @@ export async function executeWorkerTestnetA2uPayout(
         existingTxid: createRes.dto.transaction?.txid || null,
         recipientPiUid,
         amountStroops: input.amountStroops,
+        leaseToken: createRes.leaseToken || '',
       },
       a2uFetch
     ),
@@ -1093,6 +1095,9 @@ export async function recoverWorkerTestnetA2uPayout(
     };
   }
 
+  const leaseToken = effectiveMode === 'testnet_live' && cfg.piA2uWalletPrivateSeed && cfg.piApiKey
+    ? await acquireNativeA2uLease(db, row.id)
+    : '';
   const { dto: remoteDto } = await callNodeA2uExecutor<{ dto: PaymentDTO }>(
     cfg,
     effectiveMode,
@@ -1125,6 +1130,7 @@ export async function recoverWorkerTestnetA2uPayout(
       .prepare('SELECT * FROM testnet_a2u_payouts WHERE id = ?')
       .bind(row.id)
       .first<WorkerTestnetA2uPayoutRow>();
+    if (leaseToken) await releaseNativeA2uLease(db, row.id, leaseToken);
     return {
       recovered: true,
       idempotent: false,
@@ -1162,6 +1168,7 @@ export async function recoverWorkerTestnetA2uPayout(
       .prepare('SELECT * FROM testnet_a2u_payouts WHERE id = ?')
       .bind(row.id)
       .first<WorkerTestnetA2uPayoutRow>();
+    if (leaseToken) await releaseNativeA2uLease(db, row.id, leaseToken);
     return {
       recovered: true,
       idempotent: false,
@@ -1186,6 +1193,7 @@ export async function recoverWorkerTestnetA2uPayout(
       existingTxid: knownTxid,
       recipientPiUid: row.recipient_pi_uid,
       amountStroops: row.amount_stroops,
+      leaseToken,
     },
     a2uFetch
   );
@@ -1225,6 +1233,9 @@ export async function cancelWorkerTestnetA2uPayout(
     );
   }
 
+  const leaseToken = row.pi_a2u_payment_id && effectiveMode === 'testnet_live' && cfg.piA2uWalletPrivateSeed && cfg.piApiKey
+    ? await acquireNativeA2uLease(db, row.id)
+    : '';
   if (row.pi_a2u_payment_id) {
     const { dto: remoteDto } = await callNodeA2uExecutor<{ dto: PaymentDTO }>(
       cfg,
@@ -1244,6 +1255,7 @@ export async function cancelWorkerTestnetA2uPayout(
         )
         .bind(remoteDto.transaction.txid, row.id)
         .run();
+      if (leaseToken) await releaseNativeA2uLease(db, row.id, leaseToken);
       throw new WorkerA2uError(
         'CANNOT_CANCEL_SUBMITTED_PAYOUT',
         409,
@@ -1255,7 +1267,7 @@ export async function cancelWorkerTestnetA2uPayout(
       cfg,
       effectiveMode,
       '/cancel',
-      { piPaymentId: row.pi_a2u_payment_id },
+      { piPaymentId: row.pi_a2u_payment_id, leaseToken },
       a2uFetch,
       db
     );
