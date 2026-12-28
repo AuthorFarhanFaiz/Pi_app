@@ -990,6 +990,7 @@ export async function executeWorkerTestnetA2uPayout(
       requireCompleted: false,
     });
   } catch (err) {
+    if (createRes.leaseToken) await releaseNativeA2uLease(db, payoutId, createRes.leaseToken).catch(() => undefined);
     const sanitized = sanitizeWorkerA2uError(err);
     const code = err instanceof WorkerA2uError ? err.code : 'PI_A2U_PREFLIGHT_FAILED';
     const status = err instanceof WorkerA2uError ? err.httpStatus : 502;
