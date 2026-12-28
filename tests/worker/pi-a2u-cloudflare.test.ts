@@ -1,4 +1,4 @@
-import { Keypair } from '@stellar/stellar-sdk';
+import { Account, Keypair } from '@stellar/stellar-sdk';
 import { describe, expect, it, vi } from 'vitest';
 import { loadWorkerConfig } from '../../apps/worker/src/config.ts';
 import { CloudflarePiA2u } from '../../apps/worker/src/pi-a2u-cloudflare.ts';
@@ -149,6 +149,101 @@ describe('Cloudflare Pi Testnet A2U adapter', () => {
         walletAddress: dto.to_address,
       })
     ).rejects.toThrow('Pi Platform returned a mismatched A2U payment identifier.');
+  });
+
+  it('loads the current recipient wallet account before submitting a Testnet A2U transaction', async () => {
+    const seed = Keypair.random().secret();
+    const sourceAddress = Keypair.fromSecret(seed).publicKey();
+    const recipientAddress = Keypair.random().publicKey();
+    const dto = {
+      identifier: 'recipient-account-preflight',
+      user_uid: 'verified-pi-uid',
+      amount: 0.01,
+      memo: 'Testnet eligibility',
+      metadata: {},
+      to_address: recipientAddress,
+      direction: 'app_to_user',
+      network: 'Pi Testnet',
+      status: {
+        developer_approved: true,
+        transaction_verified: false,
+        developer_completed: false,
+        cancelled: false,
+        user_cancelled: false,
+      },
+      transaction: null,
+    };
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify(dto), { status: 200 }));
+    const horizon = {
+      loadAccount: vi.fn(async (address: string) => new Account(address, '1')),
+      fetchBaseFee: vi.fn().mockResolvedValue(100),
+      fetchTimebounds: vi.fn().mockResolvedValue({ minTime: '1', maxTime: '9999999999' }),
+      submitTransaction: vi.fn().mockResolvedValue({ hash: 'a'.repeat(64) }),
+    };
+    const executor = new CloudflarePiA2u(
+      { apiKey: 'test-api-key', walletPrivateSeed: seed },
+      fetcher,
+      horizon as never
+    );
+
+    await expect(
+      executor.submitPayment(dto.identifier, {
+        uid: dto.user_uid,
+        amount: dto.amount,
+        walletAddress: recipientAddress,
+      })
+    ).resolves.toBe('a'.repeat(64));
+
+    expect(horizon.loadAccount).toHaveBeenCalledWith(recipientAddress);
+    expect(horizon.loadAccount).toHaveBeenCalledWith(sourceAddress);
+    expect(horizon.submitTransaction).toHaveBeenCalledOnce();
+  });
+
+  it('does not submit when the recipient wallet account cannot be loaded', async () => {
+    const seed = Keypair.random().secret();
+    const recipientAddress = Keypair.random().publicKey();
+    const dto = {
+      identifier: 'missing-recipient-account',
+      user_uid: 'verified-pi-uid',
+      amount: 0.01,
+      memo: 'Testnet eligibility',
+      metadata: {},
+      to_address: recipientAddress,
+      direction: 'app_to_user',
+      network: 'Pi Testnet',
+      status: {
+        developer_approved: true,
+        transaction_verified: false,
+        developer_completed: false,
+        cancelled: false,
+        user_cancelled: false,
+      },
+      transaction: null,
+    };
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify(dto), { status: 200 }));
+    const horizon = {
+      loadAccount: vi.fn(async (address: string) => {
+        if (address === recipientAddress) throw new Error('Recipient account does not exist.');
+        return new Account(address, '1');
+      }),
+      fetchBaseFee: vi.fn().mockResolvedValue(100),
+      fetchTimebounds: vi.fn().mockResolvedValue({ minTime: '1', maxTime: '9999999999' }),
+      submitTransaction: vi.fn().mockResolvedValue({ hash: 'b'.repeat(64) }),
+    };
+    const executor = new CloudflarePiA2u(
+      { apiKey: 'test-api-key', walletPrivateSeed: seed },
+      fetcher,
+      horizon as never
+    );
+
+    await expect(
+      executor.submitPayment(dto.identifier, {
+        uid: dto.user_uid,
+        amount: dto.amount,
+        walletAddress: recipientAddress,
+      })
+    ).rejects.toThrow('Recipient account does not exist.');
+    expect(horizon.submitTransaction).not.toHaveBeenCalled();
   });
 
   it('uses the official incomplete server payments endpoint and response envelope', async () => {
