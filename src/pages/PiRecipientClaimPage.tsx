@@ -47,7 +47,7 @@ export function PiRecipientClaimPage({ token }: { token: string }) {
         <p className="text-xs font-semibold uppercase tracking-[0.18em] text-accent">TRADE CONNECT PI · TESTNET</p>
         <h1 className="mt-3 text-2xl font-bold text-ink">Verify recipient wallet</h1>
         <p className="mt-3 text-sm leading-6 text-muted">
-          This secure, single-use link verifies that the Pi account you authenticate with controls the wallet address selected by the issuer. It expires after 30 minutes.
+          Sign in to your existing TRADE CONNECT PI account first, then open this link inside Pi Browser. The single-use claim verifies that your authenticated account controls the exact Pi wallet selected by the issuer. It expires after 30 minutes.
         </p>
         {success ? (
           <div className="mt-6 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4">
