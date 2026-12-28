@@ -3053,13 +3053,13 @@ export function createAuthRoutes(
       await db.batch([
         db.prepare(
           `UPDATE pi_recipient_claims
-           SET claimed_pi_uid = ?, claimed_pi_username = ?, claimed_wallet_address = ?,
+           SET claimed_by_user_id = ?, claimed_pi_uid = ?, claimed_pi_username = ?, claimed_wallet_address = ?,
                claimed_at = datetime('now')
            WHERE token_hash = ? AND claimed_at IS NULL
              AND expires_at > datetime('now')
              AND expected_wallet_address = ?
              AND NOT EXISTS (SELECT 1 FROM users WHERE pi_uid = ? AND id != ?)`
-        ).bind(piUid, piUsername, walletAddress, tokenHash, walletAddress, piUid, auth.userId),
+        ).bind(auth.userId, piUid, piUsername, walletAddress, tokenHash, walletAddress, piUid, auth.userId),
         db.prepare(
           `UPDATE users
            SET pi_uid = ?, pi_username = ?, pi_wallet_address = ?,
@@ -3067,9 +3067,9 @@ export function createAuthRoutes(
            WHERE id = ? AND (pi_uid IS NULL OR pi_uid = ?)
              AND EXISTS (
                SELECT 1 FROM pi_recipient_claims
-               WHERE token_hash = ? AND claimed_pi_uid = ? AND claimed_wallet_address = ?
+               WHERE token_hash = ? AND claimed_by_user_id = ? AND claimed_pi_uid = ? AND claimed_wallet_address = ?
              )`
-        ).bind(piUid, piUsername, walletAddress, auth.userId, piUid, tokenHash, piUid, walletAddress),
+        ).bind(piUid, piUsername, walletAddress, auth.userId, piUid, tokenHash, auth.userId, piUid, walletAddress),
       ]);
     } catch (err) {
       const message = err instanceof Error ? err.message : '';
@@ -3079,8 +3079,8 @@ export function createAuthRoutes(
       throw err;
     }
     const confirmed = await db.prepare(
-      'SELECT id FROM pi_recipient_claims WHERE token_hash = ? AND claimed_pi_uid = ? AND claimed_wallet_address = ?'
-    ).bind(tokenHash, piUid, walletAddress).first<{ id: string }>();
+      'SELECT id FROM pi_recipient_claims WHERE token_hash = ? AND claimed_by_user_id = ? AND claimed_pi_uid = ? AND claimed_wallet_address = ?'
+    ).bind(tokenHash, auth.userId, piUid, walletAddress).first<{ id: string }>();
     if (!confirmed) {
       return c.json({ error: 'CLAIM_INVALID_OR_USED', message: 'This claim is expired, already used, or belongs to a different Pi wallet.' }, 409);
     }
