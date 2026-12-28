@@ -291,7 +291,7 @@ async function callNodeA2uExecutor<T>(
       apiKey: cfg.piApiKey,
       walletPrivateSeed: cfg.piA2uWalletPrivateSeed,
       piApiBaseUrl: cfg.piApiBaseUrl,
-    });
+    }, a2uFetch);
     const paymentId = typeof payload.piPaymentId === 'string' ? payload.piPaymentId : '';
     switch (endpointPath) {
       case '/create': {
