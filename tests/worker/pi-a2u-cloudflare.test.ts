@@ -246,6 +246,62 @@ describe('Cloudflare Pi Testnet A2U adapter', () => {
     expect(horizon.submitTransaction).not.toHaveBeenCalled();
   });
 
+  it('accepts cancellation only when Pi Platform confirms the same Testnet A2U payment is cancelled', async () => {
+    const seed = Keypair.random().secret();
+    const dto = {
+      identifier: 'cancelled-testnet-payment',
+      user_uid: 'verified-pi-uid',
+      amount: 0.01,
+      memo: 'Testnet eligibility',
+      metadata: {},
+      direction: 'app_to_user',
+      network: 'Pi Testnet',
+      status: {
+        developer_approved: true,
+        transaction_verified: false,
+        developer_completed: false,
+        cancelled: true,
+        user_cancelled: false,
+      },
+      transaction: null,
+    };
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify(dto), { status: 200 }));
+    const executor = new CloudflarePiA2u({ apiKey: 'test-api-key', walletPrivateSeed: seed }, fetcher);
+
+    await expect(executor.cancelPayment(dto.identifier)).resolves.toMatchObject({
+      identifier: dto.identifier,
+      status: { cancelled: true },
+    });
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
+  it('rejects a cancellation response that does not prove the requested payment was cancelled', async () => {
+    const seed = Keypair.random().secret();
+    const dto = {
+      identifier: 'different-payment',
+      user_uid: 'verified-pi-uid',
+      amount: 0.01,
+      memo: 'Testnet eligibility',
+      metadata: {},
+      direction: 'app_to_user',
+      network: 'Pi Testnet',
+      status: {
+        developer_approved: true,
+        transaction_verified: false,
+        developer_completed: false,
+        cancelled: false,
+        user_cancelled: false,
+      },
+      transaction: null,
+    };
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify(dto), { status: 200 }));
+    const executor = new CloudflarePiA2u({ apiKey: 'test-api-key', walletPrivateSeed: seed }, fetcher);
+
+    await expect(executor.cancelPayment('requested-payment')).rejects.toThrow(
+      'Pi Platform cancellation response failed Testnet A2U verification.'
+    );
+  });
+
   it('uses the official incomplete server payments endpoint and response envelope', async () => {
     const seed = Keypair.random().secret();
     const fetcher = vi.fn().mockResolvedValue(
