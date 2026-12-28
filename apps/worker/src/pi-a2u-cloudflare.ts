@@ -195,10 +195,20 @@ export class CloudflarePiA2u {
   }
 
   async cancelPayment(paymentId: string): Promise<CloudflarePiPayment> {
-    return this.piRequest<CloudflarePiPayment>(
+    const payment = await this.piRequest<CloudflarePiPayment>(
       `/v2/payments/${encodeURIComponent(paymentId)}/cancel`,
       { method: 'POST', body: JSON.stringify({}) }
     );
+    if (
+      payment.identifier !== paymentId ||
+      payment.network !== PI_TESTNET_LABEL ||
+      payment.direction !== 'app_to_user' ||
+      (!payment.status?.cancelled && !payment.status?.user_cancelled) ||
+      Boolean(payment.transaction?.txid)
+    ) {
+      throw new Error('Pi Platform cancellation response failed Testnet A2U verification.');
+    }
+    return payment;
   }
 
   async getIncompleteServerPayments(): Promise<CloudflarePiPayment[]> {
