@@ -251,21 +251,29 @@ const NATIVE_A2U_LOCK_KEY = 'pi_testnet_a2u_submission_lock';
 
 async function acquireNativeA2uLease(db: D1Database, payoutId: string): Promise<string> {
   const now = Math.floor(Date.now() / 1000);
-  const leaseValue = `${now + 180}:${payoutId}`;
+  const token = crypto.randomUUID();
+  const leaseValue = String(now + 600) + ':' + payoutId + ':' + token;
   await db.prepare("INSERT OR IGNORE INTO system_settings (key, value) VALUES (?, '0')").bind(NATIVE_A2U_LOCK_KEY).run();
   const result = await db.prepare(
-    "UPDATE system_settings SET value = ? WHERE key = ? AND (CAST(value AS INTEGER) < ? OR substr(value, instr(value, ':') + 1) = ?)"
-  ).bind(leaseValue, NATIVE_A2U_LOCK_KEY, now, payoutId).run();
+    "UPDATE system_settings SET value = ? WHERE key = ? AND (value = '0' OR CAST(substr(value, 1, instr(value, ':') - 1) AS INTEGER) < ?)"
+  ).bind(leaseValue, NATIVE_A2U_LOCK_KEY, now).run();
   if (Number(result.meta?.changes || 0) !== 1) {
     throw new WorkerA2uError('A2U_SEQUENCE_BUSY', 409, 'Another Testnet A2U payment is still in progress; recover or cancel it before starting another.');
   }
-  return leaseValue;
+  return token;
 }
 
-async function releaseNativeA2uLease(db: D1Database, payoutId: string): Promise<void> {
-  await db.prepare(
-    "UPDATE system_settings SET value = '0' WHERE key = ? AND substr(value, instr(value, ':') + 1) = ?"
-  ).bind(NATIVE_A2U_LOCK_KEY, payoutId).run();
+async function assertNativeA2uLease(db: D1Database, payoutId: string, token: string): Promise<void> {
+  const row = await db.prepare('SELECT value FROM system_settings WHERE key = ?').bind(NATIVE_A2U_LOCK_KEY).first<{ value: string }>();
+  const [expiry, owner, activeToken] = String(row?.value || '').split(':');
+  if (owner !== payoutId || activeToken !== token || Number(expiry) <= Math.floor(Date.now() / 1000)) {
+    throw new WorkerA2uError('A2U_SEQUENCE_LEASE_LOST', 409, 'Testnet A2U operation lease expired or was replaced; recover the payout before continuing.');
+  }
+}
+
+async function releaseNativeA2uLease(db: D1Database, payoutId: string, token: string): Promise<void> {
+  await db.prepare("UPDATE system_settings SET value = '0' WHERE key = ? AND substr(value, instr(value, ':') + 1) = ?")
+    .bind(NATIVE_A2U_LOCK_KEY, payoutId + ':' + token).run();
 }
 
 async function findNativeA2uPayoutId(db: D1Database, paymentId: string): Promise<string> {
@@ -299,7 +307,7 @@ async function callNodeA2uExecutor<T>(
         const metadata = payload.metadata as Record<string, unknown> | undefined;
         const payoutId = typeof metadata?.localPayoutId === 'string' ? metadata.localPayoutId : '';
         if (!payoutId) throw new WorkerA2uError('A2U_LOCAL_PAYOUT_ID_REQUIRED', 400, 'A local payout identifier is required.');
-        await acquireNativeA2uLease(db, payoutId);
+        const leaseToken = await acquireNativeA2uLease(db, payoutId);
         try {
           const incomplete = await executor.getIncompleteServerPayments();
           if (incomplete.some((payment) => payment.network === 'Pi Testnet' && payment.direction === 'app_to_user')) {
@@ -308,9 +316,9 @@ async function callNodeA2uExecutor<T>(
           const payment = await executor.createPayment(payload as {
             amount: number; memo: string; metadata: Record<string, unknown>; uid: string;
           });
-          return { piPaymentId: payment.identifier, dto: payment } as T;
+          return { piPaymentId: payment.identifier, dto: payment, leaseToken } as T;
         } catch (error) {
-          await releaseNativeA2uLease(db, payoutId).catch(() => undefined);
+          await releaseNativeA2uLease(db, payoutId, leaseToken).catch(() => undefined);
           throw error;
         }
       }
@@ -324,7 +332,9 @@ async function callNodeA2uExecutor<T>(
         if (!payout?.id) {
           throw new WorkerA2uError('A2U_LOCAL_PAYOUT_NOT_FOUND', 404, 'No local Testnet payout is linked to this Pi payment.');
         }
-        await acquireNativeA2uLease(db, payout.id);
+        const leaseToken = typeof payload.leaseToken === 'string' ? payload.leaseToken : '';
+        if (!leaseToken) throw new WorkerA2uError('A2U_SEQUENCE_LEASE_REQUIRED', 409, 'A2U submit requires the active operation lease.');
+        await assertNativeA2uLease(db, payout.id, leaseToken);
         return {
           txid: await executor.submitPayment(paymentId, {
             uid: payout.recipient_pi_uid,
@@ -334,21 +344,25 @@ async function callNodeA2uExecutor<T>(
         } as T;
       }
       case '/complete': {
+        if (!db) throw new WorkerA2uError('A2U_SEQUENCE_LOCK_UNAVAILABLE', 503, 'D1 is required to serialize Testnet A2U completion.');
+        const payoutId = await findNativeA2uPayoutId(db, paymentId);
+        const leaseToken = typeof payload.leaseToken === 'string' ? payload.leaseToken : '';
+        if (!leaseToken) throw new WorkerA2uError('A2U_SEQUENCE_LEASE_REQUIRED', 409, 'A2U completion requires the active operation lease.');
+        await assertNativeA2uLease(db, payoutId, leaseToken);
         const dto = await executor.completePayment(paymentId, String(payload.txid || ''));
-        if (db) {
-          const payoutId = await findNativeA2uPayoutId(db, paymentId);
-          await releaseNativeA2uLease(db, payoutId);
-        }
+        await releaseNativeA2uLease(db, payoutId, leaseToken);
         return { dto } as T;
       }
       case '/payment':
         return { dto: await executor.getPayment(paymentId) } as T;
       case '/cancel': {
+        if (!db) throw new WorkerA2uError('A2U_SEQUENCE_LOCK_UNAVAILABLE', 503, 'D1 is required to serialize Testnet A2U cancellation.');
+        const payoutId = await findNativeA2uPayoutId(db, paymentId);
+        const leaseToken = typeof payload.leaseToken === 'string' ? payload.leaseToken : '';
+        if (!leaseToken) throw new WorkerA2uError('A2U_SEQUENCE_LEASE_REQUIRED', 409, 'A2U cancellation requires the active operation lease.');
+        await assertNativeA2uLease(db, payoutId, leaseToken);
         const dto = await executor.cancelPayment(paymentId);
-        if (db) {
-          const payoutId = await findNativeA2uPayoutId(db, paymentId);
-          await releaseNativeA2uLease(db, payoutId);
-        }
+        await releaseNativeA2uLease(db, payoutId, leaseToken);
         return { dto } as T;
       }
       case '/incomplete':
