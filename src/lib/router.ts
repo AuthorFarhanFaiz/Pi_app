@@ -16,6 +16,7 @@ const ROUTE_TITLES: Record<PageRoute, string> = {
   pricing: 'Merchant Plans & Fee Calculator — TRADE CONNECT PI',
   register: 'Account & Sign In — TRADE CONNECT PI',
   'signin-callback': 'Pi Sign-In Verification — TRADE CONNECT PI',
+  'recipient-claim': 'Verify Pi Recipient Wallet — TRADE CONNECT PI',
   checkout: 'Pi Payment Checkout — TRADE CONNECT PI',
   confirmation: 'Payment Receipt — TRADE CONNECT PI',
   transactions: 'Orders, Receipts, Disputes & Invoices — TRADE CONNECT PI',
@@ -38,6 +39,10 @@ export function parsePathToRoute(pathname: string, search = ''): RouteMatch {
   const params = new URLSearchParams(search);
   const tabParam = params.get('tab') || undefined;
   const catParam = params.get('cat') || undefined;
+
+  if (clean.startsWith('/recipient-claim/')) {
+    return { page: 'recipient-claim', subTab: decodeURIComponent(clean.slice('/recipient-claim/'.length)) };
+  }
 
   switch (clean) {
     case '/':
@@ -81,6 +86,8 @@ export function parsePathToRoute(pathname: string, search = ''): RouteMatch {
     case '/auth':
     case '/account':
       return { page: 'register', subTab: clean === '/login' ? 'login' : tabParam };
+    case '/recipient-claim':
+      return { page: 'recipient-claim', subTab: params.get('token') || undefined };
     case '/signin/callback':
     case '/auth/pi/callback':
       return { page: 'signin-callback' };
@@ -154,6 +161,8 @@ export function routeToPath(page: PageRoute, subTab?: string): string {
       return subTab === 'login' ? '/login' : '/register';
     case 'signin-callback':
       return '/signin/callback';
+    case 'recipient-claim':
+      return subTab ? `/recipient-claim/${encodeURIComponent(subTab)}` : '/recipient-claim';
     case 'checkout':
       return '/checkout';
     case 'confirmation':

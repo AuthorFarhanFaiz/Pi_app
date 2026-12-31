@@ -27,6 +27,7 @@ export interface WorkerRuntimeConfig {
   enableTestnetA2uEligibility: boolean;
   piA2uNodeServiceUrl: string;
   piA2uNodeServiceSecret: string;
+  piA2uWalletPrivateSeed: string;
   enableHighValuePayments: boolean;
   highValueThresholdStroops: number;
   singleTxMaxStroops: number;
@@ -231,6 +232,9 @@ export function loadWorkerConfig(env: Partial<WorkerEnv>, requestUrl?: string): 
   const rawNodeUrl = strVal(env.PI_A2U_NODE_SERVICE_URL).replace(/\/+$/, '');
   const parsedNodeUrl = parseValidUrlOrigin(rawNodeUrl);
   const rawNodeSecret = strVal(env.PI_A2U_NODE_SERVICE_SECRET);
+  const rawTestnetWalletSeed = strVal(env.PI_TESTNET_WALLET_PRIVATE_SEED);
+  const piA2uWalletPrivateSeed =
+    rawTestnetWalletSeed && !isPlaceholderSecretValue(rawTestnetWalletSeed) ? rawTestnetWalletSeed : '';
   const piA2uNodeServiceSecret =
     rawNodeSecret && !isPlaceholderSecretValue(rawNodeSecret) ? rawNodeSecret : '';
 
@@ -256,6 +260,7 @@ export function loadWorkerConfig(env: Partial<WorkerEnv>, requestUrl?: string): 
     enableTestnetA2uEligibility: piNetworkMode !== 'mainnet' && strVal(env.ENABLE_TESTNET_A2U_ELIGIBILITY) === 'true',
     piA2uNodeServiceUrl: piNetworkMode !== 'mainnet' && parsedNodeUrl ? parsedNodeUrl.origin : '',
     piA2uNodeServiceSecret: piNetworkMode !== 'mainnet' ? piA2uNodeServiceSecret : '',
+    piA2uWalletPrivateSeed: piNetworkMode !== 'mainnet' ? piA2uWalletPrivateSeed : '',
     enableHighValuePayments: strVal(env.ENABLE_HIGH_VALUE_PAYMENTS) === 'true',
     highValueThresholdStroops: parsePositiveInt(env.HIGH_VALUE_THRESHOLD_STROOPS, 10_000_000_000),
     singleTxMaxStroops: parsePositiveInt(env.SINGLE_TX_MAX_STROOPS, 50_000_000_000),
@@ -765,10 +770,23 @@ export async function buildConfigDiagnostics(
     }
   }
 
-  const testnetA2uExecutorConfigured = Boolean(config.piA2uNodeServiceUrl && config.piA2uNodeServiceSecret);
-  if (publicCfg.piNetworkMode === 'mainnet' && (strVal(env.PI_A2U_NODE_SERVICE_URL) || strVal(env.PI_A2U_NODE_SERVICE_SECRET))) {
-    errors.push('ISOLATION BREACH: Testnet A2U Node executor settings must never be set in Mainnet.');
+  const testnetA2uExecutorConfigured = Boolean(
+    (publicCfg.piNetworkMode === 'testnet_live' && config.piApiKey && config.piA2uWalletPrivateSeed) ||
+      (config.piA2uNodeServiceUrl && config.piA2uNodeServiceSecret)
+  );
+  if (
+    publicCfg.piNetworkMode === 'mainnet' &&
+    (strVal(env.PI_A2U_NODE_SERVICE_URL) || strVal(env.PI_A2U_NODE_SERVICE_SECRET) || strVal(env.PI_TESTNET_WALLET_PRIVATE_SEED))
+  ) {
+    errors.push('ISOLATION BREACH: Testnet A2U executor settings and wallet seed must never be set in Mainnet.');
   }
+  checkSecretVar(
+    'PI_TESTNET_WALLET_PRIVATE_SEED',
+    env.PI_TESTNET_WALLET_PRIVATE_SEED,
+    'Pi Network',
+    false,
+    'Testnet-only Stellar signing seed. Never configure this secret in the Mainnet Worker.'
+  );
 
   const mainnetCommercialReady =
     publicCfg.piNetworkMode === 'mainnet' &&

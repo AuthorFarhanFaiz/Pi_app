@@ -1,5 +1,6 @@
 import type { PaymentDTO } from 'pi-backend/dist/types.js';
 import { stroopsToPi } from '../../../packages/payment-core/src/decimal-money.ts';
+import { CloudflarePiA2u } from './pi-a2u-cloudflare.ts';
 import {
   resolveEffectivePiMode,
   type PiNetworkMode,
@@ -139,6 +140,31 @@ async function readSettingFlag(
   return envFallback;
 }
 
+function assertWorkerTestnetA2uIdentity(
+  dto: PaymentDTO,
+  opts: {
+    expectedPaymentId: string;
+    expectedRecipientPiUid: string;
+    expectedAmountStroops: number;
+  }
+): void {
+  if (!dto || dto.identifier !== opts.expectedPaymentId) {
+    throw new WorkerA2uError('PI_A2U_PAYMENT_MISMATCH', 502, 'Pi Platform returned a mismatched A2U payment identifier.');
+  }
+  if (dto.network !== 'Pi Testnet') {
+    throw new WorkerA2uError('MAINNET_A2U_FORBIDDEN', 403, 'Refusing non-Testnet A2U payment.');
+  }
+  if (dto.direction !== 'app_to_user') {
+    throw new WorkerA2uError('INVALID_A2U_DIRECTION', 502, 'Expected an App-to-User payment.');
+  }
+  if (dto.user_uid !== opts.expectedRecipientPiUid) {
+    throw new WorkerA2uError('RECIPIENT_UID_MISMATCH', 409, 'Pi Platform A2U payment user_uid does not match the verified recipient account.');
+  }
+  if (typeof dto.amount !== 'number' || Math.round(dto.amount * 10_000_000) !== opts.expectedAmountStroops) {
+    throw new WorkerA2uError('PI_A2U_AMOUNT_MISMATCH', 502, 'Pi Platform A2U payment amount does not match the server ledger amount.');
+  }
+}
+
 function assertWorkerTestnetA2uDto(
   dto: PaymentDTO,
   opts: {
@@ -149,48 +175,7 @@ function assertWorkerTestnetA2uDto(
     expectedTxid?: string;
   }
 ): void {
-  if (!dto || dto.identifier !== opts.expectedPaymentId) {
-    throw new WorkerA2uError(
-      'PI_A2U_PAYMENT_MISMATCH',
-      502,
-      'Pi Platform returned a mismatched A2U payment identifier.'
-    );
-  }
-  if (dto.network !== 'Pi Testnet') {
-    throw new WorkerA2uError(
-      'MAINNET_A2U_FORBIDDEN',
-      403,
-      `Refusing non-Testnet A2U payment (network=${String(dto.network || 'unknown')}).`,
-      { piPaymentId: dto.identifier }
-    );
-  }
-  if (dto.direction !== 'app_to_user') {
-    throw new WorkerA2uError(
-      'INVALID_A2U_DIRECTION',
-      502,
-      `Expected direction="app_to_user", received "${String(dto.direction || 'unknown')}".`,
-      { piPaymentId: dto.identifier }
-    );
-  }
-  if (dto.user_uid !== opts.expectedRecipientPiUid) {
-    throw new WorkerA2uError(
-      'RECIPIENT_UID_MISMATCH',
-      409,
-      'Pi Platform A2U payment user_uid does not match the verified recipient account.',
-      { piPaymentId: dto.identifier }
-    );
-  }
-  if (
-    typeof dto.amount !== 'number' ||
-    Math.round(dto.amount * 10_000_000) !== opts.expectedAmountStroops
-  ) {
-    throw new WorkerA2uError(
-      'PI_A2U_AMOUNT_MISMATCH',
-      502,
-      'Pi Platform A2U payment amount does not match the server ledger amount.',
-      { piPaymentId: dto.identifier }
-    );
-  }
+  assertWorkerTestnetA2uIdentity(dto, opts);
   if (dto.status?.cancelled || dto.status?.user_cancelled) {
     throw new WorkerA2uError(
       'PI_A2U_PAYMENT_CANCELLED',
@@ -230,6 +215,9 @@ function assertWorkerExecutorConfigured(
       'Automated App-to-User payouts and Testnet eligibility tools are strictly forbidden on Mainnet.'
     );
   }
+  if (effectiveMode === 'testnet_live' && cfg.piApiKey && cfg.piA2uWalletPrivateSeed) {
+    return { serviceUrl: '', serviceSecret: '' };
+  }
   if (!cfg.piA2uNodeServiceUrl || !cfg.piA2uNodeServiceSecret) {
     throw new WorkerA2uError(
       'NODE_A2U_EXECUTOR_REQUIRED',
@@ -243,13 +231,129 @@ function assertWorkerExecutorConfigured(
   };
 }
 
+const NATIVE_A2U_LOCK_KEY = 'pi_testnet_a2u_submission_lock';
+
+async function acquireNativeA2uLease(db: D1Database, payoutId: string): Promise<string> {
+  const now = Math.floor(Date.now() / 1000);
+  const token = crypto.randomUUID();
+  const leaseValue = String(now + 600) + ':' + payoutId + ':' + token;
+  await db.prepare("INSERT OR IGNORE INTO system_settings (key, value) VALUES (?, '0')").bind(NATIVE_A2U_LOCK_KEY).run();
+  const result = await db.prepare(
+    "UPDATE system_settings SET value = ? WHERE key = ? AND (value = '0' OR CAST(substr(value, 1, instr(value, ':') - 1) AS INTEGER) < ?)"
+  ).bind(leaseValue, NATIVE_A2U_LOCK_KEY, now).run();
+  if (Number(result.meta?.changes || 0) !== 1) {
+    throw new WorkerA2uError('A2U_SEQUENCE_BUSY', 409, 'Another Testnet A2U payment is still in progress; recover or cancel it before starting another.');
+  }
+  return token;
+}
+
+async function assertNativeA2uLease(db: D1Database, payoutId: string, token: string): Promise<void> {
+  const row = await db.prepare('SELECT value FROM system_settings WHERE key = ?').bind(NATIVE_A2U_LOCK_KEY).first<{ value: string }>();
+  const [expiry, owner, activeToken] = String(row?.value || '').split(':');
+  if (owner !== payoutId || activeToken !== token || Number(expiry) <= Math.floor(Date.now() / 1000)) {
+    throw new WorkerA2uError('A2U_SEQUENCE_LEASE_LOST', 409, 'Testnet A2U operation lease expired or was replaced; recover the payout before continuing.');
+  }
+}
+
+async function releaseNativeA2uLease(db: D1Database, payoutId: string, token: string): Promise<void> {
+  await db.prepare("UPDATE system_settings SET value = '0' WHERE key = ? AND substr(value, instr(value, ':') + 1) = ?")
+    .bind(NATIVE_A2U_LOCK_KEY, payoutId + ':' + token).run();
+}
+
+async function findNativeA2uPayoutId(db: D1Database, paymentId: string): Promise<string> {
+  const row = await db.prepare(
+    'SELECT id FROM testnet_a2u_payouts WHERE pi_a2u_payment_id = ?'
+  ).bind(paymentId).first<{ id: string }>();
+  if (!row?.id) {
+    throw new WorkerA2uError('A2U_LOCAL_PAYOUT_NOT_FOUND', 404, 'No local Testnet payout is linked to this Pi payment.');
+  }
+  return row.id;
+}
+
 async function callNodeA2uExecutor<T>(
   cfg: WorkerRuntimeConfig,
   effectiveMode: PiNetworkMode,
   endpointPath: '/create' | '/submit' | '/complete' | '/cancel' | '/payment' | '/incomplete',
   payload: Record<string, unknown>,
-  a2uFetch: typeof fetch = globalThis.fetch
+  a2uFetch: typeof fetch = globalThis.fetch,
+  db?: D1Database
 ): Promise<T> {
+  if (effectiveMode === 'testnet_live' && cfg.piA2uWalletPrivateSeed && cfg.piApiKey) {
+    const executor = new CloudflarePiA2u({
+      apiKey: cfg.piApiKey,
+      walletPrivateSeed: cfg.piA2uWalletPrivateSeed,
+      piApiBaseUrl: cfg.piApiBaseUrl,
+    }, a2uFetch);
+    const paymentId = typeof payload.piPaymentId === 'string' ? payload.piPaymentId : '';
+    switch (endpointPath) {
+      case '/create': {
+        if (!db) throw new WorkerA2uError('A2U_SEQUENCE_LOCK_UNAVAILABLE', 503, 'D1 is required to serialize Testnet A2U payments.');
+        const metadata = payload.metadata as Record<string, unknown> | undefined;
+        const payoutId = typeof metadata?.localPayoutId === 'string' ? metadata.localPayoutId : '';
+        if (!payoutId) throw new WorkerA2uError('A2U_LOCAL_PAYOUT_ID_REQUIRED', 400, 'A local payout identifier is required.');
+        const leaseToken = await acquireNativeA2uLease(db, payoutId);
+        try {
+          const incomplete = await executor.getIncompleteServerPayments();
+          if (incomplete.some((payment) => payment.network === 'Pi Testnet' && payment.direction === 'app_to_user')) {
+            throw new WorkerA2uError('PI_A2U_INCOMPLETE_PAYMENT_EXISTS', 409, 'Pi Platform already has an incomplete A2U payment; recover or cancel it before creating another.');
+          }
+          const payment = await executor.createPayment(payload as {
+            amount: number; memo: string; metadata: Record<string, unknown>; uid: string;
+          });
+          return { piPaymentId: payment.identifier, dto: payment, leaseToken } as T;
+        } catch (error) {
+          await releaseNativeA2uLease(db, payoutId, leaseToken).catch(() => undefined);
+          throw error;
+        }
+      }
+      case '/submit': {
+        if (!db) throw new WorkerA2uError('A2U_SEQUENCE_LOCK_UNAVAILABLE', 503, 'D1 is required to serialize Testnet A2U submissions.');
+        const payout = await db.prepare(
+          'SELECT id, recipient_pi_uid, amount_stroops, recipient_wallet_address FROM testnet_a2u_payouts WHERE pi_a2u_payment_id = ?'
+        ).bind(paymentId).first<{
+          id: string; recipient_pi_uid: string; amount_stroops: number; recipient_wallet_address: string | null;
+        }>();
+        if (!payout?.id) {
+          throw new WorkerA2uError('A2U_LOCAL_PAYOUT_NOT_FOUND', 404, 'No local Testnet payout is linked to this Pi payment.');
+        }
+        const leaseToken = typeof payload.leaseToken === 'string' ? payload.leaseToken : '';
+        if (!leaseToken) throw new WorkerA2uError('A2U_SEQUENCE_LEASE_REQUIRED', 409, 'A2U submit requires the active operation lease.');
+        await assertNativeA2uLease(db, payout.id, leaseToken);
+        return {
+          txid: await executor.submitPayment(paymentId, {
+            uid: payout.recipient_pi_uid,
+            amount: Number(stroopsToPi(payout.amount_stroops)),
+            walletAddress: payout.recipient_wallet_address,
+          }),
+        } as T;
+      }
+      case '/complete': {
+        if (!db) throw new WorkerA2uError('A2U_SEQUENCE_LOCK_UNAVAILABLE', 503, 'D1 is required to serialize Testnet A2U completion.');
+        const payoutId = await findNativeA2uPayoutId(db, paymentId);
+        const leaseToken = typeof payload.leaseToken === 'string' ? payload.leaseToken : '';
+        if (!leaseToken) throw new WorkerA2uError('A2U_SEQUENCE_LEASE_REQUIRED', 409, 'A2U completion requires the active operation lease.');
+        await assertNativeA2uLease(db, payoutId, leaseToken);
+        const dto = await executor.completePayment(paymentId, String(payload.txid || ''));
+        await releaseNativeA2uLease(db, payoutId, leaseToken);
+        return { dto } as T;
+      }
+      case '/payment':
+        return { dto: await executor.getPayment(paymentId) } as T;
+      case '/cancel': {
+        if (!db) throw new WorkerA2uError('A2U_SEQUENCE_LOCK_UNAVAILABLE', 503, 'D1 is required to serialize Testnet A2U cancellation.');
+        const payoutId = await findNativeA2uPayoutId(db, paymentId);
+        const leaseToken = typeof payload.leaseToken === 'string' ? payload.leaseToken : '';
+        if (!leaseToken) throw new WorkerA2uError('A2U_SEQUENCE_LEASE_REQUIRED', 409, 'A2U cancellation requires the active operation lease.');
+        await assertNativeA2uLease(db, payoutId, leaseToken);
+        const dto = await executor.cancelPayment(paymentId);
+        await releaseNativeA2uLease(db, payoutId, leaseToken);
+        return { dto } as T;
+      }
+      case '/incomplete':
+        return { incompletePayments: await executor.getIncompleteServerPayments() } as T;
+    }
+  }
+
   const { serviceUrl, serviceSecret } = assertWorkerExecutorConfigured(cfg, effectiveMode);
   const rawBody = JSON.stringify(payload);
   const ts = Math.floor(Date.now() / 1000);
@@ -357,8 +461,14 @@ export async function getWorkerTestnetA2uStatus(
   }
 
   const piApiKeyConfigured = Boolean(cfg.piApiKey);
+  const testnetWalletSeedConfigured =
+    !mainnetBlocked && effectiveMode === 'testnet_live' && Boolean(cfg.piA2uWalletPrivateSeed);
   const testnetA2uExecutorConfigured =
-    !mainnetBlocked && Boolean(cfg.piA2uNodeServiceUrl && cfg.piA2uNodeServiceSecret);
+    !mainnetBlocked &&
+    Boolean(
+      (effectiveMode === 'testnet_live' && cfg.piApiKey && cfg.piA2uWalletPrivateSeed) ||
+        (cfg.piA2uNodeServiceUrl && cfg.piA2uNodeServiceSecret)
+    );
   const uniqueWalletCount = Math.max(
     eligibilityCompletedUids.size,
     eligibilityCompletedWallets.size
@@ -370,7 +480,7 @@ export async function getWorkerTestnetA2uStatus(
     testnetA2uEligibilityEnabled,
     custodialA2uPayoutsEnabled,
     piApiKeyConfigured,
-    testnetWalletSeedConfigured: false,
+    testnetWalletSeedConfigured,
     testnetA2uExecutorConfigured,
     nodeSdkRuntimeAvailable: false,
     readyForExecution:
@@ -468,6 +578,7 @@ async function submitAndCompleteWorkerPayout(
     existingTxid: string | null;
     recipientPiUid: string;
     amountStroops: number;
+    leaseToken: string;
   },
   a2uFetch: typeof fetch
 ): Promise<WorkerTestnetA2uPayoutRow & { amountPi: string }> {
@@ -478,14 +589,16 @@ async function submitAndCompleteWorkerPayout(
         cfg,
         effectiveMode,
         '/submit',
-        { piPaymentId: opts.piPaymentId },
-        a2uFetch
+        { piPaymentId: opts.piPaymentId, leaseToken: opts.leaseToken },
+        a2uFetch,
+        db
       );
       txid = submitRes.txid;
       if (!txid || typeof txid !== 'string' || txid.length < 16) {
         throw new Error('Blockchain submitPayment returned an invalid txid.');
       }
     } catch (err) {
+      if (opts.leaseToken) await releaseNativeA2uLease(db, payoutId, opts.leaseToken).catch(() => undefined);
       const sanitized = sanitizeWorkerA2uError(err);
       const code = err instanceof WorkerA2uError ? err.code : 'PI_A2U_SUBMIT_FAILED';
       const status = err instanceof WorkerA2uError ? err.httpStatus : 502;
@@ -519,8 +632,9 @@ async function submitAndCompleteWorkerPayout(
       cfg,
       effectiveMode,
       '/complete',
-      { piPaymentId: opts.piPaymentId, txid },
-      a2uFetch
+      { piPaymentId: opts.piPaymentId, txid, leaseToken: opts.leaseToken },
+      a2uFetch,
+      db
     );
     completedDto = compRes.dto;
     assertWorkerTestnetA2uDto(completedDto, {
@@ -531,6 +645,7 @@ async function submitAndCompleteWorkerPayout(
       expectedTxid: txid,
     });
   } catch (err) {
+    if (opts.leaseToken) await releaseNativeA2uLease(db, payoutId, opts.leaseToken).catch(() => undefined);
     const sanitized = sanitizeWorkerA2uError(err);
     const code = err instanceof WorkerA2uError ? err.code : 'PI_A2U_COMPLETE_FAILED';
     const status = err instanceof WorkerA2uError ? err.httpStatus : 502;
@@ -816,9 +931,9 @@ export async function executeWorkerTestnetA2uPayout(
     throw err;
   }
 
-  let createRes: { piPaymentId: string; dto: PaymentDTO };
+  let createRes: { piPaymentId: string; dto: PaymentDTO; leaseToken?: string };
   try {
-    createRes = await callNodeA2uExecutor<{ piPaymentId: string; dto: PaymentDTO }>(
+    createRes = await callNodeA2uExecutor<{ piPaymentId: string; dto: PaymentDTO; leaseToken?: string }>(
       cfg,
       effectiveMode,
       '/create',
@@ -828,7 +943,8 @@ export async function executeWorkerTestnetA2uPayout(
         metadata: metadataObj,
         uid: recipientPiUid,
       },
-      a2uFetch
+      a2uFetch,
+      db
     );
     if (!createRes.piPaymentId) {
       throw new Error('Node executor createPayment did not return piPaymentId.');
@@ -858,6 +974,7 @@ export async function executeWorkerTestnetA2uPayout(
       requireCompleted: false,
     });
   } catch (err) {
+    if (createRes.leaseToken) await releaseNativeA2uLease(db, payoutId, createRes.leaseToken).catch(() => undefined);
     const sanitized = sanitizeWorkerA2uError(err);
     const code = err instanceof WorkerA2uError ? err.code : 'PI_A2U_PREFLIGHT_FAILED';
     const status = err instanceof WorkerA2uError ? err.httpStatus : 502;
@@ -907,6 +1024,7 @@ export async function executeWorkerTestnetA2uPayout(
         existingTxid: createRes.dto.transaction?.txid || null,
         recipientPiUid,
         amountStroops: input.amountStroops,
+        leaseToken: createRes.leaseToken || '',
       },
       a2uFetch
     ),
@@ -964,21 +1082,26 @@ export async function recoverWorkerTestnetA2uPayout(
     };
   }
 
+  // Read and validate the remote payment before taking the lifecycle lease.
+  // A failed read must not strand the global sequence lock for its full TTL.
   const { dto: remoteDto } = await callNodeA2uExecutor<{ dto: PaymentDTO }>(
     cfg,
     effectiveMode,
     '/payment',
     { piPaymentId: row.pi_a2u_payment_id },
-    a2uFetch
+    a2uFetch,
+    db
   );
 
-  if (remoteDto.network !== 'Pi Testnet') {
-    throw new WorkerA2uError(
-      'MAINNET_A2U_FORBIDDEN',
-      403,
-      `Refusing recovery for non-Testnet payment (network=${String(remoteDto.network)}).`
-    );
-  }
+  assertWorkerTestnetA2uIdentity(remoteDto, {
+    expectedPaymentId: row.pi_a2u_payment_id,
+    expectedRecipientPiUid: row.recipient_pi_uid,
+    expectedAmountStroops: row.amount_stroops,
+  });
+
+  const leaseToken = effectiveMode === 'testnet_live' && cfg.piA2uWalletPrivateSeed && cfg.piApiKey
+    ? await acquireNativeA2uLease(db, row.id)
+    : '';
 
   if (remoteDto.status?.cancelled || remoteDto.status?.user_cancelled) {
     await db
@@ -995,6 +1118,7 @@ export async function recoverWorkerTestnetA2uPayout(
       .prepare('SELECT * FROM testnet_a2u_payouts WHERE id = ?')
       .bind(row.id)
       .first<WorkerTestnetA2uPayoutRow>();
+    if (leaseToken) await releaseNativeA2uLease(db, row.id, leaseToken);
     return {
       recovered: true,
       idempotent: false,
@@ -1009,6 +1133,13 @@ export async function recoverWorkerTestnetA2uPayout(
     remoteDto.status?.transaction_verified &&
     remoteDto.transaction?.txid === knownTxid
   ) {
+    assertWorkerTestnetA2uDto(remoteDto, {
+      expectedPaymentId: row.pi_a2u_payment_id,
+      expectedRecipientPiUid: row.recipient_pi_uid,
+      expectedAmountStroops: row.amount_stroops,
+      requireCompleted: true,
+      expectedTxid: knownTxid,
+    });
     await db
       .prepare(
         `UPDATE testnet_a2u_payouts
@@ -1032,6 +1163,7 @@ export async function recoverWorkerTestnetA2uPayout(
       .prepare('SELECT * FROM testnet_a2u_payouts WHERE id = ?')
       .bind(row.id)
       .first<WorkerTestnetA2uPayoutRow>();
+    if (leaseToken) await releaseNativeA2uLease(db, row.id, leaseToken);
     return {
       recovered: true,
       idempotent: false,
@@ -1056,6 +1188,7 @@ export async function recoverWorkerTestnetA2uPayout(
       existingTxid: knownTxid,
       recipientPiUid: row.recipient_pi_uid,
       amountStroops: row.amount_stroops,
+      leaseToken,
     },
     a2uFetch
   );
@@ -1101,10 +1234,20 @@ export async function cancelWorkerTestnetA2uPayout(
       effectiveMode,
       '/payment',
       { piPaymentId: row.pi_a2u_payment_id },
-      a2uFetch
+      a2uFetch,
+      db
     );
-    if (remoteDto.network !== 'Pi Testnet') {
-      throw new WorkerA2uError('MAINNET_A2U_FORBIDDEN', 403, 'Refusing to cancel non-Testnet payment.');
+    assertWorkerTestnetA2uIdentity(remoteDto, {
+      expectedPaymentId: row.pi_a2u_payment_id,
+      expectedRecipientPiUid: row.recipient_pi_uid,
+      expectedAmountStroops: row.amount_stroops,
+    });
+    if (remoteDto.status?.cancelled || remoteDto.status?.user_cancelled) {
+      await db.prepare(
+        "UPDATE testnet_a2u_payouts SET status = 'CANCELLED', error_code = 'CANCELLED_BY_ADMIN', error_message = ?, updated_at = datetime('now') WHERE id = ?"
+      ).bind(redactSensitiveText(reason).slice(0, 400), row.id).run();
+      const cancelled = await db.prepare('SELECT * FROM testnet_a2u_payouts WHERE id = ?').bind(row.id).first<WorkerTestnetA2uPayoutRow>();
+      return { ...cancelled!, amountPi: stroopsToPi(cancelled!.amount_stroops) };
     }
     if (remoteDto.transaction?.txid) {
       await db
@@ -1120,13 +1263,22 @@ export async function cancelWorkerTestnetA2uPayout(
         { payoutId: row.id, piPaymentId: row.pi_a2u_payment_id, txid: remoteDto.transaction.txid }
       );
     }
-    await callNodeA2uExecutor<{ dto: PaymentDTO }>(
-      cfg,
-      effectiveMode,
-      '/cancel',
-      { piPaymentId: row.pi_a2u_payment_id },
-      a2uFetch
-    );
+    const leaseToken = effectiveMode === 'testnet_live' && cfg.piA2uWalletPrivateSeed && cfg.piApiKey
+      ? await acquireNativeA2uLease(db, row.id)
+      : '';
+    try {
+      await callNodeA2uExecutor<{ dto: PaymentDTO }>(
+        cfg,
+        effectiveMode,
+        '/cancel',
+        { piPaymentId: row.pi_a2u_payment_id, leaseToken },
+        a2uFetch,
+        db
+      );
+    } catch (error) {
+      if (leaseToken) await releaseNativeA2uLease(db, row.id, leaseToken).catch(() => undefined);
+      throw error;
+    }
   }
 
   await db
@@ -1171,7 +1323,8 @@ export async function inspectWorkerIncompleteA2uPayments(
     effectiveMode,
     '/incomplete',
     {},
-    a2uFetch
+    a2uFetch,
+      db
   );
 
   const list = Array.isArray(res.incompletePayments) ? res.incompletePayments : [];
